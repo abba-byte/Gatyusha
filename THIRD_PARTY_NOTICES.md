@@ -1,5 +1,7 @@
 # 第三方声明
 
+> 本仓库（`abba-byte/Gatyusha`）是 `moyunseclab/Gatyusha` 的非官方修改版，原项目与修改部分均按 AGPL-3.0-only 发布；以下第三方声明继续适用，未作删除或替换。修改与来源说明见 [NOTICE.md](NOTICE.md)。
+
 Gatyusha 原创代码采用 GNU AGPLv3（`AGPL-3.0-only`），见 [LICENSE](LICENSE)。以下第三方依赖、衍生内容和可选组件仍适用其各自许可证；项目级许可不替换这些组件的版权与许可声明。
 
 Gatyusha 的任务编排与业务服务使用 Pi SDK 执行 Agent 会话，并依赖 MCP SDK、Next.js、React、PostgreSQL 等组件。精确依赖和版本见各模块 package-lock.json / go.sum。

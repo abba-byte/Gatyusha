@@ -1,32 +1,32 @@
 {
-  "source_version": "2026-11-20.984b7bb44ba25464672e1d05a2e7fae4e2410e7ff544f7ba05107a35ff77fe2e",
+  "source_version": "2026-11-20.02c3d7ffac9b0e2ef7ac6fc7c6ee43a333c5c497493fd64d99f174d47c253c20",
   "translations": {
     "en": {
-      "content_hash": "26c4df756034d0351813421568ab4005b0725911a6c65e4af4d82a3f0e5b542b",
+      "content_hash": "80c4dccfc45ea854e1c75ab82cde2bfa1b9ddcad956d8ff2eaa4d80eefb91fc6",
       "status": "machine-translated"
     },
     "ja": {
-      "content_hash": "52ed05a5225e7dcbda28b427e109a17b5f6e1514c58ec62f29fc50638ecac5b7",
+      "content_hash": "5a99f438ce5352bfbdce4b0e99e1f6ff6e14b9ea5d4f9ad9ddb14be50d883fb5",
       "status": "machine-translated"
     },
     "ko": {
-      "content_hash": "7850cb338185a796832bdddd31580d3bad669693dc945864c865550260148489",
+      "content_hash": "11f9b767ec364c1d970ca806ff772333e43b3569e676b8c37939a7cd6e0940c7",
       "status": "machine-translated"
     },
     "ar": {
-      "content_hash": "9dd1af1e46708dd7cc96925b2775bb1be81a87cb7eed829d6526bcb9ac199f57",
+      "content_hash": "c5ed99477046ebfb225cd236638fb0232ec7d737c3e1d58c335a6be84df73eb2",
       "status": "machine-translated"
     },
     "es": {
-      "content_hash": "94a98edd7ee4a59e1a3abb9aacc6b0cd7b22cee5c11bd24341e5d71644d4ee13",
+      "content_hash": "fcc027012ee04e186e22a1a85a6900f36d0693f414cd826f5224c8073fc75b1c",
       "status": "machine-translated"
     },
     "el": {
-      "content_hash": "814f951940a928822498e022614ec853c5c784a5eb88f5933cd0d4ab157cc282",
+      "content_hash": "ffe170a28283e84ad882b21b645c555e018d1a46f9863ffddd7a52d2344a7bda",
       "status": "machine-translated"
     },
     "hi": {
-      "content_hash": "d0a8d6f775b5f0a9c30e5dbac6c351cf1271e54e3f6af939df73e24a9f71c610",
+      "content_hash": "d3faa61a3e2d5ee5b3e05c28f8fc535dbdd34ff86c7c07994f0386af82817491",
       "status": "machine-translated"
     }
   }

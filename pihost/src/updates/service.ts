@@ -5,7 +5,7 @@ import { timingSafeEqual } from "node:crypto";
 import type { Pool } from "pg";
 import { updateMaintenance } from "./maintenance.ts";
 
-export const UPDATE_REPO = "moyunseclab/Gatyusha";
+export const UPDATE_REPO = "abba-byte/Gatyusha";
 export const currentVersion = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"))
   .version as string;
 export function compareVersions(left: string, right: string): number | null {
@@ -75,7 +75,7 @@ export class UpdateService {
         return this.fallback(force, (error as Error).message);
       }
     }
-    return this.fallback(force, "当前部署未启用更新器；请先按部署说明升级一次");
+    return this.fallback(force, "本分支已禁用在线更新；请拉取仓库源码后执行 docker compose build gatyusha && docker compose up -d gatyusha 手动升级");
   }
   private async fallback(force: boolean, reason: string) {
     const base = {

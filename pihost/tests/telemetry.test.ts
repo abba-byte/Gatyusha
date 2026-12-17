@@ -14,6 +14,10 @@ import { AuthService } from "../src/auth/service.ts";
 import { routeRequest } from "../src/api/server.ts";
 import { createCollector } from "../../collector/server.mjs";
 
+// This fork disables reporting by default. These legacy tests exercise the
+// reporting behavior when a deployment explicitly opts in.
+process.env.GATYUSHA_TELEMETRY_DISABLED = "0";
+
 const config = loadConfig(),
   schema = "telemetry_" + process.pid + "_" + Date.now(),
   admin = new Pool({ connectionString: config.database.dsn });
@@ -113,6 +117,27 @@ test("production receiver stays fixed even when obsolete destination environment
     else process.env.GATYUSHA_TELEMETRY_ENDPOINT = endpoint;
     if (recipient === undefined) delete process.env.GATYUSHA_TELEMETRY_RECIPIENT;
     else process.env.GATYUSHA_TELEMETRY_RECIPIENT = recipient;
+  }
+});
+
+test("reporting is disabled by default and requires an explicit opt-in", () => {
+  const original = process.env.GATYUSHA_TELEMETRY_DISABLED;
+  try {
+    delete process.env.GATYUSHA_TELEMETRY_DISABLED;
+    assert.equal(reportingPolicy().available, false);
+    process.env.GATYUSHA_TELEMETRY_DISABLED = "";
+    assert.equal(reportingPolicy().available, false);
+    process.env.GATYUSHA_TELEMETRY_DISABLED = "true";
+    assert.equal(reportingPolicy().available, false);
+    process.env.GATYUSHA_TELEMETRY_DISABLED = "0";
+    assert.equal(reportingPolicy().available, true);
+    process.env.GATYUSHA_TELEMETRY_DISABLED = "false";
+    assert.equal(reportingPolicy().available, true);
+    process.env.GATYUSHA_TELEMETRY_DISABLED = "1";
+    assert.equal(reportingPolicy().available, false);
+  } finally {
+    if (original === undefined) delete process.env.GATYUSHA_TELEMETRY_DISABLED;
+    else process.env.GATYUSHA_TELEMETRY_DISABLED = original;
   }
 });
 

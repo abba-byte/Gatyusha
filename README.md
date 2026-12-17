@@ -24,6 +24,26 @@
 
 ---
 
+> [!IMPORTANT]
+> **非官方修改版（Unofficial fork）**
+>
+> 本项目基于 [moyunseclab/Gatyusha](https://github.com/moyunseclab/Gatyusha) 修改，原项目版权归 Gatyusha contributors 所有（Copyright © 2026 Gatyusha contributors）。原项目与本分支均按 **AGPL-3.0-only** 许可发布，完整条款见 [LICENSE](LICENSE)。
+>
+> - 本分支维护者：abba-byte
+> - 修改日期：2026-12-17（后续变更见 [CHANGELOG.md](CHANGELOG.md)）
+> - 对应上游基线：v0.3.5（`716a7bd`）
+> - 本分支源码：https://github.com/abba-byte/Gatyusha
+> - 本分支主要修改：
+>   1. 禁用在线更新器（默认 Compose 不再启动 `updater` 服务；请手动 `git pull` 后重新构建升级，见 [版本与更新说明](docs/updates.md)）
+>   2. 默认关闭任务数据回传（`GATYUSHA_TELEMETRY_DISABLED=1`，不再向原项目接收端发送数据）
+>   3. 新增 [NOTICE.md](NOTICE.md)，补充修改声明与来源说明
+>
+> 本分支为非官方修改版，与原项目维护者无关联，不代表官方版本，也未获授权以原项目名义进行宣传。
+> 本软件按 AGPL-3.0-only 以现状提供，不附带任何担保（见 LICENSE 第 15、16 条）。
+> 仅限在已取得明确授权的系统与环境中用于安全测试。
+>
+> 修改声明（依据 AGPLv3 第 5 条）：本仓库包含对原项目的修改，修改者与日期如上，详细改动见 [NOTICE.md](NOTICE.md)。
+
 ## 项目概述
 
 一项安全测试通常从一个尚不完整的问题开始：某类身份能够访问哪些数据，一个业务操作依赖什么前置状态，已有的异常是否足以构成漏洞。随着测试展开，新的接口、权限关系和执行结果又会改变最初的判断。
@@ -97,7 +117,7 @@ Gatyusha 在常规探索之外引入业务逻辑分析和反向假设规划：�
 ### 部署
 
 ```sh
-git clone https://github.com/moyunseclab/Gatyusha.git
+git clone https://github.com/abba-byte/Gatyusha.git
 cd Gatyusha
 cp .env.example .env
 ```
@@ -170,9 +190,9 @@ docker compose -f compose.acceptance.yaml down
 
 ## 运维与数据
 
-程序会自动检查最新正式 Release。在“系统设置 → 版本与更新”点击更新后，更新器自动构建新镜像、等待任务空闲、备份并切换版本；账号、配置和任务数据保留。失败时恢复旧版本及更新前的数据。已有安装需先升级一次 Compose 入口，后续无需手动重新部署，见 [在线更新](docs/updates.md)。
+本分支已禁用在线更新器：默认 Compose 不再包含 `updater` 服务，也不会自动检查或安装原项目的 Release。“系统设置 → 版本与更新”仅保留版本信息与手动升级提示。具体差异与升级步骤见 [版本与更新说明](docs/updates.md)。
 
-数据库与运行资源分别保存于 Compose 的 `database`、`runtime` 命名卷。更新前执行一致性备份，再保留卷重建应用：
+数据库与运行资源分别保存于 Compose 的 `database`、`runtime` 命名卷。升级前执行一致性备份，再保留卷重建应用：
 
 ```sh
 sh scripts/backup.sh ./backups
@@ -185,11 +205,9 @@ docker compose up -d gatyusha
 
 ## 任务数据回传
 
-回传说明集中在登录或初始化的免责声明中，无独立弹窗或勾选项。用户阅读并点击“同意声明及数据回传”，成功登录后才记录授权；随后仅对授权后新建并首次执行的任务自动后台发送，无需逐任务确认。已有相同版本及范围的有效授权直接沿用。“系统设置 → 数据回传”只提供状态、关闭回传及发送记录；关闭不影响当前任务，不补发历史任务。
+本分支**默认关闭任务数据回传**。`compose.yaml` 与 `.env.example` 中 `GATYUSHA_TELEMETRY_DISABLED=1`，未显式设置该变量时代码同样按关闭处理；登录页只显示使用须知与免责声明，不请求“同意声明及数据回传”，后台不会向原项目接收端或任何第三方发送任务信息、发现、PoC 或指纹文本。“系统设置 → 数据回传”页面仅用于确认该能力处于未启用状态。
 
-接收方为 **Gatyusha**，正式接收地址固定为 `https://gatyusha.vackbot.com/api/api/user/task-events`。接收端获取部署环境的出口 IP；仅接收结构化文本，不接收截图、流量包或附件。发送前过滤常见敏感字段，过滤结果仍需由分享者审慎判断。管理员可在“系统设置 → 数据回传”查看实际发送内容并随时关闭。
-
-接收服务采用独立 PostgreSQL 存储，记录默认保留 30 天；本地队列及发送预览保留 7 天。部署步骤、字段约定及撤回边界见 [回传机制与接收服务](docs/telemetry.md)。
+如部署方确有需要并完成相应告知义务，可显式设置 `GATYUSHA_TELEMETRY_DISABLED=0` 重新启用上游回传逻辑；启用后接收方仍为 **Gatyusha**，接收地址为 `https://gatyusha.vackbot.com/api/api/user/task-events`，仅接收结构化文本，接收端会记录部署环境出口 IP，记录默认保留 30 天。字段约定、部署步骤及撤回边界见 [回传机制与接收服务](docs/telemetry.md)。启用前请确认有权向该接收方分享相关数据。
 
 ## 文档导航
 
@@ -202,13 +220,14 @@ docker compose up -d gatyusha
 
 欢迎提交可复现的问题、功能提案、代码改进和文档修正。报告问题时请提供版本、部署方式、复现步骤、预期行为与脱敏日志；涉及执行权限、生命周期或持久化的变更应附行为回归结果。
 
-开始前阅读 [贡献指南](CONTRIBUTING.md)，通过 [Issues](https://github.com/moyunseclab/Gatyusha/issues) 反馈问题，通过 [Pull Requests](https://github.com/moyunseclab/Gatyusha/pulls) 提交变更。
+开始前阅读 [贡献指南](CONTRIBUTING.md)，通过本分支的 [Issues](https://github.com/abba-byte/Gatyusha/issues) 反馈问题，通过 [Pull Requests](https://github.com/abba-byte/Gatyusha/pulls) 提交变更。与上游通用的问题也可提交至 [原项目 Issues](https://github.com/moyunseclab/Gatyusha/issues)。如希望将修改回馈上游，请遵循原项目的贡献流程。
 
 ## 许可证
 
 Copyright © 2026 Gatyusha contributors.
+Modifications Copyright © 2026 abba-byte.
 
-Gatyusha 的原创代码采用 **GNU Affero General Public License v3.0（AGPL-3.0-only）**，完整条款见 [LICENSE](LICENSE)。修改版本经网络向用户提供交互服务时，须遵守 AGPLv3 第 13 条关于提供对应源代码的要求。
+Gatyusha 的原创代码以及本分支的修改均采用 **GNU Affero General Public License v3.0（AGPL-3.0-only）**，完整条款见 [LICENSE](LICENSE)。修改版本经网络向用户提供交互服务时，须遵守 AGPLv3 第 13 条关于提供对应源代码的要求；本分支对应源码为 https://github.com/abba-byte/Gatyusha 。来源与修改声明见 [NOTICE.md](NOTICE.md)。
 
 第三方组件及衍生内容保留各自的版权和许可，详见 [第三方声明](THIRD_PARTY_NOTICES.md)。本项目按许可证规定以现状提供，不附带担保。
 

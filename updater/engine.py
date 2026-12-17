@@ -18,7 +18,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlencode, urlparse
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-REPO = 'moyunseclab/Gatyusha'
+REPO = 'abba-byte/Gatyusha'
 VERSION = re.compile(r'^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
 TERMINAL = {'completed', 'failed', 'cancelled', 'rolled_back'}
 CUTOVER = {'backing_up', 'restarting', 'restoring'}

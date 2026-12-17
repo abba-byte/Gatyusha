@@ -45,7 +45,7 @@ test("updates are authenticated, forwarded to the private controller, and gated 
                 latest: nextVersion,
                 has_update: true,
                 comparable: true,
-                repo: "moyunseclab/Gatyusha",
+                repo: "abba-byte/Gatyusha",
                 mode: "docker",
               }
             : { id: identifier, phase: "downloading" },

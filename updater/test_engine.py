@@ -51,7 +51,7 @@ class FakeDocker:
 
 
 class FakeGitHub:
-    def latest(self,force=False):return {'tag_name':'v0.2.1','html_url':'https://github.com/moyunseclab/Gatyusha/releases/tag/v0.2.1'}
+    def latest(self,force=False):return {'tag_name':'v0.2.1','html_url':'https://github.com/abba-byte/Gatyusha/releases/tag/v0.2.1'}
     def source(self,release,target,cancelled):Path(target).touch();return 'b'*40
 
 
@@ -205,7 +205,7 @@ class EngineTests(unittest.TestCase):
             self.assertNotIn('version',arguments,'the existing Docker builder transport remains unchanged')
             self.assertTrue(docker.closed)
             self.assertEqual(path.read_bytes(),before)
-            self.assertEqual(updater.status()['repo'],'moyunseclab/Gatyusha')
+            self.assertEqual(updater.status()['repo'],'abba-byte/Gatyusha')
             self.assertTrue(updater.status()['can_apply'])
 
     def test_legacy_project_go_defaults_are_also_forwarded_to_the_docker_build_api(self):
