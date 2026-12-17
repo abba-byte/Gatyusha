@@ -34,7 +34,7 @@
 > - 对应上游基线：v0.3.5（`716a7bd`）
 > - 本分支源码：https://github.com/abba-byte/Gatyusha
 > - 本分支主要修改：
->   1. 禁用在线更新器（默认 Compose 不再启动 `updater` 服务；请手动 `git pull` 后重新构建升级，见 [版本与更新说明](docs/updates.md)）
+>   1. 在线更新指向本分支 `abba-byte/Gatyusha`（只检查和安装本仓库的正式 Release，不跟随原项目更新；见 [版本与更新说明](docs/updates.md)）
 >   2. 默认关闭任务数据回传（`GATYUSHA_TELEMETRY_DISABLED=1`，不再向原项目接收端发送数据）
 >   3. 新增 [NOTICE.md](NOTICE.md)，补充修改声明与来源说明
 >
@@ -190,7 +190,7 @@ docker compose -f compose.acceptance.yaml down
 
 ## 运维与数据
 
-本分支已禁用在线更新器：默认 Compose 不再包含 `updater` 服务，也不会自动检查或安装原项目的 Release。“系统设置 → 版本与更新”仅保留版本信息与手动升级提示。具体差异与升级步骤见 [版本与更新说明](docs/updates.md)。
+程序会检查本分支 `abba-byte/Gatyusha` 的最新正式 Release。在“系统设置 → 版本与更新”点击更新后，更新器自动构建新镜像、等待任务空闲、备份并切换版本；账号、配置和任务数据保留，失败时恢复旧版本及更新前的数据。本分支版本号独立于上游，自 `v1.0.0` 起按 `vX.Y.Z` 发布，详见 [版本与在线更新](docs/updates.md)。
 
 数据库与运行资源分别保存于 Compose 的 `database`、`runtime` 命名卷。升级前执行一致性备份，再保留卷重建应用：
 

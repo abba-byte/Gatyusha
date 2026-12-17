@@ -1,7 +1,7 @@
 name: gatyusha
 services:
   gatyusha:
-    image: ${GATYUSHA_IMAGE:-gatyusha:0.3.6}
+    image: ${GATYUSHA_IMAGE:-gatyusha:1.0.0}
     build:
       context: .
       target: core
@@ -12,6 +12,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      updater:
+        condition: service_started
     ports:
       - "${GATYUSHA_BIND:-127.0.0.1}:${GATYUSHA_PORT:-18887}:18887"
     environment:
@@ -21,8 +23,10 @@ services:
       GATYUSHA_DB_USER: gatyusha
       GATYUSHA_DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       GATYUSHA_TELEMETRY_DISABLED: ${GATYUSHA_TELEMETRY_DISABLED:-1}
+      GATYUSHA_UPDATE_SOCKET: /var/run/gatyusha-updater/control.sock
     volumes:
       - runtime:/var/lib/gatyusha
+      - update_control:/var/run/gatyusha-updater:ro
     shm_size: 1gb
     stop_grace_period: 60s
     healthcheck:
@@ -31,6 +35,18 @@ services:
       timeout: 5s
       start_period: 120s
       retries: 5
+  updater:
+    image: python:3.12-slim
+    restart: unless-stopped
+    command: ["python", "-u", "/updater/server.py"]
+    environment:
+      GATYUSHA_UPDATE_PROJECT: ${COMPOSE_PROJECT_NAME:-gatyusha}
+    volumes:
+      - ./updater:/updater:ro
+      - ./:/project
+      - /var/run/docker.sock:/var/run/docker.sock
+      - update_control:/control
+      - update_backups:/backups
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
@@ -48,3 +64,5 @@ services:
 volumes:
   runtime:
   database:
+  update_control:
+  update_backups:

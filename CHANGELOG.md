@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.0.0 — 2026-12-17（abba-byte fork 在线更新版）
+
+- **恢复在线更新并指向本分支**：默认 Compose 恢复 `updater` 服务、`GATYUSHA_UPDATE_SOCKET` 与 `update_control` / `update_backups` 卷；`updater/engine.py` 与 `pihost/src/updates/service.ts` 指向 `abba-byte/Gatyusha`，只检查并安装本分支的正式 Release，不跟随上游更新。恢复 `docs/updates.md`、`docs/docker-build.md` 与用户指南中的在线更新说明。
+- **版本号独立**：自 `v1.0.0` 起使用本分支独立版本线，不再对齐上游 `0.3.x`；Release 标签与 `pihost/package.json` 版本保持一致，以支持在线更新。
+- **保留 fork 安全默认**：继续默认关闭任务数据回传（`GATYUSHA_TELEMETRY_DISABLED=1`），保留更新后的多语言免责声明、`NOTICE.md`、README 修改声明与第三方声明说明。
+- **验证**：后端类型检查、更新/声明/更新器测试、八语言 i18n 检查、前端生产构建与 `docker compose config` 通过。
+
 ## v0.3.6 — 2026-12-17（abba-byte fork 修改）
 
 基于上游 `moyunseclab/Gatyusha` v0.3.5（`716a7bd`）的非官方修改版，按 AGPL-3.0-only 发布：

@@ -75,7 +75,7 @@ export class UpdateService {
         return this.fallback(force, (error as Error).message);
       }
     }
-    return this.fallback(force, "本分支已禁用在线更新；请拉取仓库源码后执行 docker compose build gatyusha && docker compose up -d gatyusha 手动升级");
+    return this.fallback(force, "当前部署未启用更新器；请先按部署说明升级一次");
   }
   private async fallback(force: boolean, reason: string) {
     const base = {

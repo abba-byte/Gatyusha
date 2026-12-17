@@ -1,25 +1,52 @@
-# 版本与更新
+# 版本与在线更新
 
-本分支（`abba-byte/Gatyusha`）**已禁用在线更新器**。默认 `compose.yaml` 不包含 `updater` 服务，应用不会自动安装原项目 `moyunseclab/Gatyusha` 发布的 Release。`updater/` 目录仅作为上游源码参考保留，不参与本分支的部署流程。
+Gatyusha 自动检查本分支仓库 `abba-byte/Gatyusha` 的最新正式 GitHub Release（不跟随上游 `moyunseclab/Gatyusha` 的发布）。预发布版本、开发分支和未发布的标签不进入更新通道。登录后首次检查，之后每 30 分钟检查一次；用户在“系统设置 → 版本与更新”点击更新才会安装。网络不可达或 GitHub 限流时显示原因，当前程序继续运行。
 
-## 手动升级
+## 首次接入
 
-升级前先备份数据库与运行卷（见 [备份恢复](backup.md)），再拉取本仓库源码并重新构建：
+新版默认 Compose 包含独立的 `updater` 服务。已有安装需先保留原 `.env` 和命名卷，升级一次部署入口：
 
 ```sh
-sh scripts/backup.sh ./backups
 git pull --ff-only
-docker compose build gatyusha
-docker compose up -d gatyusha
+docker compose up -d --build
 ```
 
-- 升级前查看 [CHANGELOG.md](../CHANGELOG.md) 与上游变更，确认数据库迁移与兼容性。
-- 不要执行 `docker compose down -v`，否则会删除持久化卷。
-- 运行 `docker compose ps` 与 `docker compose logs -f gatyusha` 检查健康状态。
-- 升级不会覆盖 `.env`、`database` 卷与 `runtime` 卷；源码中的本地修改请先提交或暂存。
+不要重新复制 `.env.example` 或执行 `down -v`。后续日常更新在界面完成，不需要重复这些命令。运行依赖 Docker 的 Linux 容器模式，Linux 主机和 Docker Desktop 均使用同一套流程。
 
-## 与上游的差异
+更新器需要管理该 Compose 项目的应用容器，因此挂载宿主 Docker socket 和项目目录；它不发布主机端口，应用通过私有 Unix socket 提交更新请求。Docker socket 赋予更新器宿主 Docker 管理能力，应由部署管理员控制项目源码及本机访问。应用容器本身不挂载 Docker socket。
 
-- 上游版通过 `updater` 服务自动检查并安装 `moyunseclab/Gatyusha` 的 Release；本分支默认不启用该机制，避免把二开改动覆盖回官方版本。
-- 本分支的版本检查接口（`/api/update/check`）仅用于参考，不提供安装能力；“系统设置 → 版本与更新”页面会显示在线更新已禁用及手动升级提示。
-- 如确需恢复在线更新流程，请自行评估并修改 `compose.yaml`、`updater/engine.py`（`REPO`）与 `pihost/src/updates/service.ts`（`UPDATE_REPO`），同时遵守 AGPL-3.0-only 的对应源码提供义务，并在 README 与本文件中如实说明。
+Go 构建下载源、校验源及缓存说明见 [Docker 构建配置](docker-build.md)。新增的部署 `.env` 构建参数读取属于宿主更新器能力；已有实例须按该文档显式升级更新器，不能仅靠应用镜像在线更新生效，update-control 协议仍为 1。
+
+## 更新过程
+
+1. 从本分支固定 GitHub 仓库 `abba-byte/Gatyusha` 获取正式 Release，解析标签对应的确切提交，下载该提交的源码。校验源码路径、包版本和构建入口，不执行客户端提供的下载地址或命令。
+2. 使用本机 Docker 缓存构建独立的新镜像，保留当前镜像类型（core、analysis、fingerprints 或 analysis-fingerprints）。首版使用源码增量构建，所需时间取决于依赖下载、磁盘和本机算力，并非直接下载预构建镜像。
+3. 等待正在执行的任务、对话、报告和请求结束，获取短暂的维护门禁。暂停任务保持暂停；仅创建而未运行的任务不阻止更新。下载、构建和等待阶段可以取消。
+   等待状态会列出占用的任务、岗位、会话或请求及持续时间。确认数据库任务、对话和后台操作均已空闲后，应用在维护门禁内关闭遗留的闲置会话并等待清理完成；初始化、执行、写入或清理失败的会话仍会阻止切换。并发的就绪检查共享同一次检查结果，不会把正在检查或清理误报为就绪。此逻辑位于应用内，兼容更新控制协议 1，无需修改宿主更新器。
+4. 停止应用，通过本项目 PostgreSQL 的 `pg_dump` 备份数据库，并备份完整运行卷。备份未完成时不启动新版本。
+5. 切换期间保留原容器，使用原来的端口、网络、命名卷和部署参数启动新容器。只有健康检查通过且运行版本与所选 Release 一致，才认定更新成功。成功后移除已停止的旧容器，保留旧镜像、容器配置快照和数据备份，避免产生重复的 Compose 服务副本。
+6. 更新项目 `.env` 中的 `GATYUSHA_IMAGE`，以便以后普通的 `docker compose up -d` 继续使用新镜像。其他环境变量保留，Git 工作目录中的业务源码不会被自动覆盖。
+
+切换时服务有短暂中断，页面会等待服务恢复并重新加载。进度记录保存在独立控制卷中，刷新页面后仍可查看。构建步骤不显示虚构百分比或预计完成时间。
+
+## 失败与恢复
+
+切换前失败，继续使用原版本。切换后失败，停止新容器，使用更新前的数据库和运行卷备份恢复，再启动旧版本；不会只回退程序而留下已经迁移的数据。恢复失败时保留备份并报告实际错误，需要管理员处理。
+
+备份保存于 Compose 的 `update_backups` 命名卷，按更新作业 ID 分目录存放。界面显示目录位置。备份包含账号、模型配置和任务数据，应按部署数据管理；不会因重新创建应用容器丢失，也不会自动上传。当前不自动删除历史备份，管理员可在确认新版本稳定并另存必要备份后清理。
+
+更新器重启时读取持久化进度：切换尚未开始则保留当前应用，切换已经开始则检查新版本或恢复旧版本。诊断可使用：
+
+```sh
+docker compose logs --tail=100 updater
+docker compose logs --tail=100 gatyusha
+docker compose ps
+```
+
+## 支持范围
+
+一键更新面向默认 Compose 的单应用、本项目 PostgreSQL 和运行命名卷部署，使用项目根目录的 `.env`。支持随项目提供的分析、指纹与网络 Compose 扩展；自定义 Compose 文件、其他环境文件、外部数据库、自定义应用配置、多个应用副本或不具备 Docker 管理权限的部署会显示原因并禁用安装按钮，继续提供版本检查；应使用自身运维流程更新。
+
+`updater/` 是稳定的宿主更新控制器，在线更新替换应用镜像。若未来发布需要修改更新控制协议或 Compose 拓扑，会单独说明一次性接入步骤。离线安装仍可使用发布包及原有备份恢复流程。
+
+协议参考：[GitHub Releases API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) · [Docker Engine API](https://docs.docker.com/reference/api/engine/)。
