@@ -1,6 +1,6 @@
 # 更新日志
 
-## 未发布 — 2026-12-17（abba-byte fork 修改）
+## v0.3.6 — 2026-12-17（abba-byte fork 修改）
 
 基于上游 `moyunseclab/Gatyusha` v0.3.5（`716a7bd`）的非官方修改版，按 AGPL-3.0-only 发布：
 
