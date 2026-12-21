@@ -2,7 +2,7 @@
 
 登录与首次初始化使用同一份声明，来源为 [disclaimer.md](../pihost/resources/legal/disclaimer.md)，通过无需登录的 `GET /api/auth/disclaimer` 读取。全文保留十四条结构，生效日期为 2026-11-20。
 
-> **本分支修改说明：** `abba-byte/Gatyusha` 将第七条中的回传说明改为“默认不启用数据回传，仅在部署方显式设置 `GATYUSHA_TELEMETRY_DISABLED=0` 后按上游机制处理”，并同步更新七种语言译文与 `translations.json` 的内容哈希。声明正文变化后版本号自动更新，旧确认记录不能沿用。回传禁用时登录页只展示普通声明确认文案，不显示“同意声明及数据回传”。
+> **本仓库修改说明：** `abba-byte/Gatyusha` 将第七条中的回传说明改为“默认不启用数据回传，仅在部署方显式设置 `GATYUSHA_TELEMETRY_DISABLED=0` 后按上游机制处理”，并同步更新七种语言译文与 `translations.json` 的内容哈希。声明正文变化后版本号自动更新，旧确认记录不能沿用。回传禁用时登录页只展示普通声明确认文案，不显示“同意声明及数据回传”。
 
 ## 确认流程
 

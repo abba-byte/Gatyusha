@@ -18,20 +18,20 @@
 
 ### 修改内容摘要
 
-1. **在线更新指向本分支**：保留并启用默认 Compose 的 `updater` 服务、私有控制 socket 与 `update_control` / `update_backups` 卷；`updater/engine.py` 与 `pihost/src/updates/service.ts` 的目标仓库改为 `abba-byte/Gatyusha`，只检查并安装本分支的正式 Release，不跟随上游更新。`docs/updates.md` 与 `README.md` 同步改写。
+1. **在线更新指向本仓库**：保留并启用默认 Compose 的 `updater` 服务、私有控制 socket 与 `update_control` / `update_backups` 卷；`updater/engine.py` 与 `pihost/src/updates/service.ts` 的目标仓库改为 `abba-byte/Gatyusha`，只检查并安装本仓库的正式 Release，不跟随上游更新。`docs/updates.md` 与 `README.md` 同步改写。
 2. **默认关闭任务数据回传**：`compose.yaml` 与 `.env.example` 的 `GATYUSHA_TELEMETRY_DISABLED` 默认值由 `0` 改为 `1`；`pihost/src/domains/telemetry/policy.ts` 在未设置该环境变量时同样禁用，仅显式设置 `0` / `false` 才启用上游回传逻辑。回传禁用时登录页只展示使用须知与免责声明，不请求数据回传授权。
-3. **更新法律声明文本**：同步修改 `pihost/resources/legal/disclaimer.md` 第七条中的回传说明、七种语言译文及 `translations.json` 哈希，如实说明本分支默认关闭回传。
-4. **补充来源与维护说明**：新增本 `NOTICE.md` 与 `README.md` 顶部修改声明；`AGENTS.md` 改为本分支的维护约定；`THIRD_PARTY_NOTICES.md` 补充本分支说明。`LICENSE` 原文与全部第三方许可证、版权声明均未改动或删除。
-5. **独立版本号**：自 `v1.0.0` 起使用本分支独立版本号，与上游 `0.3.x` 版本号解耦；Release 标签与 `pihost/package.json` 版本保持一致，以支持在线更新。
+3. **更新法律声明文本**：同步修改 `pihost/resources/legal/disclaimer.md` 第七条中的回传说明、七种语言译文及 `translations.json` 哈希，如实说明本仓库默认关闭回传。
+4. **补充来源与维护说明**：新增本 `NOTICE.md` 与 `README.md` 顶部修改声明；`AGENTS.md` 改为本仓库的维护约定；`THIRD_PARTY_NOTICES.md` 补充本仓库说明。`LICENSE` 原文与全部第三方许可证、版权声明均未改动或删除。
+5. **独立版本号**：自 `2026.12.0` 起采用日期版本 `YYYY.MM.PATCH`，与上游 `0.3.x` 版本号解耦；Release 标签使用 `vYYYY.MM.PATCH` 并与 `pihost/package.json` 的版本保持一致，以支持在线更新。
 
 各次修改的完整记录见 [CHANGELOG.md](CHANGELOG.md) 与 Git 提交历史。
 
 ## 二、许可
 
 - 原项目原创部分继续适用 AGPL-3.0-only，版权归 Gatyusha contributors 所有。
-- 本分支修改者新增或修改的部分，同样以 AGPL-3.0-only 许可提供，版权归 abba-byte 所有。
+- 本仓库修改者新增或修改的部分，同样以 AGPL-3.0-only 许可提供，版权归 abba-byte 所有。
 - 本仓库整体按 AGPL-3.0-only 分发，不附带任何担保（见 AGPLv3 第 15、16 条）。
-- 本分支不附加任何限制 AGPLv3 所授予权利的条款；如仓库内其他声明与本许可冲突，以 AGPL-3.0-only 及相应第三方许可证为准。
+- 本仓库不附加任何限制 AGPLv3 所授予权利的条款；如仓库内其他声明与本许可冲突，以 AGPL-3.0-only 及相应第三方许可证为准。
 
 ## 三、第三方内容
 
@@ -47,14 +47,14 @@
 
 ## 四、商标与官方关系
 
-- 本分支为非官方修改版，与原项目维护者无关联，未获授权以原项目名义宣传或暗示官方背书。
+- 本仓库为独立维护的修改版本，与原项目维护者无关联，不代表官方版本，未获授权以原项目名义宣传或暗示官方背书。
 - “Gatyusha” 名称、Logo 及相关标识的权利归其各自权利人所有。
 
 ## 五、对应源码
 
 - 源码仓库：https://github.com/abba-byte/Gatyusha
 - 每个 GitHub Release 及容器镜像均对应本仓库中同名 tag（tag 版本号与 `pihost/package.json` 的 `version` 一致），可用于获取完整对应源码。
-- 如通过本分支部署网络服务，请在登录页、关于页或项目说明中保留指向上述仓库对应版本的源码链接。
+- 如通过本仓库部署网络服务，请在登录页、关于页或项目说明中保留指向上述仓库对应版本的源码链接。
 
 ## 六、联系方式
 

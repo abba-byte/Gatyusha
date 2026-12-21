@@ -100,7 +100,7 @@ COPY web/src/ /opt/gatyusha/web/src/
 COPY pihost/tsconfig.json ./
 
 FROM runtime-base AS core
-ARG GATYUSHA_VERSION=1.0.0
+ARG GATYUSHA_VERSION=2026.12.0
 ARG GATYUSHA_COMMIT=local
 LABEL org.opencontainers.image.version=$GATYUSHA_VERSION org.opencontainers.image.revision=$GATYUSHA_COMMIT io.gatyusha.managed-updates="1" io.gatyusha.variant="core"
 COPY --from=frontend-build /build/web/out/ /opt/gatyusha/web/

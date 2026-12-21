@@ -24,26 +24,6 @@
 
 ---
 
-> [!IMPORTANT]
-> **非官方修改版（Unofficial fork）**
->
-> 本项目基于 [moyunseclab/Gatyusha](https://github.com/moyunseclab/Gatyusha) 修改，原项目版权归 Gatyusha contributors 所有（Copyright © 2026 Gatyusha contributors）。原项目与本分支均按 **AGPL-3.0-only** 许可发布，完整条款见 [LICENSE](LICENSE)。
->
-> - 本分支维护者：abba-byte
-> - 修改日期：2026-12-17（后续变更见 [CHANGELOG.md](CHANGELOG.md)）
-> - 对应上游基线：v0.3.5（`716a7bd`）
-> - 本分支源码：https://github.com/abba-byte/Gatyusha
-> - 本分支主要修改：
->   1. 在线更新指向本分支 `abba-byte/Gatyusha`（只检查和安装本仓库的正式 Release，不跟随原项目更新；见 [版本与更新说明](docs/updates.md)）
->   2. 默认关闭任务数据回传（`GATYUSHA_TELEMETRY_DISABLED=1`，不再向原项目接收端发送数据）
->   3. 新增 [NOTICE.md](NOTICE.md)，补充修改声明与来源说明
->
-> 本分支为非官方修改版，与原项目维护者无关联，不代表官方版本，也未获授权以原项目名义进行宣传。
-> 本软件按 AGPL-3.0-only 以现状提供，不附带任何担保（见 LICENSE 第 15、16 条）。
-> 仅限在已取得明确授权的系统与环境中用于安全测试。
->
-> 修改声明（依据 AGPLv3 第 5 条）：本仓库包含对原项目的修改，修改者与日期如上，详细改动见 [NOTICE.md](NOTICE.md)。
-
 ## 项目概述
 
 一项安全测试通常从一个尚不完整的问题开始：某类身份能够访问哪些数据，一个业务操作依赖什么前置状态，已有的异常是否足以构成漏洞。随着测试展开，新的接口、权限关系和执行结果又会改变最初的判断。
@@ -51,6 +31,16 @@
 Gatyusha 围绕这一过程组织安全研究。它接收用户给出的目标与约束，将问题转化为可执行的验证方向，协调业务建模与工具执行，再把获得的事实送回规划过程。任务因而可以随着证据逐步展开，研究人员也能在过程中补充条件、检查判断依据或暂停执行。
 
 平台支持 Web / API 安全测试、业务逻辑分析、源码审计与漏洞复测。其架构重点是将**业务前提的变化、探索资源的分配与研究结论的修订**纳入同一条状态反馈链，使任务能够依据新事实调整方向，并对已有判断进行复核与追溯。
+
+## 与原版的差异
+
+本仓库基于 [moyunseclab/Gatyusha](https://github.com/moyunseclab/Gatyusha) v0.3.5（`716a7bd`）独立维护，核心功能与数据库结构未改变，主要差异如下（完整清单与验证方式见 [与原版的差异](docs/changes-from-upstream.md)）：
+
+- **在线更新**：更新通道指向本仓库 `abba-byte/Gatyusha` 的正式 Release，不跟随上游更新；版本号改为日期版本 `YYYY.MM.PATCH`（首个版本 `2026.12.0`）。
+- **任务数据回传**：默认关闭（`GATYUSHA_TELEMETRY_DISABLED=1`），未设置该变量时同样禁用；仅显式设为 `0` / `false` 才启用上游回传逻辑。
+- **法律声明**：同步更新八种语言的使用须知与免责声明，如实说明默认不回传。
+- **维护文档**：新增 `NOTICE.md` 与原版差异说明；README、`AGENTS.md`、`CHANGELOG.md` 与部署文档同步调整。
+- **未改变**：`LICENSE`、原项目版权声明、第三方组件及其许可证均保持原样。
 
 ## 架构设计与创新
 
@@ -190,7 +180,7 @@ docker compose -f compose.acceptance.yaml down
 
 ## 运维与数据
 
-程序会检查本分支 `abba-byte/Gatyusha` 的最新正式 Release。在“系统设置 → 版本与更新”点击更新后，更新器自动构建新镜像、等待任务空闲、备份并切换版本；账号、配置和任务数据保留，失败时恢复旧版本及更新前的数据。本分支版本号独立于上游，自 `v1.0.0` 起按 `vX.Y.Z` 发布，详见 [版本与在线更新](docs/updates.md)。
+程序会检查本仓库 `abba-byte/Gatyusha` 的最新正式 Release。在“系统设置 → 版本与更新”点击更新后，更新器自动构建新镜像、等待任务空闲、备份并切换版本；账号、配置和任务数据保留，失败时恢复旧版本及更新前的数据。版本号采用日期版本 `YYYY.MM.PATCH`（首个版本 `2026.12.0`），与上游 `0.3.x` 版本线解耦，详见 [版本与在线更新](docs/updates.md)。
 
 数据库与运行资源分别保存于 Compose 的 `database`、`runtime` 命名卷。升级前执行一致性备份，再保留卷重建应用：
 
@@ -205,7 +195,7 @@ docker compose up -d gatyusha
 
 ## 任务数据回传
 
-本分支**默认关闭任务数据回传**。`compose.yaml` 与 `.env.example` 中 `GATYUSHA_TELEMETRY_DISABLED=1`，未显式设置该变量时代码同样按关闭处理；登录页只显示使用须知与免责声明，不请求“同意声明及数据回传”，后台不会向原项目接收端或任何第三方发送任务信息、发现、PoC 或指纹文本。“系统设置 → 数据回传”页面仅用于确认该能力处于未启用状态。
+本仓库**默认关闭任务数据回传**。`compose.yaml` 与 `.env.example` 中 `GATYUSHA_TELEMETRY_DISABLED=1`，未显式设置该变量时代码同样按关闭处理；登录页只显示使用须知与免责声明，不请求“同意声明及数据回传”，后台不会向原项目接收端或任何第三方发送任务信息、发现、PoC 或指纹文本。“系统设置 → 数据回传”页面仅用于确认该能力处于未启用状态。
 
 如部署方确有需要并完成相应告知义务，可显式设置 `GATYUSHA_TELEMETRY_DISABLED=0` 重新启用上游回传逻辑；启用后接收方仍为 **Gatyusha**，接收地址为 `https://gatyusha.vackbot.com/api/api/user/task-events`，仅接收结构化文本，接收端会记录部署环境出口 IP，记录默认保留 30 天。字段约定、部署步骤及撤回边界见 [回传机制与接收服务](docs/telemetry.md)。启用前请确认有权向该接收方分享相关数据。
 
@@ -214,20 +204,20 @@ docker compose up -d gatyusha
 - **使用与配置：**[快速入门](docs/user-guide/quickstart.md)、[任务管理](docs/user-guide/tasks.md)、[LLM 配置](docs/user-guide/llm.md)、[Agent 配置](docs/user-guide/agents.md)。
 - **建模与证据：**[业务建模](docs/user-guide/modeling.md)、[流量管理](docs/user-guide/traffic.md)、[发现管理](docs/user-guide/findings.md)、[报告作业](docs/report-jobs-and-overview.md)。
 - **开发与部署：**[后端说明](pihost/README.md)、[可选扩展](docs/extensions.md)、[工作空间](docs/user-guide/workspace.md)、[备份恢复](docs/backup.md)。
-- **验证与变更：**[测试说明](pihost/docs/reference-tests.md)、[首版验收](docs/validation.md)、[更新记录](docs/update-2026-11-16.md)。
+- **验证与变更：**[测试说明](pihost/docs/reference-tests.md)、[首版验收](docs/validation.md)、[更新记录](docs/update-2026-11-16.md)、[与原版的差异](docs/changes-from-upstream.md)。
 
 ## 参与贡献
 
 欢迎提交可复现的问题、功能提案、代码改进和文档修正。报告问题时请提供版本、部署方式、复现步骤、预期行为与脱敏日志；涉及执行权限、生命周期或持久化的变更应附行为回归结果。
 
-开始前阅读 [贡献指南](CONTRIBUTING.md)，通过本分支的 [Issues](https://github.com/abba-byte/Gatyusha/issues) 反馈问题，通过 [Pull Requests](https://github.com/abba-byte/Gatyusha/pulls) 提交变更。与上游通用的问题也可提交至 [原项目 Issues](https://github.com/moyunseclab/Gatyusha/issues)。如希望将修改回馈上游，请遵循原项目的贡献流程。
+开始前阅读 [贡献指南](CONTRIBUTING.md)，通过本仓库的 [Issues](https://github.com/abba-byte/Gatyusha/issues) 反馈问题，通过 [Pull Requests](https://github.com/abba-byte/Gatyusha/pulls) 提交变更。与上游通用的问题也可提交至 [原项目 Issues](https://github.com/moyunseclab/Gatyusha/issues)。如希望将修改回馈上游，请遵循原项目的贡献流程。
 
 ## 许可证
 
 Copyright © 2026 Gatyusha contributors.
 Modifications Copyright © 2026 abba-byte.
 
-Gatyusha 的原创代码以及本分支的修改均采用 **GNU Affero General Public License v3.0（AGPL-3.0-only）**，完整条款见 [LICENSE](LICENSE)。修改版本经网络向用户提供交互服务时，须遵守 AGPLv3 第 13 条关于提供对应源代码的要求；本分支对应源码为 https://github.com/abba-byte/Gatyusha 。来源与修改声明见 [NOTICE.md](NOTICE.md)。
+Gatyusha 的原创代码以及本仓库的修改均采用 **GNU Affero General Public License v3.0（AGPL-3.0-only）**，完整条款见 [LICENSE](LICENSE)。修改版本经网络向用户提供交互服务时，须遵守 AGPLv3 第 13 条关于提供对应源代码的要求；本仓库对应源码为 https://github.com/abba-byte/Gatyusha 。来源与修改声明见 [NOTICE.md](NOTICE.md)。
 
 第三方组件及衍生内容保留各自的版权和许可，详见 [第三方声明](THIRD_PARTY_NOTICES.md)。本项目按许可证规定以现状提供，不附带担保。
 

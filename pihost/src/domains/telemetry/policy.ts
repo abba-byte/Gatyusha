@@ -16,7 +16,7 @@ export interface ReportingOptions {
 
 export function reportingPolicy(options: ReportingOptions = {}) {
   // Explicit options are for isolated test hosts. Production uses the fixed project receiver.
-  // This fork disables reporting by default: only an explicit GATYUSHA_TELEMETRY_DISABLED=0
+  // This repository disables reporting by default: only an explicit GATYUSHA_TELEMETRY_DISABLED=0
   // (or false) opts in, and users still have to consent separately in the login notice.
   const disabledByDefault = !["0", "false"].includes(
     (process.env.GATYUSHA_TELEMETRY_DISABLED ?? "1").trim().toLowerCase(),

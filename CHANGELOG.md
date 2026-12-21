@@ -1,20 +1,28 @@
 # 更新日志
 
-## v1.0.0 — 2026-12-17（abba-byte fork 在线更新版）
+## 2026.12.0 — 2026-12-21
 
-- **恢复在线更新并指向本分支**：默认 Compose 恢复 `updater` 服务、`GATYUSHA_UPDATE_SOCKET` 与 `update_control` / `update_backups` 卷；`updater/engine.py` 与 `pihost/src/updates/service.ts` 指向 `abba-byte/Gatyusha`，只检查并安装本分支的正式 Release，不跟随上游更新。恢复 `docs/updates.md`、`docs/docker-build.md` 与用户指南中的在线更新说明。
-- **版本号独立**：自 `v1.0.0` 起使用本分支独立版本线，不再对齐上游 `0.3.x`；Release 标签与 `pihost/package.json` 版本保持一致，以支持在线更新。
-- **保留 fork 安全默认**：继续默认关闭任务数据回传（`GATYUSHA_TELEMETRY_DISABLED=1`），保留更新后的多语言免责声明、`NOTICE.md`、README 修改声明与第三方声明说明。
+- **重新规划版本号**：改用日期版本 `YYYY.MM.PATCH`，首个版本为 `2026.12.0`；`pihost`、`web` 的 `package.json`、lockfile、`Dockerfile`、`compose.yaml` 与 `.env.example` 同步更新。
+- **清理仓库展示**：移除 README 顶部的 IMPORTANT 提示与仓库关系表述，仓库作为独立项目维护；删除旧的 Release 记录，保留完整 Git 历史与 AGPL 来源声明。
+- **补充与原版的差异说明**：新增 `docs/changes-from-upstream.md`，并在 README 增加“与原版的差异”一节，逐项列出在线更新、数据回传、法律声明和文档变化。
+- **保留安全默认**：在线更新指向 `abba-byte/Gatyusha`；任务数据回传默认关闭（`GATYUSHA_TELEMETRY_DISABLED=1`）；免责声明、`NOTICE.md` 与第三方声明保持有效。
 - **验证**：后端类型检查、更新/声明/更新器测试、八语言 i18n 检查、前端生产构建与 `docker compose config` 通过。
 
-## v0.3.6 — 2026-12-17（abba-byte fork 修改）
+## v1.0.0 — 2026-12-17（在线更新版）
 
-基于上游 `moyunseclab/Gatyusha` v0.3.5（`716a7bd`）的非官方修改版，按 AGPL-3.0-only 发布：
+- **恢复在线更新并指向本仓库**：默认 Compose 恢复 `updater` 服务、`GATYUSHA_UPDATE_SOCKET` 与 `update_control` / `update_backups` 卷；`updater/engine.py` 与 `pihost/src/updates/service.ts` 指向 `abba-byte/Gatyusha`，只检查并安装本仓库的正式 Release，不跟随上游更新。恢复 `docs/updates.md`、`docs/docker-build.md` 与用户指南中的在线更新说明。
+- **版本号独立**：自 `v1.0.0` 起使用本仓库独立版本线，不再对齐上游 `0.3.x`；Release 标签与 `pihost/package.json` 版本保持一致，以支持在线更新。
+- **保留安全默认**：继续默认关闭任务数据回传（`GATYUSHA_TELEMETRY_DISABLED=1`），保留更新后的多语言免责声明、`NOTICE.md`、README 修改声明与第三方声明说明。
+- **验证**：后端类型检查、更新/声明/更新器测试、八语言 i18n 检查、前端生产构建与 `docker compose config` 通过。
+
+## v0.3.6 — 2026-12-17（仓库修改版）
+
+基于上游 `moyunseclab/Gatyusha` v0.3.5（`716a7bd`）的修改版本，按 AGPL-3.0-only 发布：
 
 - **禁用在线更新器**：从 `compose.yaml` 移除 `updater` 服务及其 `depends_on`、`GATYUSHA_UPDATE_SOCKET` 挂载与 `update_control` / `update_backups` 卷；`updater/engine.py` 与 `pihost/src/updates/service.ts` 的目标仓库改为 `abba-byte/Gatyusha`，版本与更新页面提示手动升级。`docs/updates.md` 与 README 同步改写。
 - **默认关闭任务数据回传**：`compose.yaml` 与 `.env.example` 的 `GATYUSHA_TELEMETRY_DISABLED` 默认值改为 `1`；`pihost/src/domains/telemetry/policy.ts` 在未设置环境变量时同样禁用，仅显式设置 `0` / `false` 才启用上游回传逻辑。
 - **更新法律声明文本**：同步修改使用须知第七条回传说明、七种语言译文与 `translations.json` 哈希；回传禁用时登录页只展示普通声明确认文案。
-- **补充来源与维护说明**：新增 `NOTICE.md` 与 README 顶部修改声明，保留原项目版权、AGPL-3.0-only 许可证及全部第三方声明；`AGENTS.md` 更新为本分支维护约定，`THIRD_PARTY_NOTICES.md` 与 `docs/telemetry.md`、`docs/login-disclaimer.md`、`docs/docker-build.md` 补充分支说明。
+- **补充来源与维护说明**：新增 `NOTICE.md` 与 README 顶部修改声明，保留原项目版权、AGPL-3.0-only 许可证及全部第三方声明；`AGENTS.md` 更新为本仓库维护约定，`THIRD_PARTY_NOTICES.md` 与 `docs/telemetry.md`、`docs/login-disclaimer.md`、`docs/docker-build.md` 补充仓库说明。
 - **验证**：见本仓库提交说明与后续验证记录；未改变数据库结构，未新增迁移。
 
 ## v0.3.5 — 2026-12-10

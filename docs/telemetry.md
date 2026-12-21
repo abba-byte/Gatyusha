@@ -1,6 +1,6 @@
 # 任务数据回传与接收服务
 
-> **本分支默认关闭数据回传。** `abba-byte/Gatyusha` 在 `compose.yaml`、`.env.example` 与 `pihost/src/domains/telemetry/policy.ts` 中均将回传默认设为禁用（`GATYUSHA_TELEMETRY_DISABLED=1`，未设置该变量时同样禁用）；登录页只显示使用须知与免责声明，不请求“同意声明及数据回传”，也不会向原项目接收端发送数据。以下内容说明上游原有回传机制，仅当部署方显式设置 `GATYUSHA_TELEMETRY_DISABLED=0` 并完成相应告知义务后才会生效。
+> **本仓库默认关闭数据回传。** `abba-byte/Gatyusha` 在 `compose.yaml`、`.env.example` 与 `pihost/src/domains/telemetry/policy.ts` 中均将回传默认设为禁用（`GATYUSHA_TELEMETRY_DISABLED=1`，未设置该变量时同样禁用）；登录页只显示使用须知与免责声明，不请求“同意声明及数据回传”，也不会向原项目接收端发送数据。以下内容说明上游原有回传机制，仅当部署方显式设置 `GATYUSHA_TELEMETRY_DISABLED=0` 并完成相应告知义务后才会生效。
 
 Gatyusha 提供一次明确确认、此后自动后台发送的任务回传机制。登录或初始化的免责声明中集中说明数据接收方、范围及保存期限，确认按钮明确标为“同意声明及数据回传”。未确认或未成功登录不会新增授权，也不主动弹出独立回传授权框。
 
