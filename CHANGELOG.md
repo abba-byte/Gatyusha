@@ -1,5 +1,11 @@
 # 更新日志
 
+## 2026.12.1 — 2026-12-22
+
+- **资源级并发锁**：新增迁移 `0135_task_resource_locks.sql` 与按任务/资源键的信号量；`http_request`、`download_file`、`task_browser` 等带 URL 的执行工具按 URL origin、带 `asset_id` 的工具按资产获取租约，默认每 host 并发 2，可通过系统设置 `resource_lock_max_per_host` / `resource_lock_wait_seconds` / `resource_lock_ttl_seconds` 调整；等待超时返回可重试的 `resource-busy` 错误且不计入执行证据；租约带 TTL 与心跳，进程崩溃后自动过期释放；`claimNextIntent` 会跳过资源饱和的意图并在释放后恢复领取。新增 `pihost/tests/resource-locks.test.ts`。
+- **发现级三段证据强制**：独立复核 `submit_finding_verification` 的 `verified` 结论现在必须由当前复核意图当前已认领 attempt 实际完成并取得的 baseline、proof、control 三条有效执行回执（非后台、非失败、非记录类工具）支撑，且三条事实须在各自对应回执完成后取得；可用 `execution_ids` 按顺序显式指定，省略时自动匹配。缺失或失效时拒绝并提示提交 `needs_evidence`；`finding_verifications.evidence_receipts` 保存回执快照，篡改回执、事实失效或复核意图重新认领都会在完成评审、报告发布与状态查询时降级为 `needs_evidence` 并撤回已发布报告；迁移 `0134_finding_verification_receipts.sql` 同步收紧数据库发布门禁并降级历史无回执确认。新增 `pihost/tests/finding-evidence.test.ts`。
+- **统一事实写入口**：`record_fact` 支持可选结构化 `claim`（`context_key` / `subject` / `predicate` / `value`），写入即登记 `task_assertions` 并保留在事实 payload；同一上下文出现不同值时自动登记 `task_conflicts` 并创建一个独立校准意图（`scheduling_class=calibration`、`priority=9`、`derived_from` 新事实）；非法 `claim` 明确报错且不写事实。新增迁移 `0133_claim_graph.sql`（`task_assertions.intent_id` 允许为空）与 `pihost/tests/claim-graph.test.ts`。
+
 ## 2026.12.0 — 2026-12-21
 
 - **重新规划版本号**：改用日期版本 `YYYY.MM.PATCH`，首个版本为 `2026.12.0`；`pihost`、`web` 的 `package.json`、lockfile、`Dockerfile`、`compose.yaml` 与 `.env.example` 同步更新。
