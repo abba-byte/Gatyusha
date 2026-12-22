@@ -10,6 +10,8 @@ import {PlannerOverview} from './planner-overview.ts';
 import {constraintSource} from './constraint-provenance.ts';
 import {normalizeRefs} from '../findings/evidence.ts';
 import {parseClaim,recordClaim} from '../findings/claim-graph.ts';
+import {ingestLegacyClaim} from '../reasoning/store.ts';
+import {swarmDepositForFact} from '../swarm/service.ts';
 import {goTrim} from '../assets/asset-match.ts';
 import {AssetsService} from '../assets/service.ts';
 import {directExplorationScope} from './scope.ts';
@@ -366,12 +368,15 @@ export class ExplorationService {
       payload.evidence_fingerprint=fingerprint([canonical(p.summary),String(p.detail??''),String(p.evidence??''),ids(p.asset_ids).sort((a,b)=>a-b),...(payload.follow_up?[payload.follow_up]:[])]);
       const existing=(await c.query("SELECT id FROM exploration_nodes WHERE task_id=$1 AND kind='fact' AND payload->>'evidence_fingerprint'=$2 LIMIT 1",[taskId,payload.evidence_fingerprint])).rows[0];
       const id=existing?Number(existing.id):await this.add(c,taskId,eid,'fact',payload,'confirmed',origin,5,ids(p.asset_ids));
+      if(intent&&id)await c.query("UPDATE exploration_nodes f SET producer_model=COALESCE(f.producer_model,(SELECT i.producer_model FROM exploration_nodes i WHERE i.id=$2 AND i.task_id=$1)) WHERE f.id=$1 AND f.task_id=$3",[id,intent,taskId]);
       if(existing&&payload.follow_up)await c.query("UPDATE exploration_nodes SET payload=jsonb_set(payload,'{follow_up}',$2::jsonb),content_version=content_version+1,updated_at=now() WHERE id=$1 AND NOT payload ? 'follow_up'",[id,JSON.stringify(payload.follow_up)]);
       if(pocRefs.length){await c.query("UPDATE exploration_nodes SET payload=jsonb_set(payload,'{poc_candidate_ids}',(SELECT jsonb_agg(DISTINCT v) FROM jsonb_array_elements(COALESCE(payload->'poc_candidate_ids','[]'::jsonb)||$2::jsonb) v)) WHERE id=$1",[id,JSON.stringify(pocRefs)]);await pocEvent(c,taskId,'poc_evidence_linked',{fact_id:id,intent_id:intent,candidate_ids:pocRefs});}
       if(huntRefs.length)await c.query("UPDATE exploration_nodes SET payload=jsonb_set(payload,'{hunt_source_ids}',(SELECT jsonb_agg(DISTINCT v) FROM jsonb_array_elements(COALESCE(payload->'hunt_source_ids','[]'::jsonb)||$2::jsonb) v)) WHERE id=$1",[id,JSON.stringify(huntRefs)]);
       if(intent)await this.link(c,eid,intent,'yields',id);
       await recordAssetTestEvidence(c,taskId,id,p,ids(p.asset_ids));
       if(claim)await recordClaim(c,{taskId,factId:id,intentId:intent||null,claim});
+      if(claim)await ingestLegacyClaim(c,{taskId,factId:id,intentId:intent||null,claim});
+      if(intent)await swarmDepositForFact(c,taskId,intent,claim?1.5:1);
       if(attempt!==undefined)await c.query("UPDATE exploration_nodes SET payload=jsonb_set(jsonb_set(payload,'{intent_attempts}',COALESCE(payload->'intent_attempts','{}'::jsonb)||jsonb_build_object($2::text,$3::integer)),'{intent_confirmed_at}',COALESCE(payload->'intent_confirmed_at','{}'::jsonb)||jsonb_build_object($2::text,clock_timestamp())),content_version=content_version+1,updated_at=now() WHERE id=$1",[id,String(intent),attempt]);
       if(p.validation_hypothesis){
         const h=p.validation_hypothesis as HypothesisInput;

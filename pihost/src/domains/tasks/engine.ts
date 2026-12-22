@@ -5,6 +5,10 @@ import {StrategicPlanning,STRATEGY_TOOLS,type StrategyRound} from '../strategic/
 import {specialistRoles,type SpecialistRole} from '../strategic/settings.ts';
 import {finishStrategyDispatch} from '../strategic/scheduling.ts';
 import {AdaptiveOrchestration,ADAPTIVE_TOOLS,ADAPTIVE_WORKER_GUIDANCE,ADAPTIVE_PLANNER_GUIDANCE} from './adaptive.ts';
+import {ReasoningOrchestration,REASONING_TOOLS,REASONING_PLANNER_TOOLS,REASONING_WORKER_GUIDANCE,REASONING_PLANNER_GUIDANCE} from '../reasoning/tools.ts';
+import {rebalanceSwarm} from '../swarm/service.ts';
+import {ScoutPool} from '../swarm/scout-pool.ts';
+import {rosterFromPlan} from '../swarm/population.ts';
 import {ExperienceService,EXPERIENCE_TOOLS,EXPERIENCE_WORKER_GUIDANCE,EXPERIENCE_PLANNER_GUIDANCE} from './experience.ts';
 import {executionConstraints,readTaskPolicy,taskPolicyFromRow} from './freescope.ts';
 import {readEfficiencyOptions} from './efficiency-settings.ts';
@@ -166,6 +170,7 @@ export class TaskEngine {
   private readonly work=new Map<number,{taskId:number;abort:AbortController;session?:HostedSession;steering:string[];skipTools:number;finishing:boolean;knowledge:KnowledgeInbox;fingerprintRevision?:number;pocRevision?:number;modelingRevision?:string;experienceCheckedAt?:number;revokedExperience?:string}>();
   readonly graph: ExplorationService;
   readonly adaptive:AdaptiveOrchestration;
+  readonly reasoning:ReasoningOrchestration;
   readonly experience:ExperienceService;
   readonly strategy:StrategicPlanning;
   readonly team:TeamMessages;
@@ -198,6 +203,7 @@ export class TaskEngine {
     this.team=new TeamMessages(pool,(task,recipient,intent)=>{this.notify(task);if(recipient==='worker'&&intent&&this.work.has(intent))void this.team.inbox(task,'worker',intent).then(messages=>this.steerWork(task,intent,'团队新交接：'+JSON.stringify(messages))).catch(()=>{});});
     this.strategy=new StrategicPlanning(pool);
     this.adaptive=new AdaptiveOrchestration(pool,id=>{this.notify(id);void this.stopInvalidatedWork(id).catch(error=>console.warn('[adaptive] stale worker cancellation',error));},async ctx=>{const work=this.work.get(ctx.intentId??0);if(!work||work.taskId!==ctx.taskId)throw Error('只能收口当前Worker意图');work.finishing=true;});
+    this.reasoning=new ReasoningOrchestration(pool,id=>this.notify(id));
     registerReverseTools(this.proxies,this.pool);
     this.codeIntel=new CodeIntelService(pool,config.dataDir,config.codeIntel);
     this.reverseRuntime=new ReverseRuntime(pool,this.codeIntel,config.codeIntel,path.join(config.dataDir,'reverse-events.jsonl'));
@@ -713,7 +719,7 @@ export class TaskEngine {
       if(!task||!spec||!profile||ctl.signal.aborted||this.closing)return false;
       const canExecute=async()=>!ctl.signal.aborted&&!this.closing&&!this.isDeleting(taskId)&&!!(await this.pool.query("SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL AND status IN ('created','running','paused')",[taskId])).rowCount;
       const ctx={businessKind:'planner',businessId:'task-'+taskId+'-final',agentKey:'planner',taskId,signal:ctl.signal,canExecute};
-      const tools=await assembleTools(this.pool,['graph_overview','list_facts','node_detail','list_goals','prove_goal','resolve_goal','expand_digest',...TRACE_TOOLS.planner,'list_findings','report_finding'],ctx,await this.gateOptions());
+      const tools=await assembleTools(this.pool,['graph_overview','list_facts','node_detail','list_goals','prove_goal','resolve_goal','expand_digest',...TRACE_TOOLS.planner,'list_findings','report_finding',...REASONING_PLANNER_TOOLS],ctx,await this.gateOptions());
       const row=(await this.pool.query("SELECT task_timeout_wrapup_prompt,task_timeout_wrapup_max_turns FROM agents WHERE key='planner'")).rows[0];
       const finalPrompt=goTrim(String(row?.task_timeout_wrapup_prompt??''))?row.task_timeout_wrapup_prompt:promptDefaults.wrapup.planner!.task_timeout;
       await this.graph.ensure(taskId);
@@ -793,7 +799,7 @@ export class TaskEngine {
         await taskProgress(controlPool(this.pool),run.taskId,waiting?'database_wait':'database_recovered',waiting?'数据库暂时不可用，任务保留，正在等待恢复':'数据库已恢复，正在重新核对任务状态').catch(()=>{});
         await this.emit(run.taskId,waiting?'task_database_wait':'task_database_recovered',{loop:label,message:waiting?'数据库暂时不可用，保留任务并等待恢复':'数据库已恢复，重新核对任务状态'}).catch(()=>{});
       });
-      const loops = [...specialistRoles.map(role=>this.strategicLoop(run,task,role)),this.valueLoop(run),recovering(()=>this.efficiencyLoop(run),'efficiency'),recovering(()=>this.plannerLoop(run, task),'planner'), ...Array.from({ length: workers }, (_, i) => recovering(()=>this.workerLoop(run, i + 1),'worker-'+(i+1)))];
+      const loops = [...specialistRoles.map(role=>this.strategicLoop(run,task,role)),this.valueLoop(run),recovering(()=>this.efficiencyLoop(run),'efficiency'),recovering(()=>this.swarmLoop(run),'swarm'),recovering(()=>this.plannerLoop(run, task),'planner'), recovering(()=>this.scoutLoop(run, workers, recovering),'scouts')];
       // First loop failure cancels siblings; always drain them before releasing the slot.
       try { await Promise.all(loops); }
       catch (err) { console.error('[task-loop]',run.taskId,String(err));this.abort(run.taskId); await Promise.allSettled(loops); throw err; }
@@ -813,6 +819,52 @@ export class TaskEngine {
       // A reverse proxy must never outlive the task it was built for.
       await this.proxies.stopTaskIfTerminal(run.taskId).catch((error) => console.error('[reverse-proxy] 任务结束清理失败', String(error)));
     }
+  }
+  private async swarmLoop(run:RunContext):Promise<void>{
+    let next=0;
+    while(!run.abort.signal.aborted&&!this.settling.has(run.taskId)){
+      if(!run.paused&&Date.now()>=next){
+        next=Date.now()+15000;
+        try{
+          const plan=await rebalanceSwarm(this.pool,run.taskId);
+          if(plan&&(plan.spawn.length||plan.retire.length))await this.emit(run.taskId,'swarm_rebalance',{total_scouts:plan.totalScouts,allocation:plan.allocation,spawn:plan.spawn,retire:plan.retire,ranked:plan.ranked}).catch(()=>{});
+        }catch(error){console.warn('[swarm] rebalance deferred',String(error));}
+      }
+      await this.wait(run,5000);
+    }
+  }
+  /** Desired scout roster: swarm totalScouts split by persisted lineage allocation, else the fixed policy workers. */
+  private async scoutRoster(taskId:number,baseWorkers:number):Promise<(string|null)[]>{
+    const state=(await this.pool.query("SELECT enabled,total_scouts FROM task_swarm_state WHERE task_id=$1",[taskId])).rows[0];
+    if(!state||!state.enabled)return Array.from({length:Math.max(1,baseWorkers)},()=>null);
+    const total=Math.max(1,Math.min(32,Math.floor(Number(state.total_scouts)||baseWorkers)));
+    const rows=(await this.pool.query("SELECT lineage_id,scouts FROM swarm_lineages WHERE task_id=$1 ORDER BY lineage_id",[taskId])).rows;
+    const allocation:Record<string,number>={};
+    for(const row of rows)allocation[String(row.lineage_id)]=Math.max(0,Math.floor(Number(row.scouts)||0));
+    return rosterFromPlan(total,allocation);
+  }
+  /**
+   * Dynamic scout supervisor: reconciles live Worker loops against the swarm
+   * roster so pheromone-funded lineages gain scouts and starved lineages retire
+   * them. Retiring a scout lets its current intent finish before the loop exits.
+   */
+  private async scoutLoop(run:RunContext,baseWorkers:number,recovering:(operation:()=>Promise<void>,label:string)=>Promise<void>):Promise<void>{
+    const pool=new ScoutPool((id,retire,hint)=>recovering(()=>this.workerLoop(run,id,retire,hint),'worker-'+id));
+    let lastKey='';
+    try{
+      while(!run.abort.signal.aborted&&!this.settling.has(run.taskId)){
+        try{
+          const roster=await this.scoutRoster(run.taskId,baseWorkers);
+          const change=pool.reconcile(roster);
+          const key=roster.map(hint=>hint??'').join('|');
+          if(change.spawned||change.retired||key!==lastKey){
+            lastKey=key;
+            await this.emit(run.taskId,'swarm_scouts',{active:pool.active,desired:roster.length,spawned:change.spawned,retired:change.retired,roster:pool.roster()}).catch(()=>{});
+          }
+        }catch(error){console.warn('[swarm] scout reconcile deferred',String(error));}
+        await this.wait(run,2000);
+      }
+    }finally{await pool.stopAll();}
   }
   private async valueLoop(run:RunContext):Promise<void>{
     while(!run.abort.signal.aborted&&!this.settling.has(run.taskId)){
@@ -992,15 +1044,15 @@ export class TaskEngine {
     }
   }
 
-  private async workerLoop(run: RunContext, number: number): Promise<void> {
+  private async workerLoop(run: RunContext, number: number, retire?: AbortSignal, lineageHint?: () => string | null): Promise<void> {
     let idleMs=250;
-    while (!run.abort.signal.aborted&&!this.settling.has(run.taskId)) {
+    while (!run.abort.signal.aborted&&!this.settling.has(run.taskId)&&!retire?.aborted) {
       const generation = run.generation;
       if (!(await this.admitted(run, generation))) { await this.wait(run, 1000); continue; }
       const login=(await this.pool.query("SELECT a.revision,a.planner_delivered_revision,s.intent_id FROM android_login_assistance a JOIN android_sessions s ON s.id=a.session_id WHERE a.task_id=$1 AND a.state='resumed'",[run.taskId])).rows[0];
       if(login&&login.revision!==login.planner_delivered_revision){await this.wait(run,500);continue;}
       if(!login&&(await this.pool.query('SELECT 1 FROM android_task_state WHERE task_id=$1 AND completion_requested',[run.taskId])).rowCount){await this.wait(run,1000);continue;}
-      const claim = await claimNextIntent(controlPool(this.pool), run.taskId, `worker-task${run.taskId}-${number}`,login?Number(login.intent_id):undefined);
+      const claim = await claimNextIntent(controlPool(this.pool), run.taskId, `worker-task${run.taskId}-${number}`,login?Number(login.intent_id):undefined,login?null:(lineageHint?.() ?? null));
       if (!claim.claimed || !claim.intentId) {
         await this.wait(run, idleMs);idleMs=Math.min(2000,idleMs*2);continue;
       }
@@ -1029,7 +1081,7 @@ export class TaskEngine {
       const plannerReads=new PlannerReadContext(),plannerFrame={text:'',fullDirectory:()=>''};
       const ctx={businessKind:'planner',businessId:`task-${run.taskId}`,agentKey:'planner',taskId:run.taskId,plannerReads,completionReviewToken:completionReview.token,signal:run.execution.signal,canExecute:()=>this.admitted(run,generation)};
       const tools=await this.augmentedTools(['orchestration_state','search_experience','identity_status',...GRAPH_TOOLS.planner,...ASSET_TOOLS.planner,...FINGERPRINT_TOOLS,...POC_TOOLS,'android_capabilities','windows_capabilities',...WORK_CONTROLS,...TRACE_TOOLS.planner,...MODELING_REQUEST_TOOLS,'list_findings','report_finding','reverse_proxies',...(this.deps.trafficFlow?['traffic_candidates']:[])],ctx,await this.gateOptions());
-      h = await createHostedSession(this.pool, this.config, { kind: "planner", businessId: `task-${run.taskId}`, cwd:taskWorkDir(this.config,run.taskId),systemPrompt: spec.systemPrompt+'\n新增方向尽量填写 validation_contract（surface/action/invariant/identity_context）供各规划岗位共同去重。可参考探索价值调整投入，低分仍需留回访；不得将探索分当作严重程度或证据。专项岗位共享当前 Worker，不增加并发。'+WINDOWS_PLANNER_GUIDANCE+ANDROID_PLANNER_GUIDANCE+ADAPTIVE_PLANNER_GUIDANCE+EXPERIENCE_PLANNER_GUIDANCE+(await extensionAvailable('fingerprints',run.taskId)?FINGERPRINT_GUIDANCE:'')+(await extensionAvailable('pocs',run.taskId)?POC_GUIDANCE:'')+MODELING_GUIDANCE+artifactSpec(taskWorkDir(this.config,run.taskId))+TRAFFIC_GUIDANCE+plannerEfficiencyGuidance+plannerReverseGuidance+explorationAutonomyGuidance+continuousGuidance(task), ...profile, customTools:tools, freshContext:true,plannerReads,plannerFrame,activity:{taskId:run.taskId,worker:"planner"} });
+      h = await createHostedSession(this.pool, this.config, { kind: "planner", businessId: `task-${run.taskId}`, cwd:taskWorkDir(this.config,run.taskId),systemPrompt: spec.systemPrompt+'\n新增方向尽量填写 validation_contract（surface/action/invariant/identity_context）供各规划岗位共同去重。可参考探索价值调整投入，低分仍需留回访；不得将探索分当作严重程度或证据。专项岗位共享当前 Worker，不增加并发。'+WINDOWS_PLANNER_GUIDANCE+ANDROID_PLANNER_GUIDANCE+ADAPTIVE_PLANNER_GUIDANCE+REASONING_PLANNER_GUIDANCE+EXPERIENCE_PLANNER_GUIDANCE+(await extensionAvailable('fingerprints',run.taskId)?FINGERPRINT_GUIDANCE:'')+(await extensionAvailable('pocs',run.taskId)?POC_GUIDANCE:'')+MODELING_GUIDANCE+artifactSpec(taskWorkDir(this.config,run.taskId))+TRAFFIC_GUIDANCE+plannerEfficiencyGuidance+plannerReverseGuidance+explorationAutonomyGuidance+continuousGuidance(task), ...profile, customTools:tools, freshContext:true,plannerReads,plannerFrame,activity:{taskId:run.taskId,worker:"planner"} });
       run.sessions.add(h);
       if (!(await this.admitted(run, generation))) return;
       const beforePlanning=(await plannerRevisions(this.pool,run.taskId)).progress;
@@ -1181,7 +1233,7 @@ export class TaskEngine {
     };
 
       const reviewing=!!(await this.pool.query("SELECT 1 FROM finding_verifications WHERE review_intent_id=$1 AND state IN('pending','running')",[intentId])).rowCount;
-      return this.augmentedTools([...ADAPTIVE_TOOLS,...EXPERIENCE_TOOLS,...IDENTITY_TOOLS,...GRAPH_TOOLS.worker,...ASSET_TOOLS.worker,...FINGERPRINT_TOOLS,...POC_TOOLS,...TRACE_TOOLS.worker,...HANDOFF_TOOLS,...MODELING_REQUEST_TOOLS,...CODE_INTEL_TOOLS,...HUNT_TOOLS,...INTEL_TOOLS,...ANDROID_TOOLS,...WINDOWS_TOOLS,'analysis_capabilities','list_findings','http_request','insert_assets',...(reviewing?[]:['report_finding']),...REVERSE_PROXY_TOOLS,...(this.browsers?['task_browser']:[]),...(this.deps.trafficFlow?CHECK_TOOLS:[])],ctx,gateOpts);
+      return this.augmentedTools([...ADAPTIVE_TOOLS,...REASONING_TOOLS,...EXPERIENCE_TOOLS,...IDENTITY_TOOLS,...GRAPH_TOOLS.worker,...ASSET_TOOLS.worker,...FINGERPRINT_TOOLS,...POC_TOOLS,...TRACE_TOOLS.worker,...HANDOFF_TOOLS,...MODELING_REQUEST_TOOLS,...CODE_INTEL_TOOLS,...HUNT_TOOLS,...INTEL_TOOLS,...ANDROID_TOOLS,...WINDOWS_TOOLS,'analysis_capabilities','list_findings','http_request','insert_assets',...(reviewing?[]:['report_finding']),...REVERSE_PROXY_TOOLS,...(this.browsers?['task_browser']:[]),...(this.deps.trafficFlow?CHECK_TOOLS:[])],ctx,gateOpts);
 
   }
 
@@ -1206,7 +1258,10 @@ export class TaskEngine {
       // model/tool effect when the projection connection is temporarily busy.
       await taskProgress(backgroundPool(this.pool),run.taskId,'testing',`${workerName.replace(/^work#/, 'Worker #')}：${String(intent?.title??intent?.payload?.summary??'执行检查').slice(0,140)}`).catch(error=>console.warn('[task-progress]',String(error)));
       const constraints=await control(()=>executionConstraints(this.pool,run.taskId));
-      h = await createHostedSession(this.pool, this.config, {kind:'worker', businessId:`task-${run.taskId}-intent-${intentId}`,cwd:taskWorkDir(this.config,run.taskId,intentId),systemPrompt:spec.systemPrompt+explorationAutonomyGuidance+ADAPTIVE_WORKER_GUIDANCE+EXPERIENCE_WORKER_GUIDANCE+WINDOWS_GUIDANCE+ANDROID_GUIDANCE+BROWSER_GUIDANCE+(await extensionAvailable('fingerprints',run.taskId)?FINGERPRINT_GUIDANCE:'')+(await extensionAvailable('pocs',run.taskId)?POC_GUIDANCE:'')+MODELING_GUIDANCE+continuousGuidance(task)+artifactSpec(taskWorkDir(this.config,run.taskId,intentId),true)+TRAFFIC_GUIDANCE+reverseWorkerGuidance+'\n用提供的工具完成任务，真实观察用 record_fact 写回探索图；漏洞用 report_finding 登记。\n业务模型目录：'+JSON.stringify(await this.modeling.catalog(run.taskId))+'\n操作约束：'+JSON.stringify(constraints),...await this.profile(task,spec),customTools:await this.workerTools(run,intentId,generation,signal,workerName),activity:{taskId:run.taskId,nodeId:intentId,worker:workerName}});
+      const producerProfile=await this.profile(task,spec);
+      const producerModel=[producerProfile.provider,producerProfile.modelId].filter(Boolean).join('/');
+      if(producerModel)await control(()=>this.pool.query('UPDATE exploration_nodes SET producer_model=$2 WHERE id=$1 AND task_id=$3',[intentId,producerModel,run.taskId]));
+      h = await createHostedSession(this.pool, this.config, {kind:'worker', businessId:`task-${run.taskId}-intent-${intentId}`,cwd:taskWorkDir(this.config,run.taskId,intentId),systemPrompt:spec.systemPrompt+explorationAutonomyGuidance+ADAPTIVE_WORKER_GUIDANCE+REASONING_WORKER_GUIDANCE+EXPERIENCE_WORKER_GUIDANCE+WINDOWS_GUIDANCE+ANDROID_GUIDANCE+BROWSER_GUIDANCE+(await extensionAvailable('fingerprints',run.taskId)?FINGERPRINT_GUIDANCE:'')+(await extensionAvailable('pocs',run.taskId)?POC_GUIDANCE:'')+MODELING_GUIDANCE+continuousGuidance(task)+artifactSpec(taskWorkDir(this.config,run.taskId,intentId),true)+TRAFFIC_GUIDANCE+reverseWorkerGuidance+'\n用提供的工具完成任务，真实观察用 record_fact 写回探索图；漏洞用 report_finding 登记。\n业务模型目录：'+JSON.stringify(await this.modeling.catalog(run.taskId))+'\n操作约束：'+JSON.stringify(constraints),...producerProfile,customTools:await this.workerTools(run,intentId,generation,signal,workerName),activity:{taskId:run.taskId,nodeId:intentId,worker:workerName}});
       run.sessions.add(h);
       work.session=h;
       if (signal.aborted||!(await this.admitted(run, generation))) return;

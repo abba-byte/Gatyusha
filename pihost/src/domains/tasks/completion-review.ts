@@ -3,6 +3,7 @@ import type {Pool,PoolClient} from 'pg';
 import {pendingFindingValidations} from '../findings/report-validation.ts';
 import {reconcileFindingVerifications} from '../findings/verification-evidence.ts';
 import {pendingHypotheses} from './hypotheses.ts';
+import {verifyTaskCertificates} from '../reasoning/store.ts';
 
 type DB=Pick<Pool,'query'>;
 type Row=Record<string,any>;
@@ -16,7 +17,7 @@ export interface CompletionHypothesisDisposition {hypothesis_id:number;revision:
 export interface CompletionConfirmation {token:string;reason:string;evidence_ids:number[];goal_reviews:CompletionGoalReview[];dispositions?:CompletionDisposition[];validation_dispositions?:CompletionValidationDisposition[];hypothesis_dispositions?:CompletionHypothesisDisposition[]}
 export interface CompletionReviewContext {
  required:boolean;token?:string;revision?:string;status?:'pending'|'confirmed';
- goals:Row[];unfinished_intents:Row[];pending_follow_ups:Row[];pending_finding_validations:Row[];pending_hypotheses:Row[];request_sources:Row[];
+ goals:Row[];unfinished_intents:Row[];pending_follow_ups:Row[];pending_finding_validations:Row[];pending_hypotheses:Row[];pending_proof_obligations:Row[];pending_claim_challenges:Row[];request_sources:Row[];
 }
 
 /** A disposition applies to one version of one attempt, never to future work. */
@@ -79,6 +80,8 @@ export async function completionRevision(db:DB,taskId:number):Promise<string>{
   COALESCE((SELECT jsonb_build_array(goal,description,original_request,execution_mode,policy_revision,llm_chain_revision,active_llm_profile_id)::text FROM tasks WHERE id=$1),'[]') ||
   COALESCE((SELECT jsonb_agg(jsonb_build_array(id,revision) ORDER BY id)::text FROM task_traffic_endpoints WHERE task_id=$1),'[]') ||
   COALESCE((SELECT revision::text FROM task_fingerprint_state WHERE task_id=$1),'0') ||
+  COALESCE((SELECT jsonb_agg(jsonb_build_array(id,goal_key,state,certificate_digest) ORDER BY id)::text FROM reasoning_obligations WHERE task_id=$1),'[]') ||
+  COALESCE((SELECT jsonb_agg(jsonb_build_array(id,claim_key,state) ORDER BY id)::text FROM reasoning_challenges WHERE task_id=$1),'[]') ||
   COALESCE((SELECT revision::text FROM task_poc_state WHERE task_id=$1),'0')) AS revision`,[taskId])).rows[0]?.revision??'');
 }
 
@@ -97,14 +100,17 @@ async function snapshot(db:DB,taskId:number):Promise<CompletionReviewContext>{
   if(text.trim())requestSources.push({reference:'activity:'+row.id,kind:'user',text});
  }
  const unfinished=await unfinishedIntents(db,taskId),followUps=await pendingFollowUps(db,taskId),validations=await pendingFindingValidations(db,taskId),hypotheses=await pendingHypotheses(db,taskId);
+ const proofObligations=(await db.query("SELECT id,goal_key,reason,state FROM reasoning_obligations WHERE task_id=$1 AND state='open' ORDER BY id",[taskId])).rows;
+ const claimChallenges=(await db.query("SELECT id,claim_key,reason,state FROM reasoning_challenges WHERE task_id=$1 AND state='open' ORDER BY id",[taskId])).rows;
  const active=(await db.query("SELECT 1 FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND state IN('open','running','paused') LIMIT 1",[taskId])).rowCount;
  const closed=goals.length>0&&goals.every(g=>g.state==='met'||['tested_negative','blocked'].includes(g.resolution?.outcome));
  const required=!!task&&task.status==='running'&&!task.paused&&!task.queued&&task.execution_mode!=='continuous'&&!active&&closed;
- return {required,goals,unfinished_intents:unfinished,pending_follow_ups:followUps,pending_finding_validations:validations,pending_hypotheses:hypotheses,request_sources:requestSources};
+ return {required,goals,unfinished_intents:unfinished,pending_follow_ups:followUps,pending_finding_validations:validations,pending_hypotheses:hypotheses,pending_proof_obligations:proofObligations,pending_claim_challenges:claimChallenges,request_sources:requestSources};
 }
 
 /** Only the host supplies this challenge as a planning-round input. No tool refreshes it. */
 export async function getCompletionReview(pool:Pool,taskId:number):Promise<CompletionReviewContext>{
+ await verifyTaskCertificates(pool,taskId);
  const c=await pool.connect();
  try{
   await c.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
@@ -208,12 +214,15 @@ export async function confirmCompletionReview(pool:Pool,taskId:number,input:Comp
   if(!task)throw new Error('任务不在普通执行状态，不能确认结案');
   // Reconcile before comparing the token revision so a lost evidence chain invalidates the challenge.
   await reconcileFindingVerifications(c,taskId);
+  await verifyTaskCertificates(c,taskId);
   const review=(await c.query('SELECT * FROM task_completion_reviews WHERE task_id=$1 FOR UPDATE',[taskId])).rows[0];
   const revision=await completionRevision(c,taskId);
   if(!review||review.token!==input.token||review.revision!==revision)throw new Error('结案复审已过期或证据已变化；必须在下一轮读取最新态势后重新判断');
   if(review.status==='confirmed'){await c.query('COMMIT');return {accepted:true,outcome:review.confirmation.outcome};}
   const current=await snapshot(c,taskId);
   if(!current.required)throw new Error('仍有可执行工作或未收口目标，不能确认结案');
+  if(current.pending_proof_obligations.length)throw new Error('仍有未关闭的证明义务（#'+current.pending_proof_obligations.map((row:Row)=>row.id).join(',#')+'），不能确认结案；补齐证据后用certify_convergence颁发证书，或明确说明条件不足');
+  if(current.pending_claim_challenges.length)throw new Error('仍有未处理的类型化主张异议（#'+current.pending_claim_challenges.map((row:Row)=>row.id).join(',#')+'），不能确认结案；先由独立证伪意图处置并resolve_challenge');
   let outcome=completionOutcome(current.goals);
   let validationDispositions:CompletionValidationDisposition[]=[];
   let hypothesisDispositions:CompletionHypothesisDisposition[]=[];

@@ -1,4 +1,5 @@
 import {withStrategyClaim} from '../strategic/scheduling.ts';
+import {swarmOnClaim,swarmPreferredIntentIds} from '../swarm/service.ts';
 import {parseFreescopeInput,type FreescopeInput} from './freescope.ts';
 import {busyResourceKeys,readResourceLockSettings} from '../tools/resource-locks.ts';
 /**
@@ -16,7 +17,7 @@ export interface ClaimResult {
 }
 
 /** CAS 领取：UPDATE ... WHERE state='open'。 */
-export async function claimNextIntent(
+async function claimIntentOnce(
   pool: Pool,
   taskId: number,
   worker: string,
@@ -63,6 +64,33 @@ export async function claimNextIntent(
   if (res.rowCount === 0) return { claimed: false };
   return { claimed: true, intentId: Number(res.rows[0]!.id) };
   });
+}
+
+/**
+ * Swarm-enabled tasks pre-select eligible intents by pheromone/UCB and try the
+ * top candidates through the same CAS claim. Any miss falls back to regular
+ * strategy ordering, so eligibility and admission stay authoritative.
+ */
+export async function claimNextIntent(
+  pool: Pool,
+  taskId: number,
+  worker: string,
+  intentId?: number,
+  lineageHint: string | null = null,
+): Promise<ClaimResult> {
+  if (intentId === undefined) {
+    const preferred = await swarmPreferredIntentIds(pool, taskId, 4, lineageHint);
+    for (const candidate of preferred) {
+      const res = await claimIntentOnce(pool, taskId, worker, candidate);
+      if (res.claimed) {
+        await swarmOnClaim(pool, taskId, res.intentId!).catch(() => {});
+        return res;
+      }
+    }
+  }
+  const res = await claimIntentOnce(pool, taskId, worker, intentId);
+  if (res.claimed && res.intentId) await swarmOnClaim(pool, taskId, res.intentId).catch(() => {});
+  return res;
 }
 
 /** worker 心跳 */

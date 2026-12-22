@@ -189,6 +189,7 @@ await seedCheckTools(pool);registerCheckTools(trafficFlow);
 const identityAttempts=new IdentityAttempts(pool,(c,t,ctx,p,attempt)=>taskEngine.adaptive.publishTx(c,t,ctx,{kind:'identity',scope_url:p.scope_url,principal:attempt.username,roles:p.roles,tenants:p.tenants,description:'通过身份接口与受保护资源验证建立的身份',evidence_id:p.evidence_id,session_ref:p.session_ref}),id=>taskEngine.notify(id));await identityAttempts.seed();identityAttempts.register();
 const taskEngine = new TaskEngine(pool, config, {...taskEngineDeps,trafficFlow});
 await taskEngine.adaptive.seed();
+await taskEngine.reasoning.seed();
 await taskEngine.experience.seed();
 await taskEngine.strategy.seed();
 await taskEngine.team.seed();
