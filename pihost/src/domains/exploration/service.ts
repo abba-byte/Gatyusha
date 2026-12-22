@@ -9,6 +9,7 @@ import type { Pool, PoolClient } from 'pg';
 import {PlannerOverview} from './planner-overview.ts';
 import {constraintSource} from './constraint-provenance.ts';
 import {normalizeRefs} from '../findings/evidence.ts';
+import {parseClaim,recordClaim} from '../findings/claim-graph.ts';
 import {goTrim} from '../assets/asset-match.ts';
 import {AssetsService} from '../assets/service.ts';
 import {directExplorationScope} from './scope.ts';
@@ -333,6 +334,7 @@ export class ExplorationService {
   }
   async recordFact(taskId:number,p:GraphPayload,origin='worker',defaultIntent=0):Promise<number> {
     if(!String(p.summary ?? '').trim())throw new Error('summary 不能为空');
+    const claim=parseClaim(p);
     return this.transaction(taskId,async(c,eid)=>{
       const intent=Number(p.intent_id)||defaultIntent;
       let attempt:number|undefined;
@@ -351,7 +353,7 @@ export class ExplorationService {
           if (found.rowCount !== huntRefs.length) throw new Error('hunt_source_ids 必须属于当前任务');
         }
       }
-      const payload:GraphPayload={summary:p.summary,...(pocRefs.length?{poc_candidate_ids:pocRefs}:{}),
+      const payload:GraphPayload={summary:p.summary,...(claim?{claim}:{}),...(pocRefs.length?{poc_candidate_ids:pocRefs}:{}),
         ...(huntRefs.length?{hunt_source_ids:huntRefs}:{})};
       for(const key of ['detail','evidence','confidence'])if(String(p[key] ?? '').trim())payload[key]=p[key];
       if(p.follow_up!==undefined){
@@ -369,6 +371,7 @@ export class ExplorationService {
       if(huntRefs.length)await c.query("UPDATE exploration_nodes SET payload=jsonb_set(payload,'{hunt_source_ids}',(SELECT jsonb_agg(DISTINCT v) FROM jsonb_array_elements(COALESCE(payload->'hunt_source_ids','[]'::jsonb)||$2::jsonb) v)) WHERE id=$1",[id,JSON.stringify(huntRefs)]);
       if(intent)await this.link(c,eid,intent,'yields',id);
       await recordAssetTestEvidence(c,taskId,id,p,ids(p.asset_ids));
+      if(claim)await recordClaim(c,{taskId,factId:id,intentId:intent||null,claim});
       if(attempt!==undefined)await c.query("UPDATE exploration_nodes SET payload=jsonb_set(jsonb_set(payload,'{intent_attempts}',COALESCE(payload->'intent_attempts','{}'::jsonb)||jsonb_build_object($2::text,$3::integer)),'{intent_confirmed_at}',COALESCE(payload->'intent_confirmed_at','{}'::jsonb)||jsonb_build_object($2::text,clock_timestamp())),content_version=content_version+1,updated_at=now() WHERE id=$1",[id,String(intent),attempt]);
       if(p.validation_hypothesis){
         const h=p.validation_hypothesis as HypothesisInput;
