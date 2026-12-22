@@ -68,6 +68,9 @@ const DEFS: Record<string, Def> = {
   notify_enabled: { kind: "bool", key: K.notifyEnabled, def: true },
   notify_public_base_url: { kind: "str", key: K.notifyBaseURL, def: "" },
   notify_digest_interval_min: { kind: "int", key: K.notifyDigestMin, def: 30, min: 1 },
+  resource_lock_max_per_host: { kind: "int", key: "settings.resource_lock_max_per_host", def: 2, min: 1 },
+  resource_lock_wait_seconds: { kind: "int", key: "settings.resource_lock_wait_seconds", def: 30, min: 0 },
+  resource_lock_ttl_seconds: { kind: "int", key: "settings.resource_lock_ttl_seconds", def: 60, min: 1 },
 };
 
 export class SettingsService {
@@ -190,10 +193,15 @@ export class SettingsService {
         case "workers":
         case "batch_task_timeout_seconds":
         case "task_concurrency_limit":
-        case "notify_digest_interval_min": {
+        case "notify_digest_interval_min":
+        case "resource_lock_max_per_host":
+        case "resource_lock_wait_seconds":
+        case "resource_lock_ttl_seconds": {
           const def = DEFS[field] as { kind: "int"; key: string; min: number };
           const n = Number(v);
           if(field==='batch_task_timeout_seconds'&&n>86400)return {ok:false,status:400,error:'批量任务超时最多 1440 分钟'};
+          if(field==='resource_lock_max_per_host'&&n>64)return {ok:false,status:400,error:'每 host 并发上限最多 64'};
+          if((field==='resource_lock_wait_seconds'||field==='resource_lock_ttl_seconds')&&n>3600)return {ok:false,status:400,error:'资源锁时间设置最多 3600 秒'};
           if (!Number.isInteger(n) || n < def.min) {
             return { ok: false, status: 400, error: `${field} 需为 >= ${def.min} 的整数` };
           }

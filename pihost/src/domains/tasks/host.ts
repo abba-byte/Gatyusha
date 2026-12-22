@@ -1,5 +1,6 @@
 import {withStrategyClaim} from '../strategic/scheduling.ts';
 import {parseFreescopeInput,type FreescopeInput} from './freescope.ts';
+import {busyResourceKeys,readResourceLockSettings} from '../tools/resource-locks.ts';
 /**
  * B05 任务宿主：Planner/Worker 调度、领取与生命周期管理。
  * 阶段 A 语义（RUNBOOK §2）：任务状态/租约/恢复是宿主职责，Pi 只跑单会话 loop。
@@ -22,6 +23,8 @@ export async function claimNextIntent(
   intentId?:number,
 ): Promise<ClaimResult> {
   return withStrategyClaim(pool,taskId,async(db,strategyOrder)=>{
+  const lockSettings=await readResourceLockSettings(db);
+  const blocked=await busyResourceKeys(db,taskId,lockSettings.maxPerHost);
   const res = await db.query(
     `UPDATE exploration_nodes SET state='running', claimed_by=$2, claimed_at=now(),
        heartbeat_at=now(), attempts = attempts + 1, updated_at=now()
@@ -35,6 +38,19 @@ export async function claimNextIntent(
         WHERE d.intent_id=n.id AND ((d.prerequisite_intent_id IS NOT NULL AND (p.state<>'done' OR p.assessment_state<>'active')) OR (d.capability_id IS NOT NULL AND (c.state<>'active' OR (d.capability_revision IS NOT NULL AND c.revision<>d.capability_revision)))))
        AND ($3::bigint IS NULL OR n.id=$3)
        AND NOT EXISTS(SELECT 1 FROM android_login_assistance a WHERE a.state IN('pausing','active','resuming') AND (a.task_id=$1 OR EXISTS(SELECT 1 FROM jsonb_array_elements(a.paused_children) child WHERE child->>'id'=($1::bigint)::text)))
+       AND ($4::text[] IS NULL OR NOT EXISTS (
+         SELECT 1 FROM (
+           SELECT 'asset:'||ea.asset_id::text AS resource_key FROM exploration_anchors ea WHERE ea.node_id=n.id
+           UNION ALL
+           SELECT 'asset:'||v FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(n.payload->'asset_ids')='array' THEN n.payload->'asset_ids' ELSE '[]'::jsonb END) v
+           UNION ALL
+           SELECT 'asset:'||v FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(n.payload->'target_ids')='array' THEN n.payload->'target_ids' ELSE '[]'::jsonb END) v
+           UNION ALL
+           SELECT 'asset:'||(n.payload->>'target_id') WHERE COALESCE(n.payload->>'target_id','') ~ '^[1-9][0-9]*$'
+           UNION ALL
+           SELECT v FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(n.payload->'resource_keys')='array' THEN n.payload->'resource_keys' ELSE '[]'::jsonb END) v
+         ) needed WHERE needed.resource_key = ANY($4::text[])
+       ))
        ORDER BY CASE n.payload->>'scheduling_class' WHEN 'calibration' THEN 3 WHEN 'unlock' THEN 2 ELSE 0 END DESC,
         ${strategyOrder}(priority+${strategyOrder?"COALESCE((SELECT LEAST(2,GREATEST(score,COALESCE((details->>'branch_score')::numeric,score))/50.0) FROM exploration_scores WHERE node_id=n.id),0)":'0'}+LEAST(3,EXTRACT(EPOCH FROM(now()-n.created_at))/300)
           +CASE WHEN n.payload->>'decision_bonus' ~ '^[0-9]+([.][0-9]+)?$' THEN LEAST(2,(n.payload->>'decision_bonus')::numeric) ELSE 0 END) DESC,n.id ASC
@@ -42,7 +58,7 @@ export async function claimNextIntent(
        FOR UPDATE SKIP LOCKED
      )
      RETURNING id`,
-    [taskId, worker,intentId??null],
+    [taskId, worker,intentId??null,blocked.length?blocked:null],
   );
   if (res.rowCount === 0) return { claimed: false };
   return { claimed: true, intentId: Number(res.rows[0]!.id) };

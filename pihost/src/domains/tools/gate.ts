@@ -13,6 +13,7 @@ import type { Pool } from "pg";
 import { Value } from "typebox/value";
 import type { TSchema } from "typebox";
 import {beginReview,finishReview} from '../intercept/reviews.ts';
+import {acquireResourceLock,resolveToolResourceKey,ResourceLockAbortedError,ResourceLockBusyError,type ResourceLease,type ResourceLockSettings} from './resource-locks.ts';
 
 const receiptJournals=new WeakMap<Pool,(record:Record<string,unknown>)=>Promise<void>>();
 export function bindToolReceiptJournal(pool:Pool,write:(record:Record<string,unknown>)=>Promise<void>){receiptJournals.set(pool,write);}
@@ -165,11 +166,13 @@ export function evaluateRules(rules: InterceptRule[], toolKey: string, params: R
 }
 
 export interface GateResult {
-  status: "executed" | "blocked" | "denied" | "not-visible" | "invalid-params" | "approval-timeout";
+  status: "executed" | "blocked" | "denied" | "not-visible" | "invalid-params" | "approval-timeout" | "resource-busy";
   output?: unknown;
   error?: string;
   toolCallId?: number;
   approvalId?: number;
+  /** True when the call was not executed because a target resource slot was busy. */
+  retryable?: boolean;
 }
 
 export interface GateOptions {
@@ -185,6 +188,8 @@ export interface GateOptions {
   /** G06：规则未命中时的 LLM 裁决兜底（对照 guard.applyIntercept → Judge）。
    * 返回 null = 未启用/未接线 → 维持放行。 */
   judge?(toolKey: string, params: Record<string, unknown>,context:ToolContext): Promise<{ action: "allow" | "deny" | "ask"; comment: string; modelFallback: boolean;timeoutSeconds?:number;timeoutAction?:'allow'|'deny' } | null>;
+  /** Optional overrides for resource semaphore settings (defaults come from app_settings). */
+  resourceLocks?:Partial<ResourceLockSettings>;
 }
 
 export async function runTool(
@@ -321,6 +326,7 @@ async function runAdmittedTool(pool:Pool,toolKey:string,params:Record<string,unk
     await finishReview(pool,toolCallId,'not_executed',invalid2);
     return { status: "invalid-params", error: invalid2, toolCallId };
   }
+  let lease: ResourceLease|undefined;
   try {
     await ctx.beforeExecute?.();
     // beforeExecute can await steering/leases. Recheck at the actual effect
@@ -337,6 +343,26 @@ async function runAdmittedTool(pool:Pool,toolKey:string,params:Record<string,unk
     if(!await toolAvailable(toolKey,ctx.taskId))throw new Error("可选能力未安装、未配置或已禁用");
     const latestPolicy=await readTaskPolicy(pool,policyTaskId);
     if(latestPolicy.revision!==executionPolicy.revision||latestPolicy.freescope!==executionPolicy.freescope)throw new Error('任务运行模式已变化，请在当前模式下重新执行');
+    const resourceKey=ctx.taskId?resolveToolResourceKey(toolKey,params):null;
+    if(resourceKey){
+      try{
+        lease=await acquireResourceLock(pool,{taskId:ctx.taskId!,resourceKey,intentId:ctx.intentId??null,toolKey},{...opts.resourceLocks,signal:ctx.signal});
+      }catch(error){
+        if(error instanceof ResourceLockBusyError){
+          const message=error.message;
+          await pool.query("UPDATE tool_calls SET is_error=TRUE,error_text=$2 WHERE id=$1",[toolCallId,message]);
+          await finishReview(pool,toolCallId,'not_executed',message);
+          return {status:'resource-busy',error:message,toolCallId,approvalId,retryable:true};
+        }
+        if(error instanceof ResourceLockAbortedError||ctx.signal?.aborted){
+          await pool.query("UPDATE tool_calls SET is_error=TRUE,error_text='运行已取消' WHERE id=$1",[toolCallId]);
+          await finishReview(pool,toolCallId,'not_executed','运行已取消');
+          return {status:'blocked',error:'运行已取消',toolCallId,approvalId};
+        }
+        throw error;
+      }
+      if (ctx.signal?.aborted || (ctx.canExecute && !(await ctx.canExecute(toolKey)))) throw new Error("执行前工作已取消");
+    }
     executionAt=Date.now();
     const output = await inTaskNetwork(ctx.taskId,()=>tool.execute(JSON.parse(admittedInput), ctx));
     const businessFailure=(toolKey.startsWith('android_')||toolKey.startsWith('windows_'))&&(output as any)?.ok===false&&!['pending','unknown_outcome'].includes((output as any)?.state);
@@ -357,5 +383,7 @@ async function runAdmittedTool(pool:Pool,toolKey:string,params:Record<string,unk
     await pool.query("UPDATE tool_calls SET is_error=TRUE,error_text=$2,preflight_ms=$3,execution_ms=$4,finished_at=now() WHERE id=$1", [toolCallId,postgresText(String(err)),(executionAt??Date.now())-invokedAt,executionAt===undefined?null:Date.now()-executionAt]);
     await finishReview(pool,toolCallId,'failed',String(err));
     return { status: "blocked", error: String(err), toolCallId };
+  } finally {
+    if (lease) await lease.release().catch(error=>console.warn('[resource-locks] release failed',String(error)));
   }
 }
