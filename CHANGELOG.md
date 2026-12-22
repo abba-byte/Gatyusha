@@ -1,5 +1,14 @@
 # 更新日志
 
+## 2026.12.2 — 2026-12-22
+
+- **类型化推理与证据链收敛**：新增 `reasoning` 领域（`pihost/src/domains/reasoning/`）。封闭谓词词典与宿主规则目录支持严格规则和带 `absent` 缺省否定的 defeasible 规则（缺省前件仅以严格闭包为判定依据，闭包分两阶段计算）；提供 grounded 论证（支持 `a-to-b` / `both` 攻击方向）、证明树、证明义务与主张异议；`certify_convergence` 生成可离线复验的证书摘要（含证明树、规则与前提快照）。
+- **来源与 quorum 独立复核**：类型化主张记录 `model` / `agent` / `lineage` / `attempt` 来源；证明义务支持 `quorum`、`min_models`、`min_lineages` 策略，认证时强制校验来源完整性与模型/谱系多样性，证书内嵌 quorum 快照并纳入摘要，离线复验时重算比对；`proof_status`、`open_proof_obligation` 等 7 个推理工具接入 worker 与 planner。
+- **蜂群探索调度**：新增 `swarm` 领域（`pihost/src/domains/swarm/`）。信息素随半衰期蒸发，意图排序采用 UCB 并结合覆盖惩罚；按最大余数法分配 scout 数量并记录谱系；`ScoutPool` 依据 `task_swarm_state` 与 `swarm_lineages.scouts` 动态增减 worker 循环（在途意图完成后优雅退出），认领意图时支持谱系提示过滤，无匹配时回退全局。
+- **收敛闸门接入**：`record_fact` 的结构化 `claim` 自动影子摄入类型化主张并沉积信息素；任务结案评审（`completion-review`）拒绝存在未关闭证明义务或未决主张异议的结案；`certifyGoal` 加锁并强制 quorum；启动时初始化推理工具目录。
+- **迁移与测试**：新增 `pihost/migrations/0136_swarm_reasoning.sql`（`reasoning_claims` / `reasoning_attacks` / `reasoning_obligations` / `reasoning_challenges` / `reasoning_certificates` / `task_swarm_state` / `swarm_lineages` 及 `exploration_nodes` 信息素与谱系列）与 `0137_reasoning_provenance_quorum.sql`（来源与 quorum 列）；新增 `reasoning-engine`、`swarm-engine`、`reasoning-swarm-service` 共 28 个测试用例；后端类型检查通过。
+- **版本号**：`pihost`、`web` 的 `package.json`、lockfile、`Dockerfile`、`compose.yaml`、`.env.example` 与相关文档同步更新为 `2026.12.2`。
+
 ## 2026.12.1 — 2026-12-22
 
 - **资源级并发锁**：新增迁移 `0135_task_resource_locks.sql` 与按任务/资源键的信号量；`http_request`、`download_file`、`task_browser` 等带 URL 的执行工具按 URL origin、带 `asset_id` 的工具按资产获取租约，默认每 host 并发 2，可通过系统设置 `resource_lock_max_per_host` / `resource_lock_wait_seconds` / `resource_lock_ttl_seconds` 调整；等待超时返回可重试的 `resource-busy` 错误且不计入执行证据；租约带 TTL 与心跳，进程崩溃后自动过期释放；`claimNextIntent` 会跳过资源饱和的意图并在释放后恢复领取。新增 `pihost/tests/resource-locks.test.ts`。
