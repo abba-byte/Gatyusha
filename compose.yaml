@@ -8,6 +8,9 @@ services:
       args:
         GOPROXY: "${GOPROXY:-https://goproxy.cn|https://proxy.golang.org|direct}"
         GOSUMDB: "${GOSUMDB:-sum.golang.org}"
+        DEBIAN_MIRROR: "${DEBIAN_MIRROR:-https://mirrors.ustc.edu.cn}"
+        NPM_REGISTRY: "${NPM_REGISTRY:-https://registry.npmmirror.com}"
+        PLAYWRIGHT_DOWNLOAD_HOST: "${PLAYWRIGHT_DOWNLOAD_HOST:-https://npmmirror.com/mirrors/playwright}"
     restart: unless-stopped
     depends_on:
       postgres:
