@@ -12,25 +12,20 @@ import {TaskService} from '../src/domains/tasks/service.ts';
 import {EvidenceStore} from '../src/domains/findings/evidence.ts';
 import {TrafficStore} from '../src/domains/traffic/store.ts';
 import {assessmentFields,checkFindingReport} from '../src/domains/findings/report-quality.ts';
+import {ExplorationService} from '../src/domains/exploration/service.ts';
+import {seedConvergedFindingVerification} from './fixtures/converged-verification.ts';
 const config=loadConfig(),admin=new Pool({connectionString:config.database.dsn}),schema='report_jobs_'+process.pid+'_'+Date.now();
 assert.match(decodeURIComponent(new URL(config.database.dsn).pathname),/test/i,'report integration tests require an isolated test database');
-let pool:Pool,dir:string,reports:FindingReports,findings:FindingsService,tasks:TaskService,traffic:TrafficStore;
+let pool:Pool,dir:string,reports:FindingReports,findings:FindingsService,tasks:TaskService,traffic:TrafficStore,graph:ExplorationService;
 const turns=new Map<number,any>(),allowed:string[][]=[];
 const agents={get:async()=>({enabled:true,run_seconds:60})} as any;
 const conversations:any={create:async(key:string,title:string)=>({ok:true,conv:(await pool.query('INSERT INTO conversations(agent_key,title) VALUES($1,$2) RETURNING *',[key,title])).rows[0]}),send:async(id:number,_msg:string,_files:any[],owned:any)=>{assert.ok(await owned.start());turns.set(id,owned);allowed.push(owned.toolNames);return {status:202};},stop:async(id:number)=>{const turn=turns.get(id);if(turn){turns.delete(id);await turn.finish('stopped','cancelled');}}};
-before(async()=>{await admin.query('CREATE SCHEMA '+schema);pool=new Pool({connectionString:config.database.dsn,options:'-c search_path='+schema});await runMigrations(pool);dir=await mkdtemp(path.join(tmpdir(),'gatyusha-report-jobs-'));traffic=new TrafficStore(path.join(dir,'traffic'));const evidence=new EvidenceStore(pool,traffic,path.join(dir,'evidence'));reports=new FindingReports(pool,{...config,dataDir:dir},agents,conversations,evidence);await reports.seed();findings=new FindingsService(pool,path.join(dir,'dlq'),evidence);tasks=new TaskService(pool,path.join(dir,'dlq'),()=>{});});
+before(async()=>{await admin.query('CREATE SCHEMA '+schema);pool=new Pool({connectionString:config.database.dsn,options:'-c search_path='+schema});await runMigrations(pool);dir=await mkdtemp(path.join(tmpdir(),'gatyusha-report-jobs-'));traffic=new TrafficStore(path.join(dir,'traffic'));const evidence=new EvidenceStore(pool,traffic,path.join(dir,'evidence'));reports=new FindingReports(pool,{...config,dataDir:dir},agents,conversations,evidence);await reports.seed();findings=new FindingsService(pool,path.join(dir,'dlq'),evidence);tasks=new TaskService(pool,path.join(dir,'dlq'),()=>{});graph=new ExplorationService(pool);});
 after(async()=>{await reports?.shutdown();traffic?.close();await pool?.end();await admin.query('DROP SCHEMA '+schema+' CASCADE');await admin.end();if(dir)await rm(dir,{recursive:true,force:true});});
 const report='# 合成发现\n## 概述\n已有证据证明测试结果。\n## 前置身份与权限\n使用本人测试账号，初始状态见证据。\n## 复现步骤\n依照记录输入并读取结果。\n## 证据\n原始输出显示状态发生变化。\n## 已验证影响与边界\n仅已观察的当前对象；其他账户未验证。\n## 根因分析\n缺少输入约束，代码层面尚未核实。\n## 修复建议\n服务端校验对象状态及参数上限。\n## 复测方法\n复用初始状态，合法输入成功，超限输入拒绝且状态不变。';
 const assessment=Object.fromEntries(assessmentFields.map(k=>[k,'依据实际记录核对，未覆盖部分明确说明']));
 async function verify(f:{task:number;id:number},state='verified'){
- const proofs=(await pool.query(`INSERT INTO exploration_nodes(task_id,exploration_id,kind,state,payload)
-  SELECT $1,exploration_id,'fact','confirmed',jsonb_build_object('summary','independent proof '||n,'confidence','observed','evidence','local fixture observation '||n)
-  FROM tasks CROSS JOIN generate_series(1,3) n WHERE id=$1 RETURNING id`,[f.task])).rows.map(row=>Number(row.id));
- await pool.query(`INSERT INTO finding_verifications(finding_id,task_id,evidence_version,state,summary,proof_ids,evidence_roles,finished_at)
-  SELECT id,task_id,evidence_version,$2,'Independent fixture result',$3::jsonb,$4::jsonb,now() FROM findings WHERE id=$1
-  ON CONFLICT(finding_id,evidence_version) DO UPDATE SET state=EXCLUDED.state,proof_ids=EXCLUDED.proof_ids,evidence_roles=EXCLUDED.evidence_roles,finished_at=now()`,
- [f.id,state,JSON.stringify(proofs),JSON.stringify({baseline_id:proofs[0],proof_id:proofs[1],control_id:proofs[2]})]);
- await pool.query('UPDATE findings SET verification_status=$2 WHERE id=$1',[f.id,state]);
+ await seedConvergedFindingVerification(pool,graph,{taskId:f.task,findingId:f.id,state,label:`report-job-${f.id}-${state}-${Date.now()}`});
 }
 async function create(verified=true){const task=await tasks.create({name:'report fixture',goal:'synthetic',queued:true});assert.ok(task.ok);const id=Number(task.task.id);await pool.query("UPDATE tasks SET status='done',queued=false WHERE id=$1",[id]);const f=await findings.record({task_id:id,vulnclass:'fixture',name:'合成发现',severity:'medium',summary:'合成状态变化',evidence:'原始输出：before=1 after=2'});const result={task:id,id:Number(f.finding_id),node:Number(f.finding_node_id)};if(verified)await verify(result);return result;}
 async function job(id:number){return (await pool.query('SELECT * FROM finding_report_jobs WHERE finding_id=$1 ORDER BY id DESC',[id])).rows[0];}

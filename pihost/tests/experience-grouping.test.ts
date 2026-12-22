@@ -7,6 +7,7 @@ import {ExplorationService} from '../src/domains/exploration/service.ts';
 import {FindingsService} from '../src/domains/findings/service.ts';
 import {AdaptiveOrchestration} from '../src/domains/tasks/adaptive.ts';
 import {ExperienceService} from '../src/domains/tasks/experience.ts';
+import {recordExecutionReceipt} from './fixtures/converged-verification.ts';
 
 const config=loadConfig();
 assert.match(new URL(config.database.dsn).pathname,/test/i,'experience grouping requires an isolated test database');
@@ -39,8 +40,8 @@ async function source(roots=['http://fixture.invalid/desk/']){
  const finding=await new FindingsService(pool,'').record({task_id:t.tid,intent_id:t.intent,name:'local fixture response',vulnclass:'disclosure',severity:'medium',summary:'controlled fixture observation',evidence:'local deterministic fixture response'});
  const verification=(await pool.query('SELECT * FROM finding_verifications WHERE finding_id=$1',[finding.finding_id])).rows[0];
  const reviewer={...t,intent:Number(verification.review_intent_id),ctx:{...t.ctx,intentId:Number(verification.review_intent_id)}};
- await pool.query("UPDATE exploration_nodes SET state='running' WHERE id=$1",[reviewer.intent]);
- const evidence=[];for(const role of ['baseline','proof','control'])evidence.push(await fact(reviewer,'independent '+role+' fixture observation'));
+ await pool.query("UPDATE exploration_nodes SET state='running',attempts=1,claimed_at=clock_timestamp() WHERE id=$1",[reviewer.intent]);
+ const evidence=[];for(const role of ['baseline','proof','control']){await recordExecutionReceipt(pool,t.tid,reviewer.intent,{label:'experience-grouping-'+role+'-'+reviewer.intent});evidence.push(await fact(reviewer,'independent '+role+' fixture observation'));}
  await adaptive.submitVerification(reviewer.ctx,{verdict:'verified',summary:'Local fixture independently verified using three controls',proof_ids:evidence,baseline_id:evidence[0],proof_id:evidence[1],control_id:evidence[2]});
  const proposal=await service.propose(reviewer.ctx,{title:'Response ownership method',tags:['api','disclosure'],prerequisites:'A real response and an established object ownership baseline are available.',steps:['Record the normal response baseline.','Compare ownership and a negative control.'],success_condition:'Independent controls support the reported response boundary.',failure_condition:'An empty response or a placeholder does not demonstrate disclosure.',auth_context:'any',evidence_ids:evidence,finding_id:finding.finding_id});
  await pool.query("UPDATE exploration_nodes SET state='done' WHERE task_id=$1 AND kind='intent' AND state='running'",[t.tid]);

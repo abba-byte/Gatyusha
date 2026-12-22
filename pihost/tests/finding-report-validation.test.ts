@@ -10,6 +10,7 @@ import {completionRevision,getCompletionReview,confirmCompletionReview,pendingFo
 import {completeAchievedTask} from '../src/domains/tasks/completion.ts';
 import {EfficiencySupervisor} from '../src/domains/tasks/efficiency.ts';
 import {requestDiscoveryFinish,finishDiscoveryIfReady} from '../src/domains/tasks/continuous.ts';
+import {seedConvergedFindingVerification} from './fixtures/converged-verification.ts';
 
 const dsn=process.env.GATYUSHA_POC_TEST_DSN??loadConfig().database.dsn;
 test('report evidence gaps become scoped work and gate sufficient completion',{timeout:60000},async t=>{
@@ -90,6 +91,8 @@ test('report evidence gaps become scoped work and gate sufficient completion',{t
    assert.equal(await completeAchievedTask(pool!,f.taskId),false);
    await pool!.query("INSERT INTO finding_verifications(finding_id,task_id,evidence_version,state) VALUES($1,$2,0,'verified')",[f.findingId,f.taskId]);
    await pool!.query("UPDATE findings SET verification_status='verified' WHERE id=$1",[f.findingId]);
+   assert.equal((await pendingFindingValidations(pool!,f.taskId)).length,1,'unconverged legacy verification must not pass completion');
+   await seedConvergedFindingVerification(pool!,graph,{taskId:f.taskId,findingId:f.findingId,label:'validation-verified-'+f.findingId});
    assert.notEqual(await completionRevision(pool!,f.taskId),before.revision);
    assert.equal((await pendingFindingValidations(pool!,f.taskId))[0]!.report_job_state,'pending');
    await pool!.query("UPDATE finding_report_jobs SET state='completed' WHERE id=$1",[f.jobId]);
@@ -140,8 +143,7 @@ test('report evidence gaps become scoped work and gate sufficient completion',{t
    await pool!.query("INSERT INTO finding_verifications(finding_id,task_id,evidence_version,state) VALUES($1,$2,0,'needs_evidence')",[f.findingId,f.taskId]);
    await pool!.query("UPDATE findings SET verification_status='needs_evidence' WHERE id=$1",[f.findingId]);await finishWriting(f);
    await assert.rejects(requestDiscoveryFinish(pool!,f.taskId,reason,[observed],coverage),/独立复核|质检/);
-   await pool!.query("UPDATE finding_verifications SET state='verified' WHERE finding_id=$1",[f.findingId]);
-   await pool!.query("UPDATE findings SET verification_status='verified' WHERE id=$1",[f.findingId]);
+   await seedConvergedFindingVerification(pool!,graph,{taskId:f.taskId,findingId:f.findingId,label:'continuous-verified-'+f.findingId});
    await pool!.query("UPDATE finding_report_jobs SET state='pending' WHERE id=$1",[f.jobId]);
    await assert.rejects(requestDiscoveryFinish(pool!,f.taskId,reason,[observed],coverage),/独立复核|质检/);
    await pool!.query("UPDATE finding_report_jobs SET state='completed' WHERE id=$1",[f.jobId]);

@@ -15,6 +15,7 @@ import {
 } from "../src/domains/tasks/experience.ts";
 import { TaskArchives } from "../src/domains/tasks/archives.ts";
 import { claimNextIntent } from "../src/domains/tasks/host.ts";
+import { recordExecutionReceipt } from "./fixtures/converged-verification.ts";
 const base = loadConfig(),
 	schema = "experience_" + process.pid + "_" + Date.now(),
 	admin = new Pool({ connectionString: base.database.dsn });
@@ -104,12 +105,17 @@ async function source() {
 		intent: Number(v.review_intent_id),
 		ctx: { ...t.ctx, intentId: Number(v.review_intent_id) },
 	};
-	await pool.query("UPDATE exploration_nodes SET state='running' WHERE id=$1", [
-		reviewer.intent,
-	]);
+	await pool.query(
+		"UPDATE exploration_nodes SET state='running',attempts=1,claimed_at=clock_timestamp() WHERE id=$1",
+		[reviewer.intent],
+	);
 	const refs = [];
-	for (const role of ["baseline", "proof", "control"])
+	for (const role of ["baseline", "proof", "control"]) {
+		await recordExecutionReceipt(pool, t.tid, reviewer.intent, {
+			label: "experience-" + role + "-" + reviewer.intent,
+		});
 		refs.push(await fact(reviewer, "independent " + role));
+	}
 	await adaptive.submitVerification(reviewer.ctx, {
 		verdict: "verified",
 		summary: "independent fixture disclosure with controls",

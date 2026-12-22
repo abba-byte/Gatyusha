@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import type {Pool,PoolClient} from 'pg';
 import {registerTool,type ToolContext} from '../tools/gate.ts';
+import {requireVerificationEvidence} from '../findings/verification-evidence.ts';
 import {submitWorkerResult} from './worker-completion.ts';
 export const ADAPTIVE_TOOLS=['orchestration_state','publish_capability','invalidate_capability','record_assertion','resolve_conflict','correct_fact','verification_context','submit_finding_verification','finish_intent'];
 const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -131,12 +132,12 @@ export class AdaptiveOrchestration{
    if(!row||Number(row.source_intent_id)===ctx.intentId)throw Error('需要独立且当前有效的复核作业');
    await c.query("UPDATE finding_verifications SET state='running' WHERE id=$1",[row.id]);
    await c.query("UPDATE findings SET verification_status='running' WHERE id=$1 AND evidence_version=$2",[row.finding_id,row.evidence_version]);
-   return {...row,instructions:'本会话独立验证；新证据用record_fact，verified分别提供baseline_id/proof_id/control_id。不能用原发现证据自证。无法安全验证用needs_evidence；not_reproduced不等于已修复。'};
+   return {...row,instructions:'本会话独立验证；新证据用record_fact，verified分别提供baseline_id/proof_id/control_id，并实际完成基线、证明、负对照三次执行：可在execution_ids按baseline、proof、control顺序提供对应tool_call_id（省略时按事实取得时间自动匹配当前attempt完成的三条执行回执）。每条事实须在其对应执行回执完成后取得；不能用原发现证据自证。无法安全验证用needs_evidence；not_reproduced不等于已修复。'};
   });
  }
  async submitVerification(ctx:ToolContext,p:Record<string,unknown>){
   return this.transact(ctx,async(c,t)=>{
-   const row=(await c.query("SELECT v.*,f.evidence_version current_version FROM finding_verifications v JOIN findings f ON f.id=v.finding_id WHERE v.task_id=$1 AND v.review_intent_id=$2 AND v.state IN('pending','running') FOR UPDATE OF v",[t.id,ctx.intentId])).rows[0];
+   const row=(await c.query("SELECT v.*,f.evidence_version current_version,n.attempts::int AS review_attempts,n.claimed_at::text AS review_claimed_at FROM finding_verifications v JOIN findings f ON f.id=v.finding_id JOIN exploration_nodes n ON n.id=v.review_intent_id AND n.task_id=v.task_id WHERE v.task_id=$1 AND v.review_intent_id=$2 AND v.state IN('pending','running') FOR UPDATE OF v",[t.id,ctx.intentId])).rows[0];
    if(!row||Number(row.evidence_version)!==Number(row.current_version)||Number(row.source_intent_id)===ctx.intentId)throw Error('复核已结束、证据已变化或复核会话不独立');
    const roles={baseline_id:Number(p.baseline_id)||null,proof_id:Number(p.proof_id)||null,control_id:Number(p.control_id)||null};
    const proof=ids([...(Array.isArray(p.proof_ids)?p.proof_ids:[]),...Object.values(roles)]),verdict=String(p.verdict),summary=String(p.summary??'').trim();
@@ -144,14 +145,16 @@ export class AdaptiveOrchestration{
    if(verdict==='verified'&&(ids(Object.values(roles)).length!==3))throw Error('verified需baseline_id、proof_id、control_id三个独立事实引用');
    if(verdict==='not_reproduced'&&proof.length<2)throw Error('未复现需至少基线及对照；缺前置应为needs_evidence');
    for(const id of proof){const fact=await this.observed(c,Number(t.id),id,ctx.intentId);if(new Date(fact.created_at)<new Date(row.created_at))throw Error('需本次复核新取得的证据');}
-   await c.query('UPDATE finding_verifications SET state=$2,summary=$3,proof_ids=$4,evidence_roles=$5,finished_at=now() WHERE id=$1',[row.id,verdict,summary,JSON.stringify(proof),JSON.stringify(roles)]);
+   let receipts:Record<string,unknown>[]=[];
+   if(verdict==='verified')receipts=await requireVerificationEvidence(c,{taskId:Number(t.id),verification:row,intent:{id:ctx.intentId!,attempts:Number(row.review_attempts),claimed_at:row.review_claimed_at},roles,executionIds:p.execution_ids??undefined});
+   await c.query('UPDATE finding_verifications SET state=$2,summary=$3,proof_ids=$4,evidence_roles=$5,evidence_receipts=$6::jsonb,finished_at=now() WHERE id=$1',[row.id,verdict,summary,JSON.stringify(proof),JSON.stringify(roles),JSON.stringify(receipts)]);
    await c.query('UPDATE findings SET verification_status=$2 WHERE id=$1',[row.finding_id,verdict]);
-   await this.event(c,Number(t.id),'finding_verification_completed',{finding_id:Number(row.finding_id),verdict,review_intent_id:ctx.intentId,proof_ids:proof});
+   await this.event(c,Number(t.id),'finding_verification_completed',{finding_id:Number(row.finding_id),verdict,review_intent_id:ctx.intentId,proof_ids:proof,evidence_receipt_ids:receipts.map(receipt=>Number(receipt.id))});
    return {saved:true,verdict,note:'原始漏洞、原始证据及人工处置状态保留；复核状态与报告整理状态分开。'};
   });
  }
  async seed(){
-  const descriptions:Record<string,string>={orchestration_state:'读取当前任务能力、依赖、冲突、修订和独立漏洞复核状态。',publish_capability:'发布已经验证的新身份/角色/租户/解密或接口能力，生成高优先级增量业务检查；不传明文会话凭据。',invalidate_capability:'用新observed事实标记身份/会话等能力失效，阻止依赖方向，保留原证据。',record_assertion:'用observed事实登记结构化断言，同上下文矛盾自动派独立校准。',resolve_conflict:'用独立证据说明上下文差异或证据不足，不强制推翻事实。',correct_fact:'用不同意图取得的新证据修订旧事实，保留原文并标记下游待复核。',verification_context:'读取当前意图唯一关联的独立漏洞复核作业。',submit_finding_verification:'保存独立复核结论，verified必须有本意图新取得的基线/证明/负对照。',finish_intent:'保存证据后收口当前意图，停止后续工具动作，释放槽位由宿主完成。'};
+  const descriptions:Record<string,string>={orchestration_state:'读取当前任务能力、依赖、冲突、修订和独立漏洞复核状态。',publish_capability:'发布已经验证的新身份/角色/租户/解密或接口能力，生成高优先级增量业务检查；不传明文会话凭据。',invalidate_capability:'用新observed事实标记身份/会话等能力失效，阻止依赖方向，保留原证据。',record_assertion:'用observed事实登记结构化断言，同上下文矛盾自动派独立校准。',resolve_conflict:'用独立证据说明上下文差异或证据不足，不强制推翻事实。',correct_fact:'用不同意图取得的新证据修订旧事实，保留原文并标记下游待复核。',verification_context:'读取当前意图唯一关联的独立漏洞复核作业。',submit_finding_verification:'保存独立复核结论；verified必须有当前复核意图当前attempt实际完成并取得的三条执行回执，以及在其后取得的基线/证明/负对照三个新observed事实。',finish_intent:'保存证据后收口当前意图，停止后续工具动作，释放槽位由宿主完成。'};
   descriptions.finish_intent='提交当前意图的结构化验收结果：complete需acceptance与当前attempt有效证据，且不能有next_step、blockers或本意图未解决问题；partial需next_step；blocked需blockers。仅保存收尾不代表完成。提交后停止工具动作并输出最后摘要。';
   for(const key of ADAPTIVE_TOOLS){
    if((await this.pool.query('SELECT 1 FROM tools WHERE key=$1 AND NOT system',[key])).rowCount)throw Error('编排工具与自定义工具冲突');
@@ -166,7 +169,7 @@ export class AdaptiveOrchestration{
    resolve_conflict:{fields:{conflict_id:num,evidence_id:num,outcome:{type:'string',enum:['different_context','inconclusive']},reason:str},required:['conflict_id','evidence_id','outcome','reason'],run:(p,c)=>this.resolveConflict(c,p)},
    correct_fact:{fields:{fact_id:num,evidence_id:num,reason:str},required:['fact_id','evidence_id','reason'],run:(p,c)=>this.correct(c,p)},
    verification_context:{fields:{},required:[],run:(_p,c)=>this.verificationContext(c)},
-   submit_finding_verification:{fields:{verdict:{type:'string',enum:['verified','not_reproduced','needs_evidence']},summary:str,proof_ids:list,baseline_id:num,proof_id:num,control_id:num},required:['verdict','summary','proof_ids'],run:(p,c)=>this.submitVerification(c,p)},
+   submit_finding_verification:{fields:{verdict:{type:'string',enum:['verified','not_reproduced','needs_evidence']},summary:str,proof_ids:list,baseline_id:num,proof_id:num,control_id:num,execution_ids:list},required:['verdict','summary','proof_ids'],run:(p,c)=>this.submitVerification(c,p)},
    finish_intent:{fields:{outcome:{type:'string',enum:['complete','partial','blocked']},summary:str,acceptance:str,evidence_ids:list,next_step:str,blockers:str},required:[],run:async(p,c)=>{
     const result=await this.transact(c,(db,t)=>submitWorkerResult(db,Number(t.id),c.intentId!,p));
     await this.finish(c);
@@ -177,5 +180,5 @@ export class AdaptiveOrchestration{
  }
 }
 
-export const ADAPTIVE_WORKER_GUIDANCE='\n【自适应编排】身份、角色、租户、可用解密链或新业务面已经真实验证时，立即publish_capability交接scope_url、主体、证据和相对会话文件；不能只在摘要写IDENTITY_READY。complete_identity_attempt为established时带实际应用scope_url，宿主原子交接。登录后重新读取菜单/接口目录/业务模型，区分匿名与当前身份上下文。对会影响规划的关键事实，用record_assertion写明确的应用/主体/环境状态上下文和结构化属性；矛盾需独立校准，不反复猜测。意图含verification_id时先verification_context，独立取得基线、证明和负对照，再submit_finding_verification，verified必须分别提供baseline_id/proof_id/control_id三个新事实，不能用原Worker事实自证或重复report_finding；无法安全验证用needs_evidence。旧事实标记requires_review/superseded时不能继续作为执行前置，改用有效证据。\n【待跟进问题】当前意图之外仍需解释的线索，使用record_fact.follow_up={question,next_step}明确交接，不只埋在摘要中；pending与dispatched均属未解决问题；派发不代表回答。用resolve_follow_up引用实际证据逐项回答当前意图接手或产生的问题，确需交给后继时提交partial及next_step，Planner实际接续或重派。\n【执行结果契约】结束前必须调用finish_intent提交outcome与summary。complete必须说明acceptance如何满足当前意图的stop_condition/交付要求，并提供当前attempt产生或重新确认的有效observed事实或发现evidence_ids；complete不能带next_step、blockers或未解决问题。允许在当前问题与用户授权内执行合理必要的连续子步骤；局部观察、正常结束会话和成功保存总结都不是验收完成。尚有工作用partial并写next_step，缺少必要条件用blocked并写blockers；先用save_worker_checkpoint保存进度与证据。预算到点只保存已有结果，不把预算中断改称完成。无参数旧调用只能保存为待复审，不能完成意图。提交后输出最后摘要，不再执行工具或空转等待知识更新。';
+export const ADAPTIVE_WORKER_GUIDANCE='\n【自适应编排】身份、角色、租户、可用解密链或新业务面已经真实验证时，立即publish_capability交接scope_url、主体、证据和相对会话文件；不能只在摘要写IDENTITY_READY。complete_identity_attempt为established时带实际应用scope_url，宿主原子交接。登录后重新读取菜单/接口目录/业务模型，区分匿名与当前身份上下文。对会影响规划的关键事实，用record_assertion写明确的应用/主体/环境状态上下文和结构化属性；矛盾需独立校准，不反复猜测。意图含verification_id时先verification_context，实际执行并独立取得基线、证明和负对照，再submit_finding_verification；verified必须分别提供baseline_id/proof_id/control_id三个新事实，且每个事实都要在其对应执行回执（本意图当前attempt实际完成、非后台/非失败的execution receipt）之后取得：可用execution_ids按baseline、proof、control顺序引用三条tool_call_id，省略时按事实取得时间自动匹配最近三条有效回执；无法满足则提交needs_evidence。不能用原Worker事实自证或重复report_finding。旧事实标记requires_review/superseded时不能继续作为执行前置，改用有效证据。\n【待跟进问题】当前意图之外仍需解释的线索，使用record_fact.follow_up={question,next_step}明确交接，不只埋在摘要中；pending与dispatched均属未解决问题；派发不代表回答。用resolve_follow_up引用实际证据逐项回答当前意图接手或产生的问题，确需交给后继时提交partial及next_step，Planner实际接续或重派。\n【执行结果契约】结束前必须调用finish_intent提交outcome与summary。complete必须说明acceptance如何满足当前意图的stop_condition/交付要求，并提供当前attempt产生或重新确认的有效observed事实或发现evidence_ids；complete不能带next_step、blockers或未解决问题。允许在当前问题与用户授权内执行合理必要的连续子步骤；局部观察、正常结束会话和成功保存总结都不是验收完成。尚有工作用partial并写next_step，缺少必要条件用blocked并写blockers；先用save_worker_checkpoint保存进度与证据。预算到点只保存已有结果，不把预算中断改称完成。无参数旧调用只能保存为待复审，不能完成意图。提交后输出最后摘要，不再执行工具或空转等待知识更新。';
 export const ADAPTIVE_PLANNER_GUIDANCE='\n【自适应调度与校准】读取adaptive状态和orchestration_state。关键突破由宿主生成高优先级增量测绘意图，不重复派同一能力的身份获取工作。新意图可用depends_on/requires_capabilities表达已知前置；无需硬性保留固定数量Worker，按可执行独立方向并发。优先解除依赖和新解锁业务面，保留独立公开面；不要把匿名阶段阴性当作登录后覆盖。将增量测绘结果关联业务系统business_system_id，按主体/对象/状态转换派后续方向。对冲突事实先独立最小对照，复核新证据后correct_fact；下游待复核项不能当完成覆盖。独立漏洞复核与报告整理分开，verified需新基线/证明/负对照；未复现不等于已修复。未完成工作用resume_intent接续；已验收方向存在验证缺口、方法变化或上下文变化时，用add_intent.recheck说明具体理由与下一步，同一复核幂等去重。';

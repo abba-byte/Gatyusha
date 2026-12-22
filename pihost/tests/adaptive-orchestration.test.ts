@@ -68,16 +68,20 @@ test('finding verification requires a different intent and new baseline/proof/co
  const f=await new FindingsService(pool,'/tmp/gatyusha-adaptive-fixture-dlq').record({task_id:tid,intent_id:source,name:'controlled fixture flaw',vulnclass:'authorization',severity:'medium',summary:'source observation',evidence:'local fixture response'});
  const job=(await pool.query('SELECT * FROM finding_verifications WHERE finding_id=$1',[f.finding_id])).rows[0];assert.ok(job.review_intent_id);assert.notEqual(Number(job.review_intent_id),source);
  await assert.rejects(adaptive.verificationContext(ctx));
- const review=Number(job.review_intent_id);await pool.query("UPDATE exploration_nodes SET state='running' WHERE id=$1",[review]);
+ const review=Number(job.review_intent_id);await pool.query("UPDATE exploration_nodes SET state='running',attempts=1,claimed_at=clock_timestamp() WHERE id=$1",[review]);
  const reviewCtx={...ctx,intentId:review};await adaptive.verificationContext(reviewCtx);
+ const receipt=async()=>Number((await pool.query(`INSERT INTO tool_calls(business_kind,business_id,tool_key,params,result,is_error,execution_ms,finished_at)
+  VALUES('worker',$1,'http_request',$2::jsonb,$3::jsonb,false,15,clock_timestamp()) RETURNING id`,[`task-${tid}-intent-${review}`,JSON.stringify({url:'http://fixture.invalid/probe'}),JSON.stringify({ok:true,status:200,body:'fixture'})])).rows[0].id);
  const refs:number[]=[];
- for(const part of ['baseline','proof','negative control'])refs.push(await graph.recordFact(tid,{summary:'independent '+part,confidence:'observed'},'worker',review));
+ for(const part of ['baseline','proof','negative control']){await receipt();refs.push(await graph.recordFact(tid,{summary:'independent '+part,confidence:'observed',evidence:'controlled '+part+' response'},'worker',review));}
  await assert.rejects(adaptive.submitVerification(reviewCtx,{verdict:'verified',summary:'too few',proof_ids:refs.slice(0,2)}),/三个/);
- const foreignFact=await graph.recordFact(tid,{summary:'source cannot self verify',confidence:'observed'},'worker',source);
+ const foreignFact=await graph.recordFact(tid,{summary:'source cannot self verify',confidence:'observed',evidence:'source response'},'worker',source);
  await assert.rejects(adaptive.submitVerification(reviewCtx,{verdict:'verified',summary:'wrong ownership',proof_ids:[...refs.slice(0,2),foreignFact],baseline_id:refs[0],proof_id:refs[1],control_id:foreignFact}),/独立/);
  await adaptive.submitVerification(reviewCtx,{verdict:'verified',summary:'independent reproduction with controls',proof_ids:refs,baseline_id:refs[0],proof_id:refs[1],control_id:refs[2]});
  const row=(await pool.query('SELECT verification_status,status,report_status FROM findings WHERE id=$1',[f.finding_id])).rows[0];
  assert.equal(row.verification_status,'verified');assert.equal(row.status,'pending');assert.notEqual(row.report_status,'completed');
+ const stored=(await pool.query('SELECT state,jsonb_array_length(evidence_receipts)::int receipts FROM finding_verifications WHERE id=$1',[job.id])).rows[0];
+ assert.equal(stored.state,'verified');assert.equal(stored.receipts,3);
  await assert.rejects(adaptive.submitVerification(reviewCtx,{verdict:'verified',summary:'duplicate',proof_ids:refs}),/已结束/);
 });
 

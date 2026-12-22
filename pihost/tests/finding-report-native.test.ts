@@ -10,6 +10,8 @@ import {FindingsService} from '../src/domains/findings/service.ts';import {TaskS
 import {EvidenceStore} from '../src/domains/findings/evidence.ts';import {TrafficStore} from '../src/domains/traffic/store.ts';
 import {assembleTools} from '../src/domains/tools/assembly.ts';import {resetPiRuntime} from '../src/pi/session-host.ts';
 import {assessmentFields} from '../src/domains/findings/report-quality.ts';import {startMockAnthropic} from './fixtures/mock-anthropic.ts';
+import {ExplorationService} from '../src/domains/exploration/service.ts';
+import {seedConvergedFindingVerification} from './fixtures/converged-verification.ts';
 for(const freescope of [false,true])test('actual Pi report loop preserves source mode '+freescope+', publishes durably, and never starts test work',async()=>{
  const base=loadConfig();assert.match(new URL(base.database.dsn).pathname,/test/i);
  const admin=new Pool({connectionString:base.database.dsn}),schema='report_native_'+process.pid;await admin.query('CREATE SCHEMA '+schema);
@@ -46,16 +48,9 @@ for(const freescope of [false,true])test('actual Pi report loop preserves source
   assert.equal(row.report_status,'awaiting_verification');assert.notEqual(row.report,text);
   const saved=(await pool.query('SELECT draft,state FROM finding_report_jobs WHERE finding_id=$1',[findingId])).rows[0];
   assert.equal(saved.draft,text);assert.equal(saved.state,'awaiting_verification');
-  // Controlled host verification fixture. The report session has no tools to
-  // create this receipt, execute a test, or resume the ended task.
-  const exploration=(await pool.query('SELECT exploration_id FROM tasks WHERE id=$1',[taskId])).rows[0].exploration_id;
-  const proofIds:number[]=[];
-  for(const role of ['baseline','proof','control'])proofIds.push(Number((await pool.query(`INSERT INTO exploration_nodes(task_id,exploration_id,kind,state,origin,payload)
-    VALUES($1,$2,'fact','confirmed','verification_fixture',$3::jsonb) RETURNING id`,[taskId,exploration,JSON.stringify({confidence:'observed',summary:role,evidence:'controlled local verification fixture '+role})])).rows[0].id));
-  const receipt=(await pool.query(`INSERT INTO finding_verifications(finding_id,task_id,evidence_version,state,summary,proof_ids,evidence_roles,finished_at)
-    VALUES($1,$2,0,'verified','controlled host receipt',$3::jsonb,$4::jsonb,now()) RETURNING id`,[findingId,taskId,JSON.stringify(proofIds),JSON.stringify({baseline_id:proofIds[0],proof_id:proofIds[1],control_id:proofIds[2]})])).rows[0];
-  verificationRef=`verification:${receipt.id}:verified:0`;
-  await pool.query("UPDATE findings SET verification_status='verified' WHERE id=$1",[findingId]);
+  // Controlled host verification fixture: three receipts and facts from one review attempt.
+  const verification=await seedConvergedFindingVerification(pool,new ExplorationService(pool),{taskId,findingId,label:'report-native-'+freescope+'-'+Date.now()});
+  verificationRef=`verification:${verification.id}:verified:0`;
   await reports.step();deadline=Date.now()+25000;
   do{await new Promise(r=>setTimeout(r,100));row=(await pool.query('SELECT report_status,report FROM findings WHERE id=$1',[findingId])).rows[0];}while(row.report_status!=='completed'&&Date.now()<deadline);
   assert.equal(row.report_status,'completed',JSON.stringify((await pool.query('SELECT state,error FROM finding_report_jobs')).rows));assert.equal(row.report,text);assert.ok(mock.state.calls.length>=3);

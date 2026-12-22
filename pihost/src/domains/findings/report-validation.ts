@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import type {Pool,PoolClient} from 'pg';
+import {reconcileFindingVerifications} from './verification-evidence.ts';
 
 type DB=Pick<Pool,'query'>;
 export interface ReportGapInput {
@@ -56,6 +57,8 @@ export async function hasPendingReportGaps(db:DB,findingId:number,evidenceVersio
 
 /** Only current-version independent validation can support natural, sufficient completion. */
 export async function pendingFindingValidations(db:DB,taskId:number):Promise<Record<string,any>[]>{
+ // Receipts or facts may have been invalidated after confirmation; downgrade before reporting the frontier.
+ await reconcileFindingVerifications(db,taskId);
  return (await db.query(`SELECT f.id AS finding_id,f.node_id AS finding_node_id,f.name,f.vulnclass,f.evidence_version,
   f.verification_status,f.report_status,v.id AS verification_id,v.review_intent_id,v.state AS verification_state,v.summary,
   COALESCE(gap.ids,'[]'::jsonb) AS pending_gap_ids,COALESCE(v.created_at,f.created_at)::text AS validation_started_at,

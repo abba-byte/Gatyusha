@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import type {Pool,PoolClient} from 'pg';
 import {pendingFindingValidations} from '../findings/report-validation.ts';
+import {reconcileFindingVerifications} from '../findings/verification-evidence.ts';
 import {pendingHypotheses} from './hypotheses.ts';
 
 type DB=Pick<Pool,'query'>;
@@ -72,7 +73,7 @@ export async function completionRevision(db:DB,taskId:number):Promise<string>{
   COALESCE((SELECT jsonb_agg(to_jsonb(evidence) ORDER BY evidence.id)::text FROM asset_test_evidence evidence WHERE evidence.task_id=$1 OR evidence.task_id IN(SELECT source_task_id FROM task_relations WHERE task_id=$1)),'[]') ||
   COALESCE((SELECT jsonb_agg(jsonb_build_array(intent_id,revision,checkpoint) ORDER BY intent_id)::text FROM worker_handoffs WHERE task_id=$1),'[]') ||
   COALESCE((SELECT jsonb_agg(jsonb_build_array(id,node_id,status,evidence_version,verification_status,report_status) ORDER BY id)::text FROM findings WHERE task_id=$1),'[]') ||
-  COALESCE((SELECT jsonb_agg(jsonb_build_array(v.id,v.finding_id,v.evidence_version,v.state,v.proof_ids,v.evidence_roles,v.summary) ORDER BY v.id)::text FROM finding_verifications v WHERE v.task_id=$1),'[]') ||
+  COALESCE((SELECT jsonb_agg(jsonb_build_array(v.id,v.finding_id,v.evidence_version,v.state,v.proof_ids,v.evidence_roles,v.evidence_receipts,v.summary) ORDER BY v.id)::text FROM finding_verifications v WHERE v.task_id=$1),'[]') ||
   COALESCE((SELECT jsonb_agg(jsonb_build_array(j.id,j.finding_id,j.evidence_version,j.state) ORDER BY j.id)::text FROM finding_report_jobs j JOIN findings f ON f.id=j.finding_id AND f.evidence_version=j.evidence_version WHERE f.task_id=$1),'[]') ||
   COALESCE((SELECT jsonb_agg(to_jsonb(h) ORDER BY h.id)::text FROM task_hypotheses h WHERE h.task_id=$1),'[]') ||
   COALESCE((SELECT jsonb_build_array(goal,description,original_request,execution_mode,policy_revision,llm_chain_revision,active_llm_profile_id)::text FROM tasks WHERE id=$1),'[]') ||
@@ -205,6 +206,8 @@ export async function confirmCompletionReview(pool:Pool,taskId:number,input:Comp
   await c.query('BEGIN');
   const task=(await c.query("SELECT id FROM tasks WHERE id=$1 AND status='running' AND NOT paused AND NOT queued AND execution_mode<>'continuous' AND deleted_at IS NULL FOR UPDATE",[taskId])).rows[0];
   if(!task)throw new Error('任务不在普通执行状态，不能确认结案');
+  // Reconcile before comparing the token revision so a lost evidence chain invalidates the challenge.
+  await reconcileFindingVerifications(c,taskId);
   const review=(await c.query('SELECT * FROM task_completion_reviews WHERE task_id=$1 FOR UPDATE',[taskId])).rows[0];
   const revision=await completionRevision(c,taskId);
   if(!review||review.token!==input.token||review.revision!==revision)throw new Error('结案复审已过期或证据已变化；必须在下一轮读取最新态势后重新判断');
@@ -257,6 +260,8 @@ export async function confirmCompletionReview(pool:Pool,taskId:number,input:Comp
 
 /** Caller holds the task row lock; a confirmed review can be consumed only once. */
 export async function confirmedCompletionReview(c:PoolClient,taskId:number):Promise<Row|null>{
+ // Downgrading a non-converged confirmation changes the revision, so reconcile before validating it.
+ await reconcileFindingVerifications(c,taskId);
  const review=(await c.query("SELECT * FROM task_completion_reviews WHERE task_id=$1 AND status='confirmed'",[taskId])).rows[0];
  if(!review||review.revision!==await completionRevision(c,taskId)||(await unfinishedIntents(c,taskId)).length)return null;
  const validations=await pendingFindingValidations(c,taskId);
