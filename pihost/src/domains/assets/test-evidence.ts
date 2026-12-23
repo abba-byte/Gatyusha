@@ -47,7 +47,7 @@ export function receiptTargetsAsset(params:unknown,asset:Row):boolean{
 export async function recordAssetTestEvidence(db:Pick<PoolClient,'query'>,taskId:number,factId:number,payload:Row,assetIds:number[]):Promise<void>{
  const ids=validationReceiptIds(payload.validation);if(!ids.length)return;
  if(payload.confidence!=='observed'||typeof payload.evidence!=='string'||!payload.evidence.trim())throw new Error('计入实测覆盖需要confidence=observed和非空evidence');
- if(!assetIds.length)throw new Error('计入实测覆盖必须提供本次验证的asset_ids');
+ if(!assetIds.length)throw new Error('计入实测覆盖必须提供 asset_ids。请先用 list_assets 查出本次实际测试的资产 id（取返回项的 id 字段），不要填 url、域名或探索节点 id；若本次只是查阅资料或读写图谱，请不要提供 validation，按观察记录写入。');
  const receipts=(await db.query(`SELECT c.id,c.tool_key,c.params,c.result,c.is_error,c.finished_at,c.business_id,c.business_kind
    FROM tool_calls c WHERE c.id=ANY($2::bigint[]) AND c.finished_at IS NOT NULL AND NOT c.is_error AND c.result IS NOT NULL
    AND (c.business_id='task-'||$1::text OR c.business_id LIKE 'task-'||$1::text||'-%'
@@ -57,7 +57,10 @@ export async function recordAssetTestEvidence(db:Pick<PoolClient,'query'>,taskId
  if(assets.length!==assetIds.length)throw new Error('实测asset_ids包含不存在的资产');
  for(const asset of assets){
   const matching=receipts.filter(r=>receiptTargetsAsset(r.params,asset));
-  if(!matching.length)throw new Error('工具回执参数中没有被测资产定位符，不能把无关回执用作该资产的覆盖证据');
+  if(!matching.length){
+   const locator=asset.url||asset.domain||asset.ip||`#${asset.id}`;
+   throw new Error(`资产 ${locator}（id=${asset.id}）在 validation.tool_call_ids 引用的回执参数中没有任何定位符：回执的请求参数里必须出现该资产的 url、域名或 ip（127.0.0.1 与 172.18.0.1 等别名视为同一目标）。请改引用实际请求过该资产的那条执行回执。`);
+  }
   for(const receipt of matching){
    const snapshot={id:String(receipt.id),tool:receipt.tool_key,business_id:receipt.business_id,finished_at:receipt.finished_at,params_sha256:createHash('sha256').update(JSON.stringify(receipt.params)).digest('hex')};
    await db.query(`INSERT INTO asset_test_evidence(task_id,asset_id,fact_id,tool_call_id,receipt_id,receipt)
