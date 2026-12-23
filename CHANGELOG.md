@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2026.12.12 — 2026-12-23
+
+- **专项规划不再被短超时打断**：单轮默认时间从 75 秒提升到 180 秒，可配置上限从 180 提升到 300 秒；已保存旧默认 75 秒的实例通过迁移自动升级到 180 秒（显式自定义值不受影响）。`round_seconds` 到点时不再立即中止会话，而是先发送一次收尾提示要求保存 `record_strategy_review(phase=final)`，给予 25 秒宽限再中止；租约与截止时间预留同步加上宽限时间。
+- **决策依据校验提示更明确**：`add_intent` 的 `decision` 在 planner 与专项规划提示词、工具说明与 schema 中明确为可选字段；任务尚无 `observed` 事实时直接省略 `decision`。后端错误信息会列出当前可引用的 `observed` 事实 id，或明确提示“尚无 observed 事实，请省略整个 decision 字段”，避免用 origin 根节点/假设/inferred 节点反复试错。
+- **意图去重与泛化意图重叠拦截**：新增意图重叠检测（路径/文件/中文词元），规划者或专项岗位通过 `add_intent` 提交新意图时，若与正在执行的意图（含 seed 泛化任务意图及其最近活动）共享多个明确资源或大量关键词，会拒绝并提示先查看进展、复用或改动对象/方法；部分重叠时在结果中返回 `overlap_warnings`，同一端点不同验证方法仍允许提交。
+- **测试**：新增 `intent-overlap.test.ts`（词元、泛化意图拦截、暂停意图仅警告、专项参数范围）与 `planner-guards.test.ts`（无非 observed 事实时 decision 错误提示与成功路径、重叠拦截与警告）；后端类型检查、新增测试及相关专项规划/探索图测试通过。
+
 ## 2026.12.11 — 2026-12-23
 
 - **Worker 未提交结果时保留真实原因**：`markWorkerIncomplete` 新增 `stopReason`、`lastTool`、`nudged` 诊断上下文，把实际停止原因写入 `last_error` 与 `payload.worker_completion.diagnostic`；无结果的阻塞补默认 `next_step`，规划者不再只看到笼统的“未提交显式验收结果”。

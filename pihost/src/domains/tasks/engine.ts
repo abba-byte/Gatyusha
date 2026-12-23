@@ -2,7 +2,8 @@ import {extensionAvailable} from '../extensions/availability.ts';
 import {updateMaintenance} from '../../updates/maintenance.ts';
 import {TeamMessages} from '../studio/messages.ts';
 import {StrategicPlanning,STRATEGY_TOOLS,type StrategyRound} from '../strategic/service.ts';
-import {specialistRoles,type SpecialistRole} from '../strategic/settings.ts';
+import {strategyRuntimeGuidance} from '../strategic/prompts.ts';
+import {specialistRoles,strategicWrapupGraceMs,type SpecialistRole} from '../strategic/settings.ts';
 import {finishStrategyDispatch} from '../strategic/scheduling.ts';
 import {AdaptiveOrchestration,ADAPTIVE_TOOLS,ADAPTIVE_WORKER_GUIDANCE,ADAPTIVE_PLANNER_GUIDANCE} from './adaptive.ts';
 import {ReasoningOrchestration,REASONING_TOOLS,REASONING_PLANNER_TOOLS,REASONING_WORKER_GUIDANCE,REASONING_PLANNER_GUIDANCE} from '../reasoning/tools.ts';
@@ -81,7 +82,7 @@ import {registerTraceTools,TRACE_TOOLS} from '../activity/tools.ts';
 import {TaskModelResolver} from '../llm/profile-runtime.ts';
 import {EfficiencySupervisor,efficiencyDecision,type ProgressSample} from './efficiency.ts';
 import {observeStallReview} from './stall-review.ts';
-import {goalEfficiencyGuidance,plannerEfficiencyGuidance,plannerReverseGuidance,explorationAutonomyGuidance} from './execution-guidance.ts';
+import {goalEfficiencyGuidance,plannerEfficiencyGuidance,plannerReverseGuidance,explorationAutonomyGuidance,plannerDecisionGuidance,plannerOverlapGuidance} from './execution-guidance.ts';
 import {WorkerHandoffs,HANDOFF_TOOLS} from './handoff.ts';
 import {ReverseProxies} from '../reverse/proxy.ts';
 import {registerReverseTools,REVERSE_PROXY_TOOLS,reverseWorkerGuidance} from '../reverse/tools.ts';
@@ -884,22 +885,28 @@ export class TaskEngine {
   private async strategicRound(run:RunContext,task:TaskSnapshot,round:StrategyRound){
     let h:HostedSession|undefined,error='';const generation=run.generation;
     const ctl=new AbortController();const signal=AbortSignal.any([run.abort.signal,run.execution.signal,ctl.signal]);
-    const timer=setTimeout(()=>ctl.abort(new Error('专项规划本轮时间已用完')),round.seconds*1000);
+    let grace:NodeJS.Timeout|undefined;
+    const timer=setTimeout(()=>{
+      if(ctl.signal.aborted)return;
+      const wrap='【收尾要求】本轮时间即将用尽，请立即调用 record_strategy_review(phase=final) 保存当前结论、证据判断和回访条件，不要继续派发新方向或调用其他工具。';
+      if(h)void h.session.steer(wrap).catch(e=>console.warn('[strategy] wrapup steer deferred',String(e)));
+      grace=setTimeout(()=>ctl.abort(new Error('专项规划本轮时间已用完')),strategicWrapupGraceMs);
+    },round.seconds*1000);
     try{
       const spec=await this.deps.agents.resolveSessionSpec(round.role,{Goal:String(task.goal??''),DataDir:this.config.dataDir});
       const ctx:ToolContext={businessKind:'planner',businessId:'task-'+run.taskId+'-'+round.role,agentKey:round.role,workerName:round.role,taskId:run.taskId,planningToken:round.token,signal,canExecute:()=>this.admitted(run,generation)};
       const tools=await assembleTools(this.pool,STRATEGY_TOOLS.filter(k=>k!=='save_logic_scenario'||round.role==='business_logic'),ctx,await this.gateOptions());
-      h=await createHostedSession(this.pool,this.config,{kind:'planner',businessId:ctx.businessId,cwd:taskWorkDir(this.config,run.taskId),systemPrompt:spec.systemPrompt,...await this.profile(task,spec),customTools:tools,customToolsOnly:true,employeeCapabilities:true,freshContext:true,activity:{taskId:run.taskId,worker:round.role}});
+      h=await createHostedSession(this.pool,this.config,{kind:'planner',businessId:ctx.businessId,cwd:taskWorkDir(this.config,run.taskId),systemPrompt:spec.systemPrompt+strategyRuntimeGuidance,...await this.profile(task,spec),customTools:tools,customToolsOnly:true,employeeCapabilities:true,freshContext:true,activity:{taskId:run.taskId,worker:round.role}});
       run.sessions.add(h);const abort=()=>{void h?.session.abort();};signal.addEventListener('abort',abort,{once:true});
       try{
         if(signal.aborted||!await this.admitted(run,generation))return;
         const experience=await this.experience.deliver(run.taskId,0,'strategy_'+round.role).catch(()=>({items:[],unavailable:true}));
-        await h.session.prompt('依据当前任务开展一轮独立专项规划。先调用 strategy_context，不依赖口头交接替代图谱派单。经验候选：'+JSON.stringify(experience)+'。本轮最多派发少量当前可执行方向；用 record_strategy_review(phase=final) 保存结论和回访条件；反向岗位还须先提交 phase=independent 的独立假设。');
+        await h.session.prompt('依据当前任务开展一轮独立专项规划。先调用 strategy_context，不依赖口头交接替代图谱派单。经验候选：'+JSON.stringify(experience)+'。本轮最多派发少量当前可执行方向；用 record_strategy_review(phase=final) 保存结论和回访条件；反向岗位还须先提交 phase=independent 的独立假设。若时间即将用尽，先保存已有结论并结束本轮。');
         await h.flushEvents();if(h.modelFailure)throw Error(h.modelFailure);
         if(ctl.signal.aborted)throw Error('专项规划本轮超时');
       }finally{signal.removeEventListener('abort',abort);}
     }catch(e){error=String(e).slice(0,600);}
-    finally{clearTimeout(timer);if(h){await h.dispose().catch(()=>{});run.sessions.delete(h);this.releaseIdleSlot(run);}await this.strategy.finish(run.taskId,round,error,run.abort.signal.aborted||run.execution.signal.aborted||generation!==run.generation);this.notify(run.taskId);}
+    finally{clearTimeout(timer);if(grace)clearTimeout(grace);if(h){await h.dispose().catch(()=>{});run.sessions.delete(h);this.releaseIdleSlot(run);}await this.strategy.finish(run.taskId,round,error,run.abort.signal.aborted||run.execution.signal.aborted||generation!==run.generation);this.notify(run.taskId);}
   }
   private async efficiencyLoop(run:RunContext):Promise<void>{
     let nextCheck=0;
@@ -1083,7 +1090,7 @@ export class TaskEngine {
       const plannerReads=new PlannerReadContext(),plannerFrame={text:'',fullDirectory:()=>''};
       const ctx={businessKind:'planner',businessId:`task-${run.taskId}`,agentKey:'planner',taskId:run.taskId,plannerReads,completionReviewToken:completionReview.token,signal:run.execution.signal,canExecute:()=>this.admitted(run,generation)};
       const tools=await this.augmentedTools(['orchestration_state','search_experience','identity_status',...GRAPH_TOOLS.planner,...ASSET_TOOLS.planner,...FINGERPRINT_TOOLS,...POC_TOOLS,'android_capabilities','windows_capabilities',...WORK_CONTROLS,...TRACE_TOOLS.planner,...MODELING_REQUEST_TOOLS,'list_findings','report_finding','reverse_proxies',...(this.deps.trafficFlow?['traffic_candidates']:[])],ctx,await this.gateOptions());
-      h = await createHostedSession(this.pool, this.config, { kind: "planner", businessId: `task-${run.taskId}`, cwd:taskWorkDir(this.config,run.taskId),systemPrompt: spec.systemPrompt+'\n新增方向尽量填写 validation_contract（surface/action/invariant/identity_context）供各规划岗位共同去重。可参考探索价值调整投入，低分仍需留回访；不得将探索分当作严重程度或证据。专项岗位共享当前 Worker，不增加并发。'+WINDOWS_PLANNER_GUIDANCE+ANDROID_PLANNER_GUIDANCE+ADAPTIVE_PLANNER_GUIDANCE+REASONING_PLANNER_GUIDANCE+EXPERIENCE_PLANNER_GUIDANCE+(await extensionAvailable('fingerprints',run.taskId)?FINGERPRINT_GUIDANCE:'')+(await extensionAvailable('pocs',run.taskId)?POC_GUIDANCE:'')+MODELING_GUIDANCE+artifactSpec(taskWorkDir(this.config,run.taskId))+TRAFFIC_GUIDANCE+plannerEfficiencyGuidance+plannerReverseGuidance+explorationAutonomyGuidance+continuousGuidance(task), ...profile, customTools:tools, freshContext:true,plannerReads,plannerFrame,activity:{taskId:run.taskId,worker:"planner"} });
+      h = await createHostedSession(this.pool, this.config, { kind: "planner", businessId: `task-${run.taskId}`, cwd:taskWorkDir(this.config,run.taskId),systemPrompt: spec.systemPrompt+'\n新增方向尽量填写 validation_contract（surface/action/invariant/identity_context）供各规划岗位共同去重。可参考探索价值调整投入，低分仍需留回访；不得将探索分当作严重程度或证据。专项岗位共享当前 Worker，不增加并发。'+WINDOWS_PLANNER_GUIDANCE+ANDROID_PLANNER_GUIDANCE+ADAPTIVE_PLANNER_GUIDANCE+REASONING_PLANNER_GUIDANCE+EXPERIENCE_PLANNER_GUIDANCE+(await extensionAvailable('fingerprints',run.taskId)?FINGERPRINT_GUIDANCE:'')+(await extensionAvailable('pocs',run.taskId)?POC_GUIDANCE:'')+MODELING_GUIDANCE+artifactSpec(taskWorkDir(this.config,run.taskId))+TRAFFIC_GUIDANCE+plannerEfficiencyGuidance+plannerReverseGuidance+explorationAutonomyGuidance+plannerDecisionGuidance+plannerOverlapGuidance+continuousGuidance(task), ...profile, customTools:tools, freshContext:true,plannerReads,plannerFrame,activity:{taskId:run.taskId,worker:"planner"} });
       run.sessions.add(h);
       if (!(await this.admitted(run, generation))) return;
       const beforePlanning=(await plannerRevisions(this.pool,run.taskId)).progress;

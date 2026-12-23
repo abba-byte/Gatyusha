@@ -7,6 +7,7 @@ import {
   isSpecialist,
   strategicSettings,
   strategicDefaults,
+  strategicWrapupGraceMs,
   strategicRevision,
   type SpecialistRole,
 } from "./settings.ts";
@@ -119,7 +120,7 @@ export class StrategicPlanning {
         task.queued ||
         task.deleted_at ||
         (task.deadline_at &&
-          new Date(task.deadline_at).getTime() - Date.now() < Math.max(15000, cfg.round_seconds * 1000 + 15000))
+          new Date(task.deadline_at).getTime() - Date.now() < Math.max(15000, cfg.round_seconds * 1000 + strategicWrapupGraceMs + 15000))
       ) {
         await db.query("ROLLBACK");
         return null;
@@ -173,7 +174,7 @@ export class StrategicPlanning {
       const token = randomUUID();
       await db.query(
         "UPDATE task_planning_roles SET state='running',token=$3,lease_until=now()+make_interval(secs=>$4),rounds=rounds+1,message_cursor=(SELECT COALESCE(max(id),0) FROM team_messages WHERE task_id=$1 AND recipient=$2),last_error='',updated_at=now() WHERE task_id=$1 AND role=$2",
-        [taskId, role, token, cfg.round_seconds + 30],
+        [taskId, role, token, cfg.round_seconds + Math.ceil(strategicWrapupGraceMs / 1000) + 30],
       );
       await db.query("COMMIT");
       return { role, token, revision, seconds: cfg.round_seconds };

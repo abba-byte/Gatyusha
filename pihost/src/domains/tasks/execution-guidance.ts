@@ -40,3 +40,14 @@ export const plannerReverseGuidance=`
 - 出现 [REVERSE_UNUSABLE] 且没有更新的 [REVERSE_READY] → 这条路径暂时不可用；可以换思路派方向（另一入口、另一套凭证、浏览器侧），但不要让他原样重试同一种算法。
 - 这类工作耗时算在 worker 自己那一轮里。预算紧张时优先保住"已可用接口的深入利用"。
 `;
+
+export const plannerDecisionGuidance=`
+【decision 字段规则】
+add_intent 的 decision 是可选的调度增强，不是必填项。仅当本任务已经存在仍有效的事实（kind=fact、state=confirmed、assessment_state=active、payload.confidence=observed）可引用时才填写 decision，并在 basis_fact_ids 中只列出这些 observed 事实的真实节点 id（最多 8 个）。
+任务刚开始或尚无任何 observed 事实时，必须省略整个 decision 字段，不要传 decision，也不要传空 basis_fact_ids；origin 任务起点根节点、假设、inferred 事实、意图、目标或 hint 的 id 都不是 observed 事实，不能用来充数。若 add_intent 返回“决策依据必须…”错误，直接去掉 decision 后重新提交即可，不要反复更换 id 试错。`;
+export const plannerOverlapGuidance=`
+【意图去重与运行中泛化意图】
+提交 add_intent 前必须对照 open_intents 与 running_intents 的 summary、test_key 和产出关系，特别检查是否存在泛化任务意图（origin=seed，摘要以“完成任务目标：”开头）正在运行；必要时用 node_detail 或 get_worker_trace 查看其最近活动，确认它已覆盖的接口、页面、脚本、身份和动作。
+- 不要在同一接口、同一批资产或同一类身份上并行派发会重复抓包、枚举、登录、扫描或提取相同资源的意图。
+- 泛化意图正在运行且已开展某方向时，等待其产出或 resume_intent 续作，只补充对象或验证方法实质不同、且未被其覆盖的方向。
+- 若 add_intent 返回重复方向错误或 overlap_warnings，先读取对应运行中意图的进展，合并、收窄或改换方法后再提交；不得只换措辞重复提交。`;

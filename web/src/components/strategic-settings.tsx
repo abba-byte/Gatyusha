@@ -8,7 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 const fields = [
   ["max_rounds", "每个岗位最多轮次", 1, 100],
-  ["round_seconds", "单轮时间（秒）", 15, 180],
+  ["round_seconds", "单轮时间（秒）", 15, 300],
   ["cooldown_seconds", "轮次间隔（秒）", 15, 900],
   ["intents_per_round", "单轮派单上限", 1, 4],
   ["pending_per_role", "每个岗位待办上限", 1, 12],

@@ -14,10 +14,13 @@ export interface StrategicSettings {
   counter_weight: number;
   revisit_seconds: number;
 }
+/** Time reserved after the round deadline for the model to save its final
+ * review before the session is aborted. */
+export const strategicWrapupGraceMs = 25_000;
 export const strategicDefaults: StrategicSettings = {
   enabled: true,
   max_rounds: 24,
-  round_seconds: 75,
+  round_seconds: 180,
   cooldown_seconds: 60,
   intents_per_round: 2,
   pending_per_role: 4,
@@ -29,7 +32,7 @@ export function validateStrategicSettings(value: Record<string, unknown>): Strat
   const out = { ...strategicDefaults };
   const ranges: Record<string, [number, number]> = {
     max_rounds: [1, 100],
-    round_seconds: [15, 180],
+    round_seconds: [15, 300],
     cooldown_seconds: [15, 900],
     intents_per_round: [1, 4],
     pending_per_role: [1, 12],
@@ -77,7 +80,7 @@ export async function strategyCompletionReady(db: DB, taskId: number): Promise<b
   const cfg = await strategicSettings(db);
   if (!cfg.enabled) return true;
   const clock = (await db.query("SELECT deadline_at FROM tasks WHERE id=$1", [taskId])).rows[0]?.deadline_at;
-  const closing = clock && new Date(clock).getTime() - Date.now() < cfg.round_seconds * 1000 + 15000;
+  const closing = clock && new Date(clock).getTime() - Date.now() < cfg.round_seconds * 1000 + strategicWrapupGraceMs + 15000;
   const goalDone = !!(
     await db.query(
       "SELECT 1 FROM tasks WHERE id=$1 AND execution_mode<>'continuous' AND EXISTS(SELECT 1 FROM exploration_nodes WHERE task_id=$1 AND kind='goal') AND NOT EXISTS(SELECT 1 FROM exploration_nodes WHERE task_id=$1 AND kind='goal' AND state<>'met')",

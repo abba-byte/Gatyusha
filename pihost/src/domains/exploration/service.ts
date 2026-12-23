@@ -7,6 +7,7 @@ import {markFindingPaths} from './paths.ts';
  * task context; related task nodes are a live, read-only view, never claimable. */
 import type { Pool, PoolClient } from 'pg';
 import {PlannerOverview} from './planner-overview.ts';
+import {detectIntentOverlap,formatOverlapSubject} from './intent-overlap.ts';
 import {constraintSource} from './constraint-provenance.ts';
 import {normalizeRefs} from '../findings/evidence.ts';
 import {parseClaim,recordClaim} from '../findings/claim-graph.ts';
@@ -28,7 +29,7 @@ export interface GraphNode {
   delete_reason: string | null; created_at: Date; attempts?:number; assessment_state?:string; source_task_id?: string; inherited?: boolean;
 }
 export type GraphPayload = Record<string, unknown>;
-export interface IntentSubmission {id:number;outcome:'created'|'reused';state:string;resume_required:boolean;hypothesis_id?:number;hypothesis_revision?:number;next_action?:string}
+export interface IntentSubmission {id:number;outcome:'created'|'reused';state:string;resume_required:boolean;hypothesis_id?:number;hypothesis_revision?:number;next_action?:string;overlap_warnings?:string[]}
 const ids = (v: unknown): number[] => Array.isArray(v) ? [...new Set(v.map(Number).filter(n => Number.isSafeInteger(n) && n>0))] : [];
 export const nodeDTO = (n: GraphNode) => ({ id:String(n.id), type:n.kind, payload:JSON.stringify(n.payload), priority:n.priority,attempts:n.attempts??0,
   state:n.state,assessment_state:n.assessment_state??'active', origin:n.origin ?? '', ts:new Date(n.created_at).toISOString().replace(/\.\d{3}Z$/, 'Z'),
@@ -161,8 +162,14 @@ export class ExplorationService {
       if(author==='counter_planner'&&!(await c.query("SELECT 1 FROM strategy_reviews WHERE task_id=$1 AND role=$2 AND round_token=$3 AND phase='independent'",[taskId,author,options.planningToken])).rowCount)throw Error('先记录独立假设，再派单');
       const decision=p.decision as Record<string,unknown>|undefined;
       if(decision){
-        if(!Number.isInteger(decision.information_gain)||Number(decision.information_gain)<0||Number(decision.information_gain)>3||!Number.isInteger(decision.estimated_seconds)||Number(decision.estimated_seconds)<1||Number(decision.estimated_seconds)>3600||!String(decision.question??'').trim()||String(decision.question).length>500||!String(decision.expected_signal??'').trim()||String(decision.expected_signal).length>600||!ids(decision.basis_fact_ids).length||ids(decision.basis_fact_ids).length>8)throw Error('决策依据、信息增益或成本估计无效');
-        for(const ref of ids(decision.basis_fact_ids))if(!(await c.query("SELECT 1 FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='fact' AND state='confirmed' AND assessment_state='active' AND payload->>'confidence'='observed'",[ref,taskId])).rowCount)throw Error('决策依据必须是本任务仍有效的observed事实');
+        if(!Number.isInteger(decision.information_gain)||Number(decision.information_gain)<0||Number(decision.information_gain)>3||!Number.isInteger(decision.estimated_seconds)||Number(decision.estimated_seconds)<1||Number(decision.estimated_seconds)>3600||!String(decision.question??'').trim()||String(decision.question).length>500||!String(decision.expected_signal??'').trim()||String(decision.expected_signal).length>600||!ids(decision.basis_fact_ids).length||ids(decision.basis_fact_ids).length>8)throw Error('决策依据、信息增益或成本估计无效；若当前任务尚无 observed 事实，请省略整个 decision 字段（不要传空 basis_fact_ids）');
+        const basis=ids(decision.basis_fact_ids),valid=(await c.query("SELECT id FROM exploration_nodes WHERE task_id=$1 AND id=ANY($2::bigint[]) AND kind='fact' AND state='confirmed' AND assessment_state='active' AND payload->>'confidence'='observed'",[taskId,basis])).rows.length;
+        if(valid!==basis.length){
+          const available=(await c.query("SELECT id FROM exploration_nodes WHERE task_id=$1 AND kind='fact' AND state='confirmed' AND assessment_state='active' AND payload->>'confidence'='observed' ORDER BY id DESC LIMIT 8",[taskId])).rows.map((row:{id:unknown})=>Number(row.id));
+          throw Error(available.length
+            ?`决策依据必须是本任务仍有效的observed事实；当前可引用的 observed 事实 id：${available.join('、')}（origin 任务起点、假设/inferred 事实、意图、目标或 hint 都不能作为 basis_fact_ids）`
+            :'决策依据必须是本任务仍有效的observed事实；当前任务还没有任何 observed 事实，请省略整个 decision 字段后重新提交（不要用 origin 任务起点、假设/inferred 事实或其它节点 id 充数）');
+        }
       }
       const followUps=ids(p.follow_up_ids),parents=[...new Set([...ids(p.parent_ids),...ids(decision?.basis_fact_ids),...followUps])], anchors=ids(p.asset_ids);
       for(const parent of parents){const n=await this.scopedNode(c,taskId,parent,true);
@@ -210,6 +217,17 @@ export class ExplorationService {
           if(fresh.length!==evidence.length)throw new Error('重复探索需要新增的有效事实/发现，或明确提交验证缺口、方法变化、上下文变化的recheck；旧证据不能反复解锁同一重试');
         }
       }
+      let overlapWarnings:string[]=[];
+      if(options.viaAgent&&['planner','business_logic','counter_planner'].includes(author)){
+        const activeRows=(await c.query(`SELECT n.id,n.state,n.origin,COALESCE(n.payload->>'summary',n.title,'') AS summary,
+          COALESCE(n.payload->>'test_key','') AS test_key,COALESCE(n.payload->>'branch_key','') AS branch_key,
+          COALESCE((SELECT string_agg(concat_ws(' ',sub.summary,left(COALESCE(sub.detail,''),240)),' ' ORDER BY sub.id DESC)
+            FROM (SELECT id,summary,detail FROM activity WHERE node_id=n.id ORDER BY id DESC LIMIT 10) sub),'') AS activity
+          FROM exploration_nodes n WHERE n.task_id=$1 AND n.kind='intent' AND n.state IN('open','running','paused')`,[taskId])).rows;
+        const overlap=detectIntentOverlap({summary:String(p.summary??''),test_key:p.test_key==null?'':String(p.test_key),branch_key:p.branch_key==null?'':String(p.branch_key)},activeRows as Array<{id:number;state:string;origin?:string|null;summary:string;test_key?:string|null;branch_key?:string|null;activity?:string|null}>);
+        if(overlap.hard)throw Error(`与${formatOverlapSubject(overlap.hard)}存在重复方向（共享关键词：${overlap.hard.shared.join('、')}）。请先查看该意图的进展或最近活动，复用其工作或等待其产出；若确属不同方向，请改为不重叠的对象、接口或验证方法后重新提交，不要在同一批接口/页面/身份上并行派发重复工作。`);
+        overlapWarnings=overlap.warnings.map(hit=>`与${formatOverlapSubject(hit)}关键词重叠（${hit.shared.join('、')}），请确认不是重复方向；同一方向请复用现有意图。`);
+      }
       await specialistAdmission(c,taskId,author,options.planningToken,true);
       const payload:GraphPayload={summary:p.summary,...(contract?{validation_contract:contract}:{}),...(isSpecialist(author)?{planning_token:options.planningToken}:{}),...(p.scenario_id?{scenario_id:Number(p.scenario_id)}:{}),...(p.branch_key?{branch_key:canonical(p.branch_key).slice(0,160)}:{}),...(p.business_system_id?{business_system_id:Number(p.business_system_id)}:{}),execution_fingerprint:key,...(options.author?{authored_by:options.author}:{}),...(anchors.length?{asset_ids:anchors}:{})};
       if(decision){payload.decision={question:String(decision.question),expected_signal:String(decision.expected_signal),information_gain:Number(decision.information_gain),estimated_seconds:Number(decision.estimated_seconds),basis_fact_ids:ids(decision.basis_fact_ids)};payload.decision_bonus=Math.min(2,Number(decision.information_gain)/Math.max(1,Number(decision.estimated_seconds)/60));}
@@ -247,7 +265,7 @@ export class ExplorationService {
       if(!parents.length){const origin=await this.origin(c,eid);if(origin)parents.push(origin);}
       for(const parent of parents)await this.link(c,eid,parent,'derived_from',id);
       await this.dispatchFollowUps(c,taskId,followUps,id);
-      return {id,outcome:'created',state:'open',resume_required:false};
+      return {id,outcome:'created',state:'open',resume_required:false,...(overlapWarnings.length?{overlap_warnings:overlapWarnings}:{})};
     });
   }
   /** Continue an unfinished execution. This is deliberately separate from
