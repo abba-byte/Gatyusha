@@ -1,0 +1,96 @@
+import type { Pool, PoolClient } from 'pg';
+import { taskEventScope } from '../../storage/task-events.ts';
+
+/** Flags from the task delete dialog. Files/traffic store cleanup is done by the
+ * HTTP host; this module owns the PostgreSQL side of the cleanup. */
+export interface TaskDeleteCleanupOptions {
+  delete_assets?: boolean;
+  delete_traffic?: boolean;
+  delete_files?: boolean;
+  delete_findings?: boolean;
+  delete_llm_records?: boolean;
+}
+export interface TaskDeleteCleanupCounts {
+  assets_deleted: number;
+  assets_detached: number;
+  traffic_deleted: number;
+  llm_records_deleted: number;
+}
+const rows = (r: { rowCount: number | null }): number => Number(r.rowCount ?? 0);
+const bare = (sql: string): string => sql.replace(/\be\./g, '');
+
+/** Exact hosts of assets linked to a task, split into hosts only this task uses
+ * and hosts also referenced by other tasks' assets. Traffic of shared hosts must
+ * survive the deletion (matches the delete dialog wording). */
+export async function taskAssetHosts(pool: Pool, taskId: number): Promise<{ all: string[]; exclusive: string[] }> {
+  const hostExpr = `(SELECT array_agg(DISTINCT h) FROM (VALUES (domain),(root_domain),(ip),(substring(url from '^https?://([^/:?#]+)')),(substring(url from '^//([^/:?#]+)')),(substring(url from '^([^/:?#]+)'))) v(h) WHERE coalesce(h,'')<>'' AND h NOT IN ('http','https'))`;
+  const linked = await pool.query(`SELECT DISTINCT unnest(${hostExpr}) AS host FROM assets WHERE $1 = ANY(task_ids)`, [taskId]);
+  const others = await pool.query(`SELECT DISTINCT unnest(${hostExpr}) AS host FROM assets WHERE cardinality(task_ids)<>1 OR NOT ($1 = ANY(task_ids))`, [taskId]);
+  const all = linked.rows.map((r: { host: string }) => String(r.host)).filter(Boolean);
+  const shared = new Set(others.rows.map((r: { host: string }) => String(r.host)).filter(Boolean));
+  return { all, exclusive: [...new Set(all.filter((h) => !shared.has(h)))] };
+}
+
+/** Runs inside the delete barrier, before `DELETE FROM tasks`: removes rows that
+ * have no FK cascade (event ledger, usage stats, session caches, conversations,
+ * exploration chain) and the optional associated-data sets. */
+export async function cleanupTaskRows(
+  client: PoolClient,
+  taskId: number,
+  explorationId: number | null,
+  options: TaskDeleteCleanupOptions,
+  exclusiveHosts: string[],
+): Promise<TaskDeleteCleanupCounts> {
+  const out: TaskDeleteCleanupCounts = { assets_deleted: 0, assets_detached: 0, traffic_deleted: 0, llm_records_deleted: 0 };
+  const sid = String(taskId), eid = explorationId === null ? '' : String(explorationId);
+  // Scope must be computed before the bound conversations are deleted.
+  const scope = await taskEventScope(client, sid), where = bare(scope.sql), v = scope.values;
+  await client.query(`DELETE FROM business_events e WHERE ${scope.sql}`, v);
+  for (const table of ['llm_usage', 'tool_calls', 'skill_usage', 'pi_session_map'])
+    await client.query(`DELETE FROM ${table} WHERE ${where}`, v);
+  await client.query('DELETE FROM llm_usage WHERE task_id::text=$1 OR exploration_id::text=$2', [sid, eid]);
+  await client.query('DELETE FROM tool_usage WHERE task_id::text=$1 OR exploration_id::text=$2', [sid, eid]);
+  await client.query('DELETE FROM task_llm_usage_totals WHERE task_id=$1', [taskId]);
+  await client.query('DELETE FROM task_assets WHERE task_id=$1', [taskId]);
+  await client.query('DELETE FROM task_reports WHERE task_id::text=$1', [sid]);
+  await client.query('DELETE FROM notification_events WHERE finding_id IN (SELECT id FROM findings WHERE task_id::text=$1)', [sid]);
+  const conversations = (await client.query('SELECT id FROM conversations WHERE task_id::text=$1', [sid])).rows;
+  const convIds = conversations.map((r: { id: number | string }) => Number(r.id));
+  if (convIds.length) {
+    await client.query('DELETE FROM pi_activity_capture WHERE run_id IN (SELECT run_id::text FROM side_question_sessions WHERE conversation_id=ANY($1::bigint[]))', [convIds]);
+    await client.query('DELETE FROM conversations WHERE id=ANY($1::bigint[])', [convIds]);
+  }
+  // Cascades activity, main_sessions, side_question_sessions and exploration_edges.
+  if (explorationId !== null)
+    await client.query('DELETE FROM explorations WHERE id=$1 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id<>$2 AND t.exploration_id=explorations.id)', [explorationId, taskId]);
+  if (options.delete_llm_records === true)
+    out.llm_records_deleted = rows(await client.query('DELETE FROM llm_records WHERE task_id::text=$1', [sid]));
+  if (options.delete_traffic === true && exclusiveHosts.length)
+    out.traffic_deleted = rows(await client.query('DELETE FROM traffic_exchanges WHERE host=ANY($1::text[]) AND task_id::text=$2', [exclusiveHosts, sid]));
+  if (options.delete_assets === true) {
+    const linked = (await client.query('SELECT id, cardinality(task_ids) AS n FROM assets WHERE $1 = ANY(task_ids)', [taskId])).rows;
+    const exclusive = linked.filter((r: { n: number }) => Number(r.n) === 1).map((r: { id: number }) => Number(r.id));
+    const shared = linked.filter((r: { n: number }) => Number(r.n) > 1).map((r: { id: number }) => Number(r.id));
+    if (exclusive.length)
+      out.assets_deleted = rows(await client.query('DELETE FROM assets WHERE id=ANY($1::bigint[]) AND cardinality(task_ids)=1', [exclusive]));
+    if (shared.length)
+      out.assets_detached = rows(await client.query('UPDATE assets SET task_ids=array_remove(task_ids,$2::bigint),updated_at=now() WHERE id=ANY($1::bigint[]) AND cardinality(task_ids)>1', [shared, taskId]));
+  }
+  return out;
+}
+
+/** Runs after `DELETE FROM tasks`: reclaims modeling rows that were kept by
+ * ON DELETE SET NULL / NO ACTION and the now-unreferenced business systems. */
+export async function cleanupOrphanModelingData(pool: Pool): Promise<void> {
+  await pool.query('DELETE FROM business_model_runs WHERE task_id IS NULL');
+  await pool.query(`DELETE FROM business_model_versions v
+    WHERE NOT EXISTS (SELECT 1 FROM business_systems s WHERE s.id=v.system_id)
+      OR (v.run_task_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=v.run_task_id))
+      OR (v.run_task_id IS NULL AND NOT EXISTS (SELECT 1 FROM business_model_runs r WHERE r.system_id=v.system_id))`);
+  await pool.query(`DELETE FROM business_systems s
+    WHERE NOT EXISTS (SELECT 1 FROM business_model_runs r WHERE r.system_id=s.id)
+      AND NOT EXISTS (SELECT 1 FROM business_logic_scenarios x WHERE x.system_id=s.id)
+      AND NOT EXISTS (SELECT 1 FROM task_business_models x WHERE x.system_id=s.id)
+      AND NOT EXISTS (SELECT 1 FROM business_model_versions v WHERE v.system_id=s.id)`);
+  await pool.query('DELETE FROM pi_activity_capture p WHERE NOT EXISTS (SELECT 1 FROM side_question_sessions s WHERE s.run_id::text=p.run_id)');
+}

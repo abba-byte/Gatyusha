@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {Pool} from 'pg';
+import {loadConfig} from '../src/config.ts';
+import {runMigrations} from '../src/db/migrate.ts';
+import {taskAssetHosts,cleanupTaskRows,cleanupOrphanModelingData} from '../src/domains/tasks/delete-cleanup.ts';
+
+const dsn=loadConfig().database.dsn;
+test('task deletion cleanup removes orphan ledger/usage/session rows and detaches shared assets',{timeout:60000},async()=>{
+ assert.match(new URL(dsn).pathname,/test/i,'requires an isolated test database');
+ const schema=`task_delete_cleanup_${process.pid}_${Date.now()}`,admin=new Pool({connectionString:dsn});let pool:Pool|undefined;
+ try{
+  await admin.query('CREATE SCHEMA '+schema);
+  pool=new Pool({connectionString:dsn,options:'-c search_path='+schema});
+  await runMigrations(pool);
+  const q=(sql:string,args:unknown[]=[])=>pool!.query(sql,args);
+  const exp=Number((await q("INSERT INTO explorations(goal,status) VALUES('fixture','open') RETURNING id")).rows[0].id);
+  const task=Number((await q("INSERT INTO tasks(name,goal,status,exploration_id) VALUES('victim','fixture','timeout',$1) RETURNING id",[exp])).rows[0].id);
+  const other=Number((await q("INSERT INTO tasks(name,goal,status) VALUES('survivor','fixture','running') RETURNING id")).rows[0].id);
+  const sid=`task-${task}`, oid=`task-${other}`;
+  // Assets: one exclusive, one shared with the surviving task.
+  const exclusive=Number((await q("INSERT INTO assets(type,domain,url,task_ids) VALUES('endpoint','victim.test','http://victim.test/api',$1::bigint[]) RETURNING id",[`{${task}}`])).rows[0].id);
+  const shared=Number((await q("INSERT INTO assets(type,domain,url,task_ids) VALUES('endpoint','shared.test','http://shared.test/api',$1::bigint[]) RETURNING id",[`{${task},${other}}`])).rows[0].id);
+  await q('INSERT INTO task_assets(task_id,asset_id,rel) VALUES($1,$2,\'observed\')',[task,exclusive]);
+  // Ledger, usage, tool calls, session map, traffic and llm records.
+  await q("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('task',$1,'message_update','{}'::jsonb),('worker',$2,'message_update','{}'::jsonb),('worker',$3,'message_update','{}'::jsonb)",[String(task),sid,oid]);
+  await q("INSERT INTO llm_usage(business_kind,business_id,task_id) VALUES('task',$1,$2),('task',$3,$4)",[String(task),task,String(other),other]);
+  await q("INSERT INTO tool_usage(task_id,tool_key) VALUES($1,'http_request'),($2,'http_request')",[task,other]);
+  await q("INSERT INTO tool_calls(business_kind,business_id,tool_key,params,result,is_error,execution_ms,preflight_ms,ts,finished_at) VALUES('worker',$1,'http_request','{}'::jsonb,'{}'::jsonb,false,0,0,now(),now()),('worker',$2,'http_request','{}'::jsonb,'{}'::jsonb,false,0,0,now(),now())",[sid,oid]);
+  await q("INSERT INTO pi_session_map(pi_session_id,business_kind,business_id) VALUES('victim-session','worker',$1),('survivor-session','worker',$2)",[sid,oid]);
+  await q("INSERT INTO traffic_exchanges(host,method,path,status,task_id) VALUES('victim.test','GET','/api',200,$1),('shared.test','GET','/api',200,$1),('shared.test','GET','/api',200,$2)",[task,other]);
+  await q("INSERT INTO llm_records(task_id,model,request_text,response_text) VALUES($1,'fixture','victim','victim'),($2,'fixture','survivor','survivor')",[String(task),String(other)]);
+  await q('INSERT INTO task_llm_usage_totals(task_id,calls,input_tokens,output_tokens) VALUES($1,1,10,10) ON CONFLICT(task_id) DO UPDATE SET calls=1',[task]);
+  await q("INSERT INTO conversations(agent_key,title,task_id) VALUES('reporter','victim report',$1),('reporter','survivor report',$2)",[task,other]);
+  const conv=Number((await q('SELECT id FROM conversations WHERE task_id=$1',[task])).rows[0].id);
+  await q("INSERT INTO conversation_activities(conversation_id,seq,kind) VALUES($1,1,'message')",[conv]);
+  await q("INSERT INTO side_question_sessions(session_key,conversation_id,run_id,version,snapshot,memory) VALUES('victim-sq',$1,901,1,'{}'::jsonb,'{}'::jsonb)",[conv]);
+  await q("INSERT INTO pi_activity_capture(run_id,next_ordinal,state) VALUES('901',2,'{}'::jsonb)");
+  await q("INSERT INTO activity(exploration_id,worker,kind,summary) VALUES($1,'worker','result','victim')",[exp]);
+  await q("INSERT INTO findings(task_id,name,severity,status,detail) VALUES($1,'victim finding','low','open','fixture')",[task]);
+  await q("INSERT INTO notification_events(kind,finding_id,snapshot) SELECT 'finding_created',id,'{}'::jsonb FROM findings WHERE task_id=$1",[task]);
+  await q("INSERT INTO business_systems(name,target,environment,auth_context) VALUES('victim system','http://victim.test','default','') RETURNING id");
+  const system=Number((await q('SELECT id FROM business_systems LIMIT 1')).rows[0].id);
+  await q("INSERT INTO business_model_runs(task_id,system_id,scope_key,execution_key,trigger_kind,document) VALUES($1,$2,'fixture','fixture','manual','{}'::jsonb)",[task,system]);
+  await q("INSERT INTO business_model_versions(system_id,scope_key,document,entities,summary,path_count,operation_count) VALUES($1,'fixture','{}'::jsonb,'[]'::jsonb,'',0,0)",[system]);
+
+  const hosts=await taskAssetHosts(pool,task);
+  assert.deepEqual(hosts.all.sort(),['shared.test','victim.test']);
+  assert.deepEqual(hosts.exclusive,['victim.test'],'shared host traffic must be retained');
+  const client=await pool.connect();
+  let counts:Awaited<ReturnType<typeof cleanupTaskRows>>;
+  try{
+   await client.query('BEGIN');
+   counts=await cleanupTaskRows(client,task,exp,{delete_assets:true,delete_traffic:true,delete_llm_records:true},hosts.exclusive);
+   await client.query('COMMIT');
+  }catch(e){await client.query('ROLLBACK');throw e;}
+  finally{client.release();}
+  assert.equal(counts.assets_deleted,1);
+  assert.equal(counts.assets_detached,1);
+  assert.equal(counts.traffic_deleted,1,'only traffic of the exclusive host for this task');
+  assert.equal(counts.llm_records_deleted,1);
+  const n=async(sql:string,args:unknown[]=[])=>Number((await q(sql,args)).rows[0].count);
+  assert.equal(await n('SELECT count(*) FROM assets'),1,'shared asset survives');
+  assert.deepEqual((await q('SELECT task_ids FROM assets WHERE id=$1',[shared])).rows[0].task_ids.map(Number),[other],'shared asset is detached from the deleted task');
+  assert.equal(await n('SELECT count(*) FROM task_assets'),0);
+  assert.equal(await n('SELECT count(*) FROM business_events'),1,'survivor event retained');
+  assert.equal(await n('SELECT count(*) FROM llm_usage'),1,'survivor usage retained');
+  assert.equal(await n('SELECT count(*) FROM tool_usage'),1,'survivor tool usage retained');
+  assert.equal(await n('SELECT count(*) FROM tool_calls'),1,'survivor tool call retained');
+  assert.equal(await n('SELECT count(*) FROM pi_session_map'),1,'survivor session map retained');
+  assert.equal(await n('SELECT count(*) FROM traffic_exchanges'),2,'survivor traffic and shared-host traffic retained');
+  assert.equal(await n('SELECT count(*) FROM llm_records'),1,'survivor llm record retained');
+  assert.equal(await n('SELECT count(*) FROM conversations'),1,'survivor conversation retained');
+  assert.equal(await n('SELECT count(*) FROM conversation_activities'),0);
+  assert.equal(await n('SELECT count(*) FROM side_question_sessions'),0,'cascaded with conversations/explorations');
+  assert.equal(await n('SELECT count(*) FROM activity'),0,'cascaded with explorations');
+  assert.equal(await n('SELECT count(*) FROM explorations'),0);
+  assert.equal(await n('SELECT count(*) FROM task_llm_usage_totals WHERE task_id=$1',[task]),0);
+  // Simulate the FK SET NULL left by DELETE FROM tasks, then reclaim modeling orphans.
+  await q('DELETE FROM tasks WHERE id=$1',[task]);
+  await q('UPDATE business_model_runs SET task_id=NULL WHERE system_id=$1',[system]);
+  await cleanupOrphanModelingData(pool);
+  assert.equal(await n('SELECT count(*) FROM business_model_runs'),0);
+  assert.equal(await n('SELECT count(*) FROM business_model_versions'),0);
+  assert.equal(await n('SELECT count(*) FROM business_systems'),0);
+  assert.equal(await n('SELECT count(*) FROM pi_activity_capture'),0);
+  assert.equal(await n('SELECT count(*) FROM tasks'),1,'surviving task is untouched');
+ }finally{
+  if(pool)await pool.end();
+  await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');
+  await admin.end();
+ }
+});

@@ -27,6 +27,7 @@ import {routeFingerprints} from './fingerprints.ts';
 import {routeAgents} from './agents.ts';
 import {taskMarkdown} from '../domains/tasks/report.ts';
 import {readStallReview} from '../domains/tasks/stall-review.ts';
+import {taskAssetHosts,cleanupTaskRows,cleanupOrphanModelingData} from '../domains/tasks/delete-cleanup.ts';
 import {reopenExploration} from '../domains/tasks/completion.ts';
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -460,15 +461,45 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
           let options:Record<string,any>;
           try { options=await readObject(req,64*1024,true,true); }
           catch(e){ return json(res,400,{error:"bad json: "+(e as Error).message}); }
-          if(options.delete_findings!==undefined&&typeof options.delete_findings!=="boolean")
-            return json(res,400,{error:"delete_findings 必须为布尔值"});
+          for(const key of ['delete_assets','delete_traffic','delete_files','delete_findings','delete_llm_records'])
+            if(options[key]!==undefined&&typeof options[key]!=="boolean")return json(res,400,{error:`${key} 必须为布尔值`});
           // G03：删除屏障——期间主 Agent 拒新消息、引擎终止且终态后不再写入
           await ctx.taskEngine.beginDelete(id);
           try {
             await ctx.taskChat?.stopTask(id);
             try{await ctx.windows?.prepareTaskDeletion(id);await ctx.android?.prepareTaskDeletion(id);}catch(e){if(e instanceof AndroidError)return json(res,e.status,e.toJSON());if(e instanceof WindowsError)return json(res,e.status,{error:e.code,message:e.message});throw e;}
+            const task=(await ctx.pool.query('SELECT id,exploration_id,status FROM tasks WHERE id=$1',[id])).rows[0];
+            const explorationId=task?.exploration_id==null?null:Number(task.exploration_id);
+            const {exclusive}=await taskAssetHosts(ctx.pool,id);
+            let cleanupWarning:string|undefined, filesDeleted=false, storeTrafficDeleted=0;
+            const warn=(part:string,e:unknown)=>{
+              const message=`任务已删除，但${part}清理失败：`+String((e as Error).message??e);
+              cleanupWarning=cleanupWarning?cleanupWarning+"；"+message:message;
+              console.error('[task-delete] '+part+' cleanup:',e);
+            };
+            // 任务文件：复用工作区资源清理（预览→执行），共享引用自动保留
+            if(options.delete_files===true){
+              try{
+                if(task&&!['done','failed','timeout','cancelled','stopped'].includes(String(task.status)))
+                  await ctx.pool.query("UPDATE tasks SET status='timeout',paused=FALSE,queued=FALSE WHERE id=$1",[id]);
+                const preview=await ctx.workspace.resources.preview(id,['files','traffic','recordings','sessions','history','artifacts','runtime']);
+                await ctx.workspace.resources.execute(preview.token);filesDeleted=true;
+              }catch(e){warn('任务文件',e);}
+            }
+            // SQLite 流量：仅删除不再被其它任务资产引用的精确主机
+            if(options.delete_traffic===true&&exclusive.length&&ctx.traffic?.store){
+              try{storeTrafficDeleted=ctx.traffic.store.deleteHosts(exclusive,true);}catch(e){warn('流量',e);}
+            }
+            const client=await ctx.pool.connect();
+            let counts={assets_deleted:0,assets_detached:0,traffic_deleted:0,llm_records_deleted:0};
+            try{
+              await client.query('BEGIN');
+              counts=await cleanupTaskRows(client,id,explorationId,options,exclusive);
+              await client.query('COMMIT');
+            }catch(e){await client.query('ROLLBACK').catch(()=>{});warn('关联数据',e);}
+            finally{client.release();}
             const r = await ctx.tasks.remove(id);
-            let findingsDeleted=0, cleanupWarning:string|undefined;
+            let findingsDeleted=0;
             // 只有真正删掉了才清理文件；归档走的是 drainSide，不会到达这里
             if (r.ok) {
               if(options.delete_findings===true){
@@ -480,10 +511,12 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
                   console.error("[task-delete] findings cleanup:", e);
                 }
               }
+              try{await cleanupOrphanModelingData(ctx.pool);}catch(e){warn('建模残留',e);}
               await ctx.taskEngine.purgeTaskData(id).catch(() => {});
               return json(res,200,{
-                deleted:String(id), assets_deleted:0, assets_detached:0, traffic_deleted:0,
-                files_deleted:false, findings_deleted:findingsDeleted, llm_records_deleted:0,
+                deleted:String(id), assets_deleted:counts.assets_deleted, assets_detached:counts.assets_detached,
+                traffic_deleted:counts.traffic_deleted+storeTrafficDeleted,
+                files_deleted:filesDeleted, findings_deleted:findingsDeleted, llm_records_deleted:counts.llm_records_deleted,
                 ...(cleanupWarning?{cleanup_warning:cleanupWarning}:{}),
               });
             }

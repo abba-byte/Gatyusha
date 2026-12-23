@@ -1,5 +1,17 @@
 # 更新日志
 
+## 2026.12.15 — 2026-12-23
+
+- **删除任务的“同时清理关联数据”真正生效**：此前 `DELETE /api/tasks/:id` 只校验并使用 `delete_findings`，返回体里 `assets_deleted`/`assets_detached`/`traffic_deleted`/`files_deleted`/`llm_records_deleted` 全是写死的 0；仅在演示用的 mock 处理器里实现过。现在 5 个开关全部校验并实现，返回真实计数，清理失败时通过 `cleanup_warning` 明确提示。
+  - 关联资产：只删除 `task_ids` 仅含本任务的资产（`assets_deleted`），共享资产仅从 `task_ids` 中移除本任务（`assets_detached`），不影响其他任务。
+  - 关联流量：按资产精确主机名计算“仅本任务使用的主机”，删除 PostgreSQL `traffic_exchanges` 与 SQLite 流量库中这些主机的记录；仍被其他任务资产引用的共享主机流量保留。
+  - 任务文件：复用工作区资源清理（预览→执行）清理上传文件、命令输出、会话/运行目录、录制与产物，共享引用与证据引用自动跳过。
+  - 关联漏洞：沿用 `findings.removeMany`，并同步清理关联报告与通知。
+  - LLM 请求/响应记录：删除 `llm_records` 中本任务记录并计数。
+- **删除任务时不再留下孤儿运行数据**：新增 `pihost/src/domains/tasks/delete-cleanup.ts`，删除屏障内、任务行删除前按精确事件范围清理 `business_events`（及其 `activity_queue` 投影）、`llm_usage`/`tool_usage`/`tool_calls`/`skill_usage`/`pi_session_map`、任务用量汇总、`task_assets`、任务报告、通知、绑定会话与旁路会话、PI 捕获状态，并删除不再被任何任务引用的 `explorations`（级联 `activity`/`main_sessions`/`exploration_edges`）。
+- **建模残留自动回收**：任务行删除后清理 `ON DELETE SET NULL` 留下的建模运行、失效版本与无人引用的 `business_systems`，对应业务建模页不再残留旧系统与版本。
+- **测试**：新增 `tests/task-delete-cleanup.test.ts`，覆盖独占资产删除/共享资产解绑、独占主机流量删除/共享主机流量保留、事件账本与用量/会话/建模数据清理，以及另一存活任务的数据完全不受影响。
+
 ## 2026.12.14 — 2026-12-23
 
 - **资产保留任务实际目标地址**：资产身份归一化不再把 Docker 网关或配置的主机别名改写成 `127.0.0.1`，仅将 `localhost`/`127.0.0.1`/`::1` 等本机 loopback 名称合并；任务目标 `172.18.0.1:8081` 的服务与接口资产现在以真实地址入库、展示，不再与旧任务的 `127.0.0.1` 资产混在一起。
