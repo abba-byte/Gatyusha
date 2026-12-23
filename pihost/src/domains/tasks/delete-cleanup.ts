@@ -1,5 +1,10 @@
+import path from 'node:path';
+import {lstat,readdir,unlink,rmdir} from 'node:fs/promises';
 import type { Pool, PoolClient } from 'pg';
 import { taskEventScope } from '../../storage/task-events.ts';
+import {safeWorkspacePath,type WorkspaceMaintenance} from '../workspace/maintenance.ts';
+import {managedResourceRoot} from '../workspace/resource-paths.ts';
+import {objectFile} from '../../storage/artifacts.ts';
 
 /** Flags from the task delete dialog. Files/traffic store cleanup is done by the
  * HTTP host; this module owns the PostgreSQL side of the cleanup. */
@@ -93,4 +98,64 @@ export async function cleanupOrphanModelingData(pool: Pool): Promise<void> {
       AND NOT EXISTS (SELECT 1 FROM task_business_models x WHERE x.system_id=s.id)
       AND NOT EXISTS (SELECT 1 FROM business_model_versions v WHERE v.system_id=s.id)`);
   await pool.query('DELETE FROM pi_activity_capture p WHERE NOT EXISTS (SELECT 1 FROM side_question_sessions s WHERE s.run_id::text=p.run_id)');
+}
+
+interface TrafficPurgeStore {
+  taskResources(taskId:number):{rows:Record<string,unknown>[];blobs:{hash:string;file:string}[]};
+  removeTaskExchanges(taskIds:number[],ids:string[]):unknown;
+  blobReferenced(hash:string):boolean;
+}
+interface PurgeDeps { maintenance:WorkspaceMaintenance; workspaceRoot:string; dataDir:string; traffic?:TrafficPurgeStore; }
+async function removeFile(file:string,root:string):Promise<boolean>{
+  try{
+    const absolute=await safeWorkspacePath(root,path.relative(root,file),true);
+    const s=await lstat(absolute).catch((e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return null;throw e;});
+    if(!s||s.isSymbolicLink()||!s.isFile()||s.nlink>1)return false;
+    await unlink(absolute);return true;
+  }catch{return false;}
+}
+async function walkFiles(root:string):Promise<string[]>{
+  const out:string[]=[];
+  const visit=async(file:string)=>{
+    const s=await lstat(file).catch(()=>null);if(!s||s.isSymbolicLink())return;
+    if(s.isFile()){out.push(file);return;}
+    if(s.isDirectory())for(const name of await readdir(file).catch(()=>[] as string[]))await visit(path.join(file,name));
+  };
+  await visit(root);return out;
+}
+
+/** Direct file/resource purge used by task deletion. The G03 delete barrier has
+ * already stopped every writer, so the workspace admission gate is not required;
+ * shared files, evidence references and other tasks' artifacts stay untouched. */
+export async function purgeDeletedTaskFiles(pool:Pool,taskId:number,deps:PurgeDeps):Promise<number>{
+  let removed=0;
+  const items=await deps.maintenance.resourceFiles(taskId);
+  for(const item of items.filter(x=>!x.protected_reason&&x.kind!=='directory'))
+    if(await removeFile(path.join(deps.workspaceRoot,item.path),deps.workspaceRoot))removed++;
+  for(const dir of items.filter(x=>x.kind==='directory'&&!x.protected_reason).sort((a,b)=>b.path.length-a.path.length))
+    await rmdir(path.join(deps.workspaceRoot,dir.path)).catch(()=>{});
+  const registered=(await pool.query('SELECT kind,path FROM task_resource_paths WHERE task_id=$1',[taskId])).rows;
+  for(const row of registered){
+    try{
+      const root=managedResourceRoot(deps.dataDir,String(row.kind),String(row.path));
+      for(const file of await walkFiles(String(row.path)))if(await removeFile(file,root))removed++;
+    }catch{/* path outside managed roots is never touched */}
+  }
+  const artifacts=(await pool.query('SELECT hash,codec,layout FROM storage_artifacts WHERE task_id=$1',[taskId])).rows;
+  for(const row of artifacts){
+    const shared=await pool.query('SELECT 1 FROM storage_artifacts WHERE hash=$1 AND codec=$2 AND layout=$3 AND task_id<>$4 LIMIT 1',[row.hash,row.codec,row.layout,taskId]);
+    if(shared.rowCount)continue;
+    const file=objectFile(deps.dataDir,String(row.hash),String(row.codec),String(row.layout));
+    if(await removeFile(file,path.join(deps.dataDir,'storage','objects')))removed++;
+  }
+  if(deps.traffic){
+    const {rows,blobs}=deps.traffic.taskResources(taskId);
+    deps.traffic.removeTaskExchanges([taskId],rows.map(r=>String(r.id)));
+    for(const blob of blobs)
+      if(blob.file&&!deps.traffic.blobReferenced(blob.hash)&&await removeFile(blob.file,path.join(deps.dataDir,'traffic')))removed++;
+  }
+  await pool.query(`UPDATE llm_records SET request_text='',response_text='',request_body=NULL,response_body=NULL,
+    raw_request=NULL,raw_response=NULL,body_storage=NULL,body_codec=NULL,body_raw_bytes=NULL,body_sha256=NULL,
+    workspace_cleaned_at=now() WHERE task_id::text=$1 AND workspace_cleaned_at IS NULL`,[String(taskId)]);
+  return removed;
 }

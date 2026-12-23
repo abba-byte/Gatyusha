@@ -27,7 +27,8 @@ import {routeFingerprints} from './fingerprints.ts';
 import {routeAgents} from './agents.ts';
 import {taskMarkdown} from '../domains/tasks/report.ts';
 import {readStallReview} from '../domains/tasks/stall-review.ts';
-import {taskAssetHosts,cleanupTaskRows,cleanupOrphanModelingData} from '../domains/tasks/delete-cleanup.ts';
+import {taskAssetHosts,cleanupTaskRows,cleanupOrphanModelingData,purgeDeletedTaskFiles} from '../domains/tasks/delete-cleanup.ts';
+import nodePath from 'node:path';
 import {reopenExploration} from '../domains/tasks/completion.ts';
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -477,13 +478,14 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
               cleanupWarning=cleanupWarning?cleanupWarning+"；"+message:message;
               console.error('[task-delete] '+part+' cleanup:',e);
             };
-            // 任务文件：复用工作区资源清理（预览→执行），共享引用自动保留
+            // 任务文件：删除屏障已停写，按托管根精确回收文件/会话/产物，跳过共享与证据引用
             if(options.delete_files===true){
               try{
-                if(task&&!['done','failed','timeout','cancelled','stopped'].includes(String(task.status)))
-                  await ctx.pool.query("UPDATE tasks SET status='timeout',paused=FALSE,queued=FALSE WHERE id=$1",[id]);
-                const preview=await ctx.workspace.resources.preview(id,['files','traffic','recordings','sessions','history','artifacts','runtime']);
-                await ctx.workspace.resources.execute(preview.token);filesDeleted=true;
+                await purgeDeletedTaskFiles(ctx.pool,id,{
+                  maintenance:ctx.workspace.maintenance,workspaceRoot:ctx.workspace.root,
+                  dataDir:nodePath.dirname(ctx.workspace.root),traffic:ctx.traffic?.store,
+                });
+                filesDeleted=true;
               }catch(e){warn('任务文件',e);}
             }
             // SQLite 流量：仅删除不再被其它任务资产引用的精确主机

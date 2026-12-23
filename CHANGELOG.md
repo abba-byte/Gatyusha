@@ -5,7 +5,7 @@
 - **删除任务的“同时清理关联数据”真正生效**：此前 `DELETE /api/tasks/:id` 只校验并使用 `delete_findings`，返回体里 `assets_deleted`/`assets_detached`/`traffic_deleted`/`files_deleted`/`llm_records_deleted` 全是写死的 0；仅在演示用的 mock 处理器里实现过。现在 5 个开关全部校验并实现，返回真实计数，清理失败时通过 `cleanup_warning` 明确提示。
   - 关联资产：只删除 `task_ids` 仅含本任务的资产（`assets_deleted`），共享资产仅从 `task_ids` 中移除本任务（`assets_detached`），不影响其他任务。
   - 关联流量：按资产精确主机名计算“仅本任务使用的主机”，删除 PostgreSQL `traffic_exchanges` 与 SQLite 流量库中这些主机的记录；仍被其他任务资产引用的共享主机流量保留。
-  - 任务文件：复用工作区资源清理（预览→执行）清理上传文件、命令输出、会话/运行目录、录制与产物，共享引用与证据引用自动跳过。
+  - 任务文件：直接按托管根回收工作目录上传文件、命令输出、会话/运行目录、存储产物与 SQLite 流量/Blob，并清空本任务 LLM 录制正文；删除屏障已保证停写，不再受工作区准入闸（scheduler/Agent 占用检查）阻挡。共享文件、证据引用和其他任务的产物自动跳过。
   - 关联漏洞：沿用 `findings.removeMany`，并同步清理关联报告与通知。
   - LLM 请求/响应记录：删除 `llm_records` 中本任务记录并计数。
 - **删除任务时不再留下孤儿运行数据**：新增 `pihost/src/domains/tasks/delete-cleanup.ts`，删除屏障内、任务行删除前按精确事件范围清理 `business_events`（及其 `activity_queue` 投影）、`llm_usage`/`tool_usage`/`tool_calls`/`skill_usage`/`pi_session_map`、任务用量汇总、`task_assets`、任务报告、通知、绑定会话与旁路会话、PI 捕获状态，并删除不再被任何任务引用的 `explorations`（级联 `activity`/`main_sessions`/`exploration_edges`）。
