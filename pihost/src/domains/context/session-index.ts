@@ -38,15 +38,21 @@ export class SessionContextIndex {
     if(rows.some(row=>contextHash(row.body)!==row.body_hash))throw new Error('Context document checksum mismatch');
     return String(rows[0].ref);
   }
+  /** Pin the tool results a checkpoint cites. A citation that resolves to no
+   * stored result is dropped rather than failing the whole checkpoint: the
+   * stage/steps it records stay useful, and losing one ref must not cost a
+   * model turn to retry. Every dropped key is reported back to the caller. */
   async pinTools(state:ContextCheckpointState,messages:readonly unknown[]){
     const ids=[...new Set([...state.evidence_refs,...state.executed_receipts??[]].filter(ref=>ref.startsWith('tool:')))];
     const pinnedTools:Record<string,string>={};
+    const dropped:string[]=[];
     const previous=ids.length?await this.checkpoint():null;
     for(const key of ids){
-      const matches=messages.filter((m:any)=>m?.role==='toolResult'&&String(m.toolCallId)===key.slice(5)) as Record<string,any>[];
-      if(matches.length>1)throw new Error('Pinned tool result missing or ambiguous. Read the original and supply its context: reference.');
-      if(matches.length===1){
-        const result=matches[0]!;
+      const id=key.slice(5);
+      const matches=messages.filter((m:any)=>m?.role==='toolResult'&&String(m.toolCallId)===id) as Record<string,any>[];
+      const unique=matches.length?matches.filter((m,i)=>matches.findIndex(o=>JSON.stringify(o.content)===JSON.stringify(m.content))===i):[];
+      if(unique.length===1){
+        const result=unique[0]!;
         pinnedTools[key]=(await this.store({sourceKey:key,sourceKind:'tool_result',text:JSON.stringify(result.content),
           metadata:{tool_call_id:result.toolCallId,tool_name:result.toolName,is_error:!!result.isError}})).ref;
         continue;
@@ -56,9 +62,9 @@ export class SessionContextIndex {
       }
       const stored=await this.storedToolResult(key);
       if(stored){pinnedTools[key]=stored;continue;}
-      throw new Error('Pinned tool result missing or ambiguous. Read the original and supply its context: reference.');
+      dropped.push(key);
     }
-    return pinnedTools;
+    return {pinnedTools,dropped};
   }
   async pinnedDocuments(checkpoint:any){
     if(checkpoint?.status!=='current')return [];
@@ -157,9 +163,13 @@ export class SessionContextIndex {
       const visible=(await this.pool.query('SELECT ref FROM context_documents WHERE scope_key=$1 AND authority_hash=$2 AND ref=ANY($3::text[])',[this.scopeKey,authority,contextRefs])).rows;
       if(visible.length!==contextRefs.length)throw new Error('Checkpoint references unavailable or unauthorized historical context');
     }
+    const dropped=host.droppedTools??[];
+    const storedHost={...host,authorityFingerprint:authority,intentAttempt:this.scope.attempt??host.intentAttempt};
+    delete storedHost.droppedTools;
     const row=(await this.pool.query(`INSERT INTO context_checkpoints(scope_key,task_id,conversation_id,intent_id,role,business_id,session_id,source_policy,authority_hash,state,host)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb) RETURNING revision,created_at`,[this.scopeKey,this.scope.taskId??null,this.scope.conversationId??null,this.scope.intentId??null,this.scope.role,this.scope.businessId,this.scope.sessionId,this.scope.sourcePolicy,authority,JSON.stringify(state),JSON.stringify({...host,authorityFingerprint:authority,intentAttempt:this.scope.attempt??host.intentAttempt})])).rows[0];
-    return {revision:Number(row.revision),created_at:row.created_at,state,host:{...host,authorityFingerprint:authority},delivery_only:true,not_completed:true};
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb) RETURNING revision,created_at`,[this.scopeKey,this.scope.taskId??null,this.scope.conversationId??null,this.scope.intentId??null,this.scope.role,this.scope.businessId,this.scope.sessionId,this.scope.sourcePolicy,authority,JSON.stringify(state),JSON.stringify(storedHost)])).rows[0];
+    return {revision:Number(row.revision),created_at:row.created_at,state,host:{...storedHost},delivery_only:true,not_completed:true,
+      ...(dropped.length?{dropped_tool_refs:dropped,warning:`${dropped.length} 个 tool: 引用不存在，已从本次检查点中丢弃；checkpoint 已保存。后续请只引用确实出现过的工具调用编号，或改用 context: 引用。`}:{})};
   }
   async checkpoint(){
     const authority=await this.authorization();

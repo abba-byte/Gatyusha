@@ -6,7 +6,7 @@ export interface HistoryIndex {
 }
 export interface HistoryCheckpoint {state?:Record<string,any>;host?:{messageWatermark?:number;coveredMessages?:number;messageFingerprint?:string};[key:string]:any}
 export const messageFingerprint=(messages:readonly unknown[])=>createHash('sha256').update(JSON.stringify(messages)).digest('hex');
-export const CONTEXT_WORKSET_GUIDANCE='\n【上下文与证据索引】旧阶段的长正文可能以read_context引用提供，原始转录、工具执行回执和证据仍完整保留。需要依赖其内容判断时读取原文，按next_offset继续；检索命中、摘要、已读或检查点均不代表实际执行/验收。阶段切换前用save_context_checkpoint保存stage、全部next_steps、unknown_actions、executed_receipts、hypothesis_versions和evidence_refs，只保存可核对状态，不保存隐含思维链、不结束意图、不增加attempt。结果未知动作先核对原回执，不能盲目重放。原始任务、当前约束和未验收事项优先，材料或权限变化后重新读取。';
+export const CONTEXT_WORKSET_GUIDANCE='\n【上下文与证据索引】旧阶段的长正文可能以read_context引用提供，原始转录、工具执行回执和证据仍完整保留。需要依赖其内容判断时读取原文，按next_offset继续；检索命中、摘要、已读或检查点均不代表实际执行/验收。阶段切换前用save_context_checkpoint保存stage、全部next_steps、unknown_actions、executed_receipts、hypothesis_versions和evidence_refs，只保存可核对状态，不保存隐含思维链、不结束意图、不增加attempt。要固定某次工具结果时，从该结果的回执首行【tool_call_id: …】原样取出编号写成tool:编号；不要自行编号或猜测。无法确认编号时不要写tool:条目，只引用已读取的context:引用或省略该条。结果未知动作先核对原回执，不能盲目重放。原始任务、当前约束和未验收事项优先，材料或权限变化后重新读取。';
 export function checkpointHost(messages:readonly unknown[]){
   // The currently executing assistant call stays in the live tail with its result.
   let covered=messages.length;

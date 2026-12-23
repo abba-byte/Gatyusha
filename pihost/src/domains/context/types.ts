@@ -14,6 +14,8 @@ export interface ContextCheckpointState {
 }
 export interface ContextCheckpointHost {
   pinnedTools?:Record<string,string>;
+  /** tool: refs the host could not resolve; reported back to the model, never persisted. */
+  droppedTools?:string[];
   messageWatermark:number;messageFingerprint:string;authorityFingerprint?:string;intentAttempt?:number;coveredMessages?:number;
 }
 export type ContextDB=Pick<import('pg').Pool,'query'>;
