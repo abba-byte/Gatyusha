@@ -87,6 +87,22 @@ export async function cleanupTaskRows(
 /** Runs after `DELETE FROM tasks`: reclaims modeling rows that were kept by
  * ON DELETE SET NULL / NO ACTION and the now-unreferenced business systems. */
 export async function cleanupOrphanModelingData(pool: Pool): Promise<void> {
+  // Child modeling tasks outlive their parent (task_business_models cascades but
+  // the child row does not). Reclaim terminal children with no surviving parent.
+  const orphans = (await pool.query(`SELECT t.id,t.exploration_id FROM tasks t
+    WHERE t.kind='modeling' AND t.status IN ('done','failed','timeout','cancelled','canceled','stopped','error')
+      AND NOT EXISTS (SELECT 1 FROM task_business_models l WHERE l.modeling_task_id=t.id)`)).rows;
+  for (const row of orphans) {
+    const id = Number(row.id), explorationId = row.exploration_id == null ? null : Number(row.exploration_id);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await cleanupTaskRows(client, id, explorationId, {}, []);
+      await client.query('DELETE FROM tasks WHERE id=$1', [id]);
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK').catch(() => {}); console.warn('[task-delete] orphan modeling cleanup:', String(e)); }
+    finally { client.release(); }
+  }
   await pool.query('DELETE FROM business_model_runs WHERE task_id IS NULL');
   await pool.query(`DELETE FROM business_model_versions v
     WHERE NOT EXISTS (SELECT 1 FROM business_systems s WHERE s.id=v.system_id)

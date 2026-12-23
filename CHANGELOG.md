@@ -9,7 +9,7 @@
   - 关联漏洞：沿用 `findings.removeMany`，并同步清理关联报告与通知。
   - LLM 请求/响应记录：删除 `llm_records` 中本任务记录并计数。
 - **删除任务时不再留下孤儿运行数据**：新增 `pihost/src/domains/tasks/delete-cleanup.ts`，删除屏障内、任务行删除前按精确事件范围清理 `business_events`（及其 `activity_queue` 投影）、`llm_usage`/`tool_usage`/`tool_calls`/`skill_usage`/`pi_session_map`、任务用量汇总、`task_assets`、任务报告、通知、绑定会话与旁路会话、PI 捕获状态，并删除不再被任何任务引用的 `explorations`（级联 `activity`/`main_sessions`/`exploration_edges`）。
-- **建模残留自动回收**：任务行删除后清理 `ON DELETE SET NULL` 留下的建模运行、失效版本与无人引用的 `business_systems`，对应业务建模页不再残留旧系统与版本。
+- **建模残留自动回收**：任务行删除后清理 `ON DELETE SET NULL` 留下的建模运行、失效版本与无人引用的 `business_systems`；同时回收不再有父任务引用的终态建模子任务（`kind='modeling'`）及其事件/探索数据，对应业务建模页不再残留旧系统与版本。
 - **测试**：新增 `tests/task-delete-cleanup.test.ts`，覆盖独占资产删除/共享资产解绑、独占主机流量删除/共享主机流量保留、事件账本与用量/会话/建模数据清理，以及另一存活任务的数据完全不受影响。
 
 ## 2026.12.14 — 2026-12-23

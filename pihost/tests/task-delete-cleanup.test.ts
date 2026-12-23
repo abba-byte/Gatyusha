@@ -43,6 +43,9 @@ test('task deletion cleanup removes orphan ledger/usage/session rows and detache
   const system=Number((await q('SELECT id FROM business_systems LIMIT 1')).rows[0].id);
   await q("INSERT INTO business_model_runs(task_id,system_id,scope_key,execution_key,trigger_kind,document) VALUES($1,$2,'fixture','fixture','manual','{}'::jsonb)",[task,system]);
   await q("INSERT INTO business_model_versions(system_id,scope_key,document,entities,summary,path_count,operation_count) VALUES($1,'fixture','{}'::jsonb,'[]'::jsonb,'',0,0)",[system]);
+  const child=Number((await q("INSERT INTO tasks(name,goal,status,kind) VALUES('modeling child','fixture','failed','modeling') RETURNING id")).rows[0].id);
+  await q('INSERT INTO task_business_models(task_id,system_id,modeling_task_id) VALUES($1,$2,$3)',[task,system,child]);
+  await q("INSERT INTO business_model_runs(task_id,system_id,scope_key,execution_key,trigger_kind,document) VALUES($1,$2,'fixture','fixture','initial','{}'::jsonb)",[child,system]);
 
   const hosts=await taskAssetHosts(pool,task);
   assert.deepEqual(hosts.all.sort(),['shared.test','victim.test']);
@@ -76,9 +79,8 @@ test('task deletion cleanup removes orphan ledger/usage/session rows and detache
   assert.equal(await n('SELECT count(*) FROM activity'),0,'cascaded with explorations');
   assert.equal(await n('SELECT count(*) FROM explorations'),0);
   assert.equal(await n('SELECT count(*) FROM task_llm_usage_totals WHERE task_id=$1',[task]),0);
-  // Simulate the FK SET NULL left by DELETE FROM tasks, then reclaim modeling orphans.
+  // Simulate the parent task row removal, then reclaim modeling orphans.
   await q('DELETE FROM tasks WHERE id=$1',[task]);
-  await q('UPDATE business_model_runs SET task_id=NULL WHERE system_id=$1',[system]);
   await cleanupOrphanModelingData(pool);
   assert.equal(await n('SELECT count(*) FROM business_model_runs'),0);
   assert.equal(await n('SELECT count(*) FROM business_model_versions'),0);
