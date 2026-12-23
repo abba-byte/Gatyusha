@@ -32,6 +32,7 @@ async function claimIntentOnce(
      WHERE id = (
        SELECT n.id FROM exploration_nodes n
        WHERE n.task_id=$1 AND kind='intent' AND state='open' AND n.assessment_state='active'
+       AND (n.not_before IS NULL OR n.not_before<=now())
        AND NOT EXISTS(SELECT 1 FROM exploration_edges e JOIN exploration_nodes basis ON basis.id=e.src_id
          WHERE e.dst_id=n.id AND e.rel='derived_from' AND basis.kind IN('fact','finding') AND basis.assessment_state<>'active')
        AND EXISTS (SELECT 1 FROM tasks WHERE id=$1 AND status='running' AND paused=FALSE AND deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM explorations WHERE id=tasks.exploration_id AND status='achieved'))
@@ -109,15 +110,24 @@ export async function recoverModelingIntents(pool:Pool):Promise<void>{
  await pool.query('UPDATE task_business_models SET initial_gate=false WHERE initial_gate');
 }
 
-/** model_error 重试：failed → open（attempts 已在领取时 +1）；超过 maxAttempts 落 exhausted */
-export async function retryIntent(pool: Pool, intentId: number, maxAttempts: number): Promise<"requeued" | "exhausted"|"unchanged"> {
+/** model_error 重试：failed → open（attempts 已在领取时 +1）；超过 maxAttempts 落 exhausted。
+ * Transient infrastructure errors (rate limit, gateway concurrency, network
+ * timeouts) never consume the semantic attempt budget; top-level seed intents
+ * are never auto-exhausted and are retried with host-side backoff instead. */
+export async function retryIntent(pool: Pool, intentId: number, maxAttempts: number, options: { transient?: boolean; backoffSeconds?: number } = {}): Promise<"requeued" | "exhausted"|"unchanged"> {
+  const transient = options.transient === true;
+  const backoff = Math.max(1, Math.min(3600, Math.floor(Number(options.backoffSeconds) || 0)));
   // One CAS statement: a concurrent stop/delete must never be resurrected by
   // a stale model-error handler. Original intent states have no failed stage.
   const row=(await pool.query(`UPDATE exploration_nodes SET
-    state=CASE WHEN attempts >= $2 THEN 'exhausted' ELSE 'open' END,
-    last_error=CASE WHEN attempts >= $2 THEN last_error ELSE NULL END,
+    state=CASE WHEN $3::boolean OR origin='seed' THEN 'open' WHEN attempts >= $2 THEN 'exhausted' ELSE 'open' END,
+    attempts=CASE WHEN $3::boolean OR origin='seed' THEN GREATEST(attempts-1,0) ELSE attempts END,
+    transient_failures=CASE WHEN $3::boolean OR origin='seed' THEN transient_failures+1 ELSE transient_failures END,
+    not_before=CASE WHEN $3::boolean THEN now()+make_interval(secs=>CASE WHEN $4>0 THEN $4 ELSE LEAST(600,15*power(2,LEAST(transient_failures,5))) END)
+      WHEN origin='seed' THEN now()+make_interval(secs=>LEAST(600,15*power(2,LEAST(transient_failures,5)))) ELSE NULL END,
+    last_error=CASE WHEN $3::boolean OR origin='seed' THEN last_error WHEN attempts >= $2 THEN last_error ELSE NULL END,
     claimed_by=NULL,claimed_at=NULL,updated_at=now()
-    WHERE id=$1 AND state='running' RETURNING state`,[intentId,maxAttempts])).rows[0];
+    WHERE id=$1 AND state='running' RETURNING state`,[intentId,maxAttempts,transient,backoff])).rows[0];
   return !row?'unchanged':row.state==='open'?'requeued':'exhausted';
 }
 

@@ -53,6 +53,18 @@ test('manual report edits survive in-flight publication; retries use bounded att
  const next=await create();let attempt=await begin(next.id);await finish(attempt,'failed');assert.equal((await job(next.id)).state,'pending');await pool.query("UPDATE finding_report_jobs SET attempts=2,next_attempt_at=now() WHERE finding_id=$1",[next.id]);attempt=await begin(next.id);await finish(attempt,'failed');assert.equal((await job(next.id)).state,'failed');
  await reports.request(next.id);attempt=await begin(next.id);await pool.query("UPDATE finding_report_jobs SET lease_until=now()-interval '1 second' WHERE id=$1",[attempt.id]);await reports.recover();assert.equal((await job(next.id)).state,'pending');await reports.cancel(next.id);
 });
+test('capacity errors requeue report jobs without consuming terminal attempts',async()=>{
+ const f=await create(),j=await begin(f.id);const turn=turns.get(Number(j.conversation_id));turns.delete(Number(j.conversation_id));
+ await turn.finish('failed','gateway_concurrency_limit: Concurrency limit exceeded for user, please retry later');
+ let row=await job(f.id);
+ assert.equal(row.state,'pending');assert.equal(Number(row.attempts),0);assert.equal(Number(row.transient_failures),1);assert.match(row.error,/Concurrency limit exceeded/);
+ assert.ok(new Date(row.next_attempt_at).getTime()>Date.now()-1000);
+ await pool.query('UPDATE finding_report_jobs SET next_attempt_at=now() WHERE finding_id=$1',[f.id]);
+ const again=await begin(f.id);const turn2=turns.get(Number(again.conversation_id));turns.delete(Number(again.conversation_id));
+ await turn2.finish('failed','gateway_concurrency_limit: Concurrency limit exceeded for user, please retry later');
+ row=await job(f.id);assert.equal(row.state,'pending');assert.equal(Number(row.attempts),0);assert.equal(Number(row.transient_failures),2);
+ await reports.cancel(f.id);
+});
 test('report cancellation and historical backfill never restart tests or overwrite complete reports',async()=>{
  const a=await create(),b=await create(),j=await begin(a.id);await reports.cancel(a.id);assert.equal((await job(a.id)).state,'cancelled');await assert.rejects(()=>reports.context(Number(j.conversation_id)),/结束/);
  await pool.query("UPDATE findings SET report='complete historical report',report_status='completed' WHERE id=$1",[b.id]);await reports.cancel(b.id);

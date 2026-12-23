@@ -89,6 +89,9 @@ test('durable indices preserve exact proof and live source authorization; direct
     await index.saveCheckpoint(state,{...host,pinnedTools});
     assert.deepEqual(await reader.pinTools(state,[]),pinnedTools,'the next native session can renew the pin without the original transcript');
     assert.equal(JSON.parse((await reader.pinnedDocuments(await reader.checkpoint()))[0].body)[0].text,text);
+    const remembered=await index.rememberToolResult('compacted','read_file',[{type:'text',text:'compacted body'}]);
+    const pinnedCompacted=await reader.pinTools({stage:'review',next_steps:[],unknown_actions:[],evidence_refs:['tool:compacted']},[]);
+    assert.equal(pinnedCompacted['tool:compacted'],remembered,'a tool result persisted before compaction remains pinnable');
     await assert.rejects(()=>reader.pinTools({...state,evidence_refs:['tool:unknown']},[]),/missing or ambiguous/);
     await assert.rejects(()=>index.saveCheckpoint({stage:'review',next_steps:[],unknown_actions:[],evidence_refs:[],analyzed_refs:['unlisted']},host),/listed as evidence/);
     assert.equal((await pool.query("SELECT state FROM exploration_nodes WHERE kind='goal'")).rows[0].state,'open','saving context cannot complete any goal');

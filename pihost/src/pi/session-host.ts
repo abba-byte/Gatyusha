@@ -614,6 +614,10 @@ async function createHostedSessionInternal(
     persistEvent('agent_run_end',payload);
   };
   const unsubscribe = created.session.subscribe((ev) => {
+    if(contextIndex&&ev.type==='tool_execution_end'&&ev.toolCallId&&Array.isArray((ev.result as {content?:unknown})?.content)){
+      void contextIndex.rememberToolResult(String(ev.toolCallId),String(ev.toolName??''),(ev.result as {content?:unknown}).content,!!ev.isError)
+        .catch(error=>console.warn('[context] tool result index deferred',String(error)));
+    }
     if(ev.type==='tool_execution_end'&&!ev.isError&&['read_context','read_context_batch','read_context_fact','save_context_checkpoint'].includes(ev.toolName)){
       const details=ev.result?.details;
       const reads=(ev.toolName==='read_context_batch'?details?.items??[]:[details]).filter((item:any)=>item?.status==='full')

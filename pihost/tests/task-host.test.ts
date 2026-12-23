@@ -70,6 +70,35 @@ test("recoverOnBoot resets running intents to open", async () => {
   assert.equal(Number(after.rows[0]!.count), 0);
 });
 
+test("transient model errors requeue without consuming attempts and honour not_before", async () => {
+  const id = Number((await pool.query(
+    "INSERT INTO exploration_nodes(task_id,exploration_id,kind,state,origin,priority,title,payload,attempts,claimed_by,claimed_at) SELECT $1,exploration_id,'intent','running','planner',5,'transient-target','{}',1,'wT',now() FROM tasks WHERE id=$1 RETURNING id",
+    [taskId],
+  )).rows[0].id);
+  assert.equal(await retryIntent(pool, id, 2, { transient: true }), "requeued");
+  const row = (await pool.query("SELECT state,attempts,transient_failures,not_before FROM exploration_nodes WHERE id=$1", [id])).rows[0];
+  assert.equal(row.state, "open");
+  assert.equal(Number(row.attempts), 0, "transient failure must not consume the semantic attempt budget");
+  assert.equal(Number(row.transient_failures), 1);
+  assert.ok(row.not_before && new Date(row.not_before).getTime() > Date.now(), "backoff marker must delay re-claim");
+  assert.equal((await claimNextIntent(pool, taskId, "wT", id)).claimed, false, "intent is not claimable before not_before");
+  await pool.query("UPDATE exploration_nodes SET not_before=now()-interval '1 second' WHERE id=$1", [id]);
+  assert.equal((await claimNextIntent(pool, taskId, "wT", id)).claimed, true);
+});
+
+test("top-level seed intent is never auto-exhausted", async () => {
+  const seed = Number((await pool.query(
+    "INSERT INTO exploration_nodes(task_id,exploration_id,kind,state,origin,priority,title,payload,attempts,claimed_by,claimed_at) SELECT $1,exploration_id,'intent','running','seed',8,'seed-target','{}',3,'wS',now() FROM tasks WHERE id=$1 RETURNING id",
+    [taskId],
+  )).rows[0].id);
+  assert.equal(await retryIntent(pool, seed, 3), "requeued");
+  const row = (await pool.query("SELECT state,attempts,transient_failures,not_before FROM exploration_nodes WHERE id=$1", [seed])).rows[0];
+  assert.equal(row.state, "open", "seed intent must not land in exhausted");
+  assert.ok(Number(row.attempts) < 3);
+  assert.equal(Number(row.transient_failures), 1);
+  assert.ok(row.not_before);
+});
+
 test("teardown", async () => {
   await pool.query("DELETE FROM tasks WHERE id=$1", [taskId]);
   await pool.end();

@@ -2,28 +2,97 @@ import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import type {RuntimeProfile} from './profile-runtime.ts';
 import {currentCallContext} from './call-policy.ts';
+import {isConcurrencyError} from './error-classification.ts';
 
-type EndpointState={cooldown:number;tokens:number;updated:number;limit:number};
+type Waiter={resolve:()=>void;reject:(reason?:unknown)=>void;signal?:AbortSignal;onAbort?:()=>void};
+type EndpointState={cooldown:number;tokens:number;updated:number;limit:number;active:number;concurrency:number;configured:number;successStreak:number;capacityFailures:number;waiters:Waiter[]};
 const endpoints=new WeakMap<object,Map<string,EndpointState>>();
 /** Profiles using one endpoint/model/account share quota without exposing credentials. */
 export function endpointBudgetKey(p:Pick<RuntimeProfile,'format'|'base_url'|'model'|'api_key'>){
   return createHash('sha256').update(JSON.stringify([p.format,(p.base_url??'').replace(/\/+$/,''),p.model,p.api_key])).digest('hex');
 }
-function state(pool:object,p:RuntimeProfile){let map=endpoints.get(pool);if(!map){map=new Map();endpoints.set(pool,map);}const key=endpointBudgetKey(p);let value=map.get(key);if(!value){value={cooldown:0,tokens:0,updated:Date.now(),limit:0};map.set(key,value);}return value;}
+function state(pool:object,p:RuntimeProfile){let map=endpoints.get(pool);if(!map){map=new Map();endpoints.set(pool,map);}const key=endpointBudgetKey(p);let value=map.get(key);if(!value){value={cooldown:0,tokens:0,updated:Date.now(),limit:0,active:0,concurrency:0,configured:0,successStreak:0,capacityFailures:0,waiters:[]};map.set(key,value);}return value;}
 export function retryAfterMilliseconds(value:string|null,now=Date.now()){
   if(!value)return 0;const seconds=Number(value),date=Date.parse(value);
   return Math.min(300_000,Math.max(0,Number.isFinite(seconds)?seconds*1000:Number.isFinite(date)?date-now:0));
 }
+/** Endpoint-wide concurrency budget shared by chat, planner, worker and reporter
+ * sessions. One upstream account (for example a gateway with limit=5) sees all
+ * roles together, so a per-role limit is not enough. */
+export function endpointConcurrencyLimit(p:Pick<RuntimeProfile,'retry'>){
+  const raw=Number((p.retry as Record<string,any>|undefined)?.endpoint_concurrency??process.env.GATYUSHA_LLM_MAX_CONCURRENCY??0);
+  return Number.isFinite(raw)&&raw>0?Math.min(32,Math.max(1,Math.floor(raw))):4;
+}
+function syncConfigured(value:EndpointState,p:Pick<RuntimeProfile,'retry'>){
+  const configured=endpointConcurrencyLimit(p);
+  if(value.configured!==configured){value.configured=configured;value.concurrency=Math.max(1,Math.min(configured,value.concurrency||configured));}
+  if(value.concurrency<=0)value.concurrency=configured;
+}
+export function endpointConcurrencySnapshot(pool:object,p:Pick<RuntimeProfile,'retry'>){
+  const value=state(pool,p as RuntimeProfile);syncConfigured(value,p);
+  return {limit:value.concurrency,configured:value.configured,active:value.active,waiting:value.waiters.length,cooldown:Math.max(0,value.cooldown-Date.now()),capacityFailures:value.capacityFailures};
+}
+function wakeNext(value:EndpointState){
+  while(value.waiters.length){
+    const waiter=value.waiters.shift()!;
+    if(waiter.signal?.aborted){if(waiter.onAbort)waiter.signal.removeEventListener('abort',waiter.onAbort);waiter.reject(waiter.signal.reason??new Error('aborted'));continue;}
+    if(waiter.signal&&waiter.onAbort)waiter.signal.removeEventListener('abort',waiter.onAbort);
+    value.active+=1;waiter.resolve();return true;
+  }
+  return false;
+}
+function releaseSlot(value:EndpointState){value.active=Math.max(0,value.active-1);wakeNext(value);}
+/** Reserve one in-flight model request slot. FIFO queue; abort-safe. */
+export async function acquireEndpointSlot(pool:object,p:RuntimeProfile,signal?:AbortSignal):Promise<()=>void>{
+  const value=state(pool,p);syncConfigured(value,p);
+  signal?.throwIfAborted();
+  if(value.active<value.concurrency){value.active+=1;return ()=>releaseSlot(value);}
+  return new Promise<()=>void>((resolve,reject)=>{
+    const waiter={resolve:()=>resolve(()=>releaseSlot(value)),reject,signal} as Waiter;
+    if(signal){
+      waiter.onAbort=()=>{const index=value.waiters.indexOf(waiter);if(index>=0)value.waiters.splice(index,1);reject(signal.reason??new Error('aborted'));};
+      signal.addEventListener('abort',waiter.onAbort,{once:true});
+    }
+    value.waiters.push(waiter);
+  });
+}
+function noteCapacityFailure(value:EndpointState,cooldownMs=0){
+  value.capacityFailures=Math.min(value.capacityFailures+1,12);
+  value.successStreak=0;
+  // AIMD: back off one slot on every observed capacity failure.
+  value.concurrency=Math.max(1,value.concurrency-1);
+  const backoff=cooldownMs||Math.min(60_000,1000*2**Math.min(value.capacityFailures-1,5));
+  value.cooldown=Math.max(value.cooldown,Date.now()+backoff);
+}
 export function observeEndpointResponse(pool:object,p:RuntimeProfile,status:number,headers:Headers){
   if(status!==429&&status!==503)return;
   const wait=retryAfterMilliseconds(headers.get('retry-after'))||(status===429?1000:0);
-  if(wait){const value=state(pool,p);value.cooldown=Math.max(value.cooldown,Date.now()+wait);}
+  const value=state(pool,p);syncConfigured(value,p);
+  if(wait){value.cooldown=Math.max(value.cooldown,Date.now()+wait);}
+  noteCapacityFailure(value,wait);
+}
+/** Gateways may report concurrency exhaustion in a 200/4xx body or stream error.
+ * Returns true when the message was classified as capacity pressure. */
+export function observeEndpointMessage(pool:object,p:RuntimeProfile,message:unknown){
+  if(!isConcurrencyError(message))return false;
+  const value=state(pool,p);syncConfigured(value,p);noteCapacityFailure(value,0);return true;
+}
+export function observeEndpointSuccess(pool:object,p:RuntimeProfile){
+  const value=state(pool,p);syncConfigured(value,p);
+  value.capacityFailures=0;value.successStreak+=1;
+  if(value.concurrency<value.configured&&value.successStreak>=Math.max(2,value.concurrency)){
+    value.concurrency+=1;value.successStreak=0;
+  }
+}
+export async function waitEndpointCooldown(pool:object,p:RuntimeProfile,signal?:AbortSignal){
+  const value=state(pool,p);
+  while(value.cooldown>Date.now())await delay(value.cooldown-Date.now(),undefined,{signal});
+  signal?.throwIfAborted();
 }
 /** Optional administrator TPM is a local admission estimate, never billing usage. */
 export async function waitEndpointBudget(pool:object,p:RuntimeProfile,estimatedTokens:number,signal?:AbortSignal){
   const value=state(pool,p);
-  while(value.cooldown>Date.now())await delay(value.cooldown-Date.now(),undefined,{signal});
-  signal?.throwIfAborted();
+  await waitEndpointCooldown(pool,p,signal);
   const configured=Number(p.retry?.endpoint_tokens_per_minute??currentCallContext()?.endpointTokensPerMinute)||0;
   if(configured<=0)return (_actual?:number)=>{};
   const limit=Math.max(1,Math.floor(configured)),now=Date.now();

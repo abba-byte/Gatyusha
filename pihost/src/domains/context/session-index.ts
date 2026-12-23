@@ -22,19 +22,41 @@ export class SessionContextIndex {
   readonly scopeKey:string;
   constructor(readonly pool:Pool,readonly scope:ContextScope){this.scopeKey=contextScopeKey(scope);}
   authorization(){return contextAuthorization(this.pool,this.scope);}
+  /** Persist a completed tool result as it arrives so a checkpoint can still
+   * pin it after native compaction removed it from the live message window. */
+  async rememberToolResult(toolCallId:string,toolName:string,content:unknown,isError=false){
+    if(!toolCallId||!Array.isArray(content))return undefined;
+    return (await this.store({sourceKey:'tool:'+toolCallId,sourceKind:'tool_result',text:JSON.stringify(content),
+      metadata:{tool_call_id:toolCallId,tool_name:toolName,is_error:!!isError}})).ref;
+  }
+  private async storedToolResult(key:string):Promise<string|undefined>{
+    const authority=await this.authorization();
+    const rows=(await this.pool.query(`SELECT ref,body_hash,body FROM context_documents
+      WHERE scope_key=$1 AND authority_hash=$2 AND source_kind='tool_result' AND (source_key=$3 OR source_key LIKE $4)
+      ORDER BY (source_key=$3) DESC,ref LIMIT 2`,[this.scopeKey,authority,key,key+':%'])).rows;
+    if(!rows.length)return undefined;
+    if(rows.some(row=>contextHash(row.body)!==row.body_hash))throw new Error('Context document checksum mismatch');
+    return String(rows[0].ref);
+  }
   async pinTools(state:ContextCheckpointState,messages:readonly unknown[]){
     const ids=[...new Set([...state.evidence_refs,...state.executed_receipts??[]].filter(ref=>ref.startsWith('tool:')))];
     const pinnedTools:Record<string,string>={};
     const previous=ids.length?await this.checkpoint():null;
     for(const key of ids){
       const matches=messages.filter((m:any)=>m?.role==='toolResult'&&String(m.toolCallId)===key.slice(5)) as Record<string,any>[];
-      if(!matches.length&&previous?.status==='current'&&previous.host?.pinnedTools?.[key]){
+      if(matches.length>1)throw new Error('Pinned tool result missing or ambiguous. Read the original and supply its context: reference.');
+      if(matches.length===1){
+        const result=matches[0]!;
+        pinnedTools[key]=(await this.store({sourceKey:key,sourceKind:'tool_result',text:JSON.stringify(result.content),
+          metadata:{tool_call_id:result.toolCallId,tool_name:result.toolName,is_error:!!result.isError}})).ref;
+        continue;
+      }
+      if(previous?.status==='current'&&previous.host?.pinnedTools?.[key]){
         pinnedTools[key]=previous.host.pinnedTools[key];continue;
       }
-      if(matches.length!==1)throw new Error('Pinned tool result missing or ambiguous. Read the original and supply its context: reference.');
-      const result=matches[0]!;
-      pinnedTools[key]=(await this.store({sourceKey:key,sourceKind:'tool_result',text:JSON.stringify(result.content),
-        metadata:{tool_call_id:result.toolCallId,tool_name:result.toolName,is_error:!!result.isError}})).ref;
+      const stored=await this.storedToolResult(key);
+      if(stored){pinnedTools[key]=stored;continue;}
+      throw new Error('Pinned tool result missing or ambiguous. Read the original and supply its context: reference.');
     }
     return pinnedTools;
   }

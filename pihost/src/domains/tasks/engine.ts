@@ -53,6 +53,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createHostedSession, getPiRuntime, type HostedSession } from "../../pi/session-host.ts";
 import {plannerCatalogueSummary} from '../context/index.ts';
 import { claimNextIntent, retryIntent,releaseModelingIntent,recoverModelingIntents } from "./host.ts";
+import {isTransientModelError} from '../llm/error-classification.ts';
 import {runTool,type ToolContext,type GateOptions} from "../tools/gate.ts";
 import { registerBusinessTools } from "../tools/business.ts";
 import { runJudge } from "../tools/judge.ts";
@@ -1240,7 +1241,7 @@ export class TaskEngine {
 
   private async runIntent(run: RunContext, intentId: number, generation: number,workerName:string,leaseOwner:string): Promise<void> {
     let h: HostedSession | null = null;
-    let ok = false,dbInterrupted=false,incomplete=false;
+    let ok = false,dbInterrupted=false,incomplete=false,transientFailure=false;
     let result:WorkerResult|undefined;
     let budgetLimited:import('../../pi/budget.ts').BudgetExit|undefined;
     let routedFailure:import('../llm/task-stream.ts').RouterFailure|undefined;
@@ -1286,6 +1287,7 @@ export class TaskEngine {
       ok = true;
     } catch (err) {
       dbInterrupted=transientDatabaseError(err);
+      transientFailure=isTransientModelError(err);
       routedFailure=h?.llmFailure;
       if(!routedFailure&&String(err).includes('LLM profile chain exhausted'))routedFailure={routerHandled:true,chainExhausted:true};
       if (await this.admitted(run,generation)) await recoverControl(()=>this.pool.query("UPDATE exploration_nodes SET last_error=$2 WHERE id=$1 AND state='running'",[intentId,String(err).slice(0,300)]),run.abort.signal);
@@ -1327,8 +1329,8 @@ export class TaskEngine {
         }
       } else {
         if(routedFailure?.routerHandled){await this.pool.query("UPDATE exploration_nodes SET state='blocked',blocked_reason=$2,completed_at=now(),updated_at=now() WHERE id=$1 AND state='running'",[intentId,routedFailure.chainExhausted?'llm_quota_exhausted':null]);await this.emit(run.taskId,'intent_blocked',{intentId,reason:routedFailure.chainExhausted?'llm_quota_exhausted':'model_router_error'});return;}
-        const result = await retryIntent(this.pool,intentId,3);
-        if(result!=='unchanged')await this.emit(run.taskId,result==='requeued'?'intent_retry':'intent_exhausted',{intentId});
+        const result = await retryIntent(this.pool,intentId,3,{transient:transientFailure});
+        if(result!=='unchanged')await this.emit(run.taskId,result==='requeued'?'intent_retry':'intent_exhausted',{intentId,transient:transientFailure});
       }
     }
   }

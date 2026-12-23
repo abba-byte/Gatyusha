@@ -1,7 +1,9 @@
 import {createHash} from 'node:crypto';
 import type {Pool} from 'pg';
 import {isExecutionEvidenceTool} from '../../storage/tool-receipt.ts';
-import {receiptExecutionComplete,receiptTargetsAsset} from '../assets/test-evidence.ts';
+import {receiptExecutionComplete} from '../assets/test-evidence.ts';
+import {matchesSurface} from './surface.ts';
+export {matchesSurface};
 
 export type DB=Pick<Pool,'query'>;
 export type Row=Record<string,any>;
@@ -14,18 +16,6 @@ export function terminalFailure(result:unknown,params:Row):boolean{
  // A completed command error can establish a missing prerequisite; admission
  // denial cannot, because it has no execution duration in the first place.
  return row.ok===false||row.isError===true||row.state==='failed'||row.status==='failed';
-}
-
-export function matchesSurface(params:unknown,surface:string):boolean{
- if(receiptTargetsAsset(params,{url:surface}))return true;
- let scope:URL;try{scope=new URL(surface);}catch{return false;}
- if(!['http:','https:'].includes(scope.protocol))return false;
- const values:string[]=[];const walk=(value:unknown,depth=0)=>{if(depth>8)return;if(typeof value==='string')values.push(value);else if(value&&typeof value==='object')for(const item of Object.values(value))walk(item,depth+1);};walk(params);
- return values.some(value=>[...value.matchAll(/https?:\/\/[^\s"'`<>]+/g)].some(match=>{
-  let url:URL;try{url=new URL(match[0]);}catch{return false;}
-  const prefix=scope.pathname.endsWith('/')?scope.pathname:scope.pathname+'/';
-  return url.origin===scope.origin&&(url.pathname===scope.pathname||url.pathname.startsWith(prefix))&&(!scope.search||url.search===scope.search);
- }));
 }
 
 export interface ReceiptQuery {

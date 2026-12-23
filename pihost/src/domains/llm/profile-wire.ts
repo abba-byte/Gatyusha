@@ -6,7 +6,7 @@
  */
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {currentCallContext,effectiveCallControls} from './call-policy.ts';
-import {observeEndpointResponse,waitEndpointBudget} from './endpoint-budget.ts';
+import {acquireEndpointSlot,observeEndpointMessage,observeEndpointResponse,observeEndpointSuccess,waitEndpointBudget,waitEndpointCooldown} from './endpoint-budget.ts';
 import {contextView,providerContext} from '../../pi/transcript.ts';
 const plannerRecoveryScope=new AsyncLocalStorage<boolean>();
 export function withPlannerRecovery<T>(enabled:boolean,call:()=>Promise<T>):Promise<T>{return plannerRecoveryScope.run(enabled,call);}
@@ -203,27 +203,42 @@ export function profileCall(native:StreamFn,pool:Pool,p:RuntimeProfile,model:Par
     const estimate=Math.ceil(JSON.stringify(context).length/2)+(effectiveCallControls(p,options).maxTokens??16384);
     let policy:Record<string,any>=policyOverride??{};if(policyOverride===undefined){const raw=(await pool.query("SELECT value FROM app_settings WHERE key='llm.retry_policy'")).rows[0]?.value;try{policy=JSON.parse(raw??'{}');}catch{}}
    const retries=Math.max(0,p.retry?.empty?.attempts||policy.empty?.attempts||2),interval=p.retry?.empty?.interval_ms||policy.empty?.interval_ms||0;
-   for(let attempt=0;;attempt++){
+   for(let attempt=0,capacityRetries=0;;attempt++){
     const gateStarted=performance.now();
     let settleBudget:(actual?:number)=>void;
     try{
       await waitProfileRate(pool,p,options?.signal);
       settleBudget=await waitEndpointBudget(pool,p,estimate,options?.signal);
     }finally{capture.performance.addRateWait(performance.now()-gateStarted);}
-    const stream=await native(model,providerContext(context),profileWireOptions(p,options));let committed=p.format!=='openai',pending:AssistantMessageEvent[]=[];
-    for await(const e of stream){
-     capture.performance.observe(e);
-     const real=e.type==='toolcall_start'||(e.type==='text_delta'||e.type==='thinking_delta'||e.type==='toolcall_delta')&&!!e.delta;
-     if(!committed&&!real){pending.push(e);continue;}if(!committed){for(const prior of pending)out.push(prior);pending=[];committed=true;}out.push(e);
-    }
-    const result=await stream.result();
-    const actual=(Number(result.usage?.input)||0)+(Number(result.usage?.output)||0)+(Number(result.usage?.cacheRead)||0)+(Number(result.usage?.cacheWrite)||0);
-    settleBudget(actual||undefined);
-    if(p.format==='openai'&&!committed&&result.stopReason==='stop'&&!result.content.length&&attempt<retries&&!options?.signal?.aborted){const retryStarted=performance.now();try{await delay(interval||Math.min(500*2**attempt,8000),undefined,{signal:options?.signal});}finally{capture.performance.addRetryWait(performance.now()-retryStarted);}continue;}
-    // A synthetic start is not an emitted supplier event on an OpenAI error.
-    for(const e of pending)if(result.stopReason!=='error'&&result.stopReason!=='aborted'||e.type==='error')out.push(e);
-    capture.performance.finish();out.end(result);return;
+    const release=await acquireEndpointSlot(pool,p,options?.signal);
+    let released=false;const done=()=>{if(!released){released=true;release();}};
+    try{
+     const stream=await native(model,providerContext(context),profileWireOptions(p,options));let committed=p.format!=='openai',pending:AssistantMessageEvent[]=[],emitted=false;
+     for await(const e of stream){
+      capture.performance.observe(e);
+      const real=e.type==='toolcall_start'||(e.type==='text_delta'||e.type==='thinking_delta'||e.type==='toolcall_delta')&&!!e.delta;
+      if(!committed&&!real){pending.push(e);continue;}
+      if(!committed){for(const prior of pending){out.push(prior);if(prior.type!=='error')emitted=true;}pending=[];committed=true;}
+      out.push(e);if(e.type!=='error')emitted=true;
+     }
+     const result=await stream.result();
+     const actual=(Number(result.usage?.input)||0)+(Number(result.usage?.output)||0)+(Number(result.usage?.cacheRead)||0)+(Number(result.usage?.cacheWrite)||0);
+     settleBudget(actual||undefined);
+     // Gateway concurrency rejection may surface as a stream error instead of HTTP 429.
+     // Retry inside the same rate-limited call while nothing has been emitted yet.
+     if(result.stopReason==='error'&&observeEndpointMessage(pool,p,result.errorMessage??'')&&!emitted&&capacityRetries<3&&!options?.signal?.aborted){
+      capacityRetries+=1;done();
+      const retryStarted=performance.now();
+      try{await waitEndpointCooldown(pool,p,options?.signal);}finally{capture.performance.addRetryWait(performance.now()-retryStarted);}
+      continue;
+     }
+     if(result.stopReason!=='error'&&result.stopReason!=='aborted')observeEndpointSuccess(pool,p);
+     if(p.format==='openai'&&!committed&&result.stopReason==='stop'&&!result.content.length&&attempt<retries&&!options?.signal?.aborted){const retryStarted=performance.now();try{await delay(interval||Math.min(500*2**attempt,8000),undefined,{signal:options?.signal});}finally{capture.performance.addRetryWait(performance.now()-retryStarted);}continue;}
+     // A synthetic start is not an emitted supplier event on an OpenAI error.
+     for(const e of pending)if(result.stopReason!=='error'&&result.stopReason!=='aborted'||e.type==='error')out.push(e);
+     capture.performance.finish();out.end(result);return;
+    } finally { done(); }
    }
-  }catch(e){capture.performance.finish();const error:AssistantMessage={role:'assistant',content:[],api:model.api,provider:model.provider,model:model.id,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},stopReason:options?.signal?.aborted?'aborted':'error',errorMessage:(e as Error).message??String(e),timestamp:Date.now()};out.push({type:'error',reason:error.stopReason==='aborted'?'aborted':'error',error});out.end(error);}
+  }catch(e){observeEndpointMessage(pool,p,(e as Error).message??String(e));capture.performance.finish();const error:AssistantMessage={role:'assistant',content:[],api:model.api,provider:model.provider,model:model.id,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},stopReason:options?.signal?.aborted?'aborted':'error',errorMessage:(e as Error).message??String(e),timestamp:Date.now()};out.push({type:'error',reason:error.stopReason==='aborted'?'aborted':'error',error});out.end(error);}
  })();});return out;
 }

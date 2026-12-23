@@ -1,7 +1,8 @@
 import {createHash} from 'node:crypto';
 import type {Pool,PoolClient} from 'pg';
 import {isExecutionEvidenceTool} from '../../storage/tool-receipt.ts';
-import {receiptExecutionComplete,receiptTargetsAsset} from '../assets/test-evidence.ts';
+import {receiptExecutionComplete} from '../assets/test-evidence.ts';
+import {matchesSurface,terminalFailure} from './evidence-receipts.ts';
 
 type DB=Pick<Pool,'query'>;
 type Row=Record<string,any>;
@@ -134,25 +135,6 @@ async function receipts(db:DB,row:Row,intent:Row,receiptIds?:number[],allowFailu
    AND ($4::bigint[] IS NULL OR c.id=ANY($4::bigint[])) ORDER BY c.id`,[`task-${row.task_id}-intent-${row.assigned_intent_id}`,row.assigned_at,intent.claimed_at,receiptIds??null])).rows;
  return found.filter(r=>isExecutionEvidenceTool(String(r.tool_key))&&(allowFailure||!r.is_error)&&
   (receiptExecutionComplete(r.result,r.params)||allowFailure&&terminalFailure(r.result,r.params))&&(!row.surface||matchesSurface(r.params,String(row.surface))));
-}
-function terminalFailure(result:unknown,params:Row):boolean{
- if(result==null||params?.run_in_background===true)return false;
- const row=result as Row;
- if(row.running===true||row.dispatched===true||['pending','running','unknown_outcome','blocked','denied','cancelled'].includes(row.state)||['pending','running'].includes(row.status))return false;
- // A completed command error can establish a missing prerequisite; admission
- // denial cannot, because it has no execution duration in the first place.
- return row.ok===false||row.isError===true||row.state==='failed'||row.status==='failed';
-}
-function matchesSurface(params:unknown,surface:string):boolean{
- if(receiptTargetsAsset(params,{url:surface}))return true;
- let scope:URL;try{scope=new URL(surface);}catch{return false;}
- if(!['http:','https:'].includes(scope.protocol))return false;
- const values:string[]=[];const walk=(value:unknown,depth=0)=>{if(depth>8)return;if(typeof value==='string')values.push(value);else if(value&&typeof value==='object')for(const item of Object.values(value))walk(item,depth+1);};walk(params);
- return values.some(value=>[...value.matchAll(/https?:\/\/[^\s"'`<>]+/g)].some(match=>{
-  let url:URL;try{url=new URL(match[0]);}catch{return false;}
-  const prefix=scope.pathname.endsWith('/')?scope.pathname:scope.pathname+'/';
-  return url.origin===scope.origin&&(url.pathname===scope.pathname||url.pathname.startsWith(prefix))&&(!scope.search||url.search===scope.search);
- }));
 }
 async function observed(c:DB,row:Row,intent:Row,evidence:number[],since:string){
  const found=await c.query(`SELECT n.id FROM exploration_nodes n
