@@ -26,7 +26,16 @@ export class AssetContextService{
   if(!ids)query+=` LIMIT ${add(Math.min((p.limit??0)>0?p.limit!:10,200))} OFFSET ${add(Math.max(p.offset??0,0))}`;
   const rows=(await this.pool.query(query,args)).rows;
   if(taskId>0&&rows.length){const links=(await this.pool.query('SELECT * FROM task_asset_links WHERE task_id=$1 AND asset_id=ANY($2::bigint[])',[taskId,rows.map(r=>r.id)])).rows;const map=new Map(links.map(r=>[r.asset_id,r]));for(const row of rows){const link=map.get(row.id);if(link){row.task_source=link.source;row.task_source_summary=link.source_summary;row.task_source_node_id=link.source_node_id;}}}
-  const assets=rows.map(sourceAssetDTO);return {count:assets.length,assets:assets.length?assets:null};
+  const assets=rows.map(sourceAssetDTO);
+  if(assets.length)return {count:assets.length,assets};
+  // An empty hit is ambiguous: the DSL may be wrong, or the task may have no
+  // scoped assets at all. Tell the caller which, and how to proceed.
+  if(taskId>0){
+   const scoped=Number((await this.pool.query(`WITH ${statements.scopeTargetCTE} SELECT count(*)::int c FROM target`,[taskId])).rows[0]?.c??0);
+   if(!scoped)return {count:0,assets:null,note:'本任务当前没有已登记资产，任何 dsl 查询都会返回空。这不是查询条件写错。请直接用 http_request/Bash 等执行工具访问目标，执行回执本身即可作为覆盖证据；如果目标需要先登记为资产，用 insert_assets 登记后再引用其 id。'};
+   return {count:0,assets:null,note:`本任务范围内共有 ${scoped} 个资产，但没有匹配该 dsl 的项。可放宽条件（去掉 dsl 改用 id，或换成 ip=、url= 等更短的模糊词），也可先调用 list_untested_assets 查看尚未测试的资产及其 id。`};
+  }
+  return {count:0,assets:null};
  }
  async untested(taskId:number,type='',page=1,pageSize=10){if(!taskId)throw new Error('list_untested_assets 需要任务上下文');page=page>0?page:1;pageSize=pageSize>0?pageSize:10;
   const args:unknown[]=[taskId],filter=type?' AND target.type=$2':'';if(type)args.push(type);

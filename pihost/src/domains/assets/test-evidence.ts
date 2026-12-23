@@ -20,7 +20,10 @@ export function validationReceiptIds(raw:unknown):number[]{
 }
 export function receiptTargetsAsset(params:unknown,asset:Row):boolean{
  const serialized=JSON.stringify(params??{});
- const candidates=(asset.url?[asset.url]:[asset.domain,asset.ip,asset.root_domain,asset.app_name]).filter((v):v is string=>typeof v==='string'&&v.length>0);
+ // A templated url (/api/orders/{order_no}) is not a literal locator: its text
+ // never appears in a real request, so fall through to the prefix comparison.
+ const templatedUrl=typeof asset.url==='string'&&/\{[^}]+\}/.test(asset.url);
+ const candidates=(asset.url&&!templatedUrl?[asset.url]:[asset.domain,asset.ip,asset.root_domain,asset.app_name]).filter((v):v is string=>typeof v==='string'&&v.length>0);
  // A locator must be an actual argument/command token, not a coincidental id.
  const exact=candidates.some(locator=>{
   const escaped=locator.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
@@ -33,8 +36,22 @@ export function receiptTargetsAsset(params:unknown,asset:Row):boolean{
  for(const match of serialized.matchAll(/https?:\/\/[^\s"'`<>\\]+/g)){try{urls.push(new URL(match[0]));}catch{/* ignore malformed */}}
  if(!urls.length)return false;
  if(typeof asset.url==='string'&&asset.url){
-  let scope:URL;try{scope=new URL(asset.url);}catch{scope=undefined as unknown as URL;}
+  // A template asset such as /api/orders/{order_no} is never reachable at its
+  // literal path, so compare fixed segments in place instead of a prefix.
+  const templated=/\{[^}]+\}/.test(asset.url);
+  let scope:URL;try{scope=new URL(templated?asset.url.replace(/\{[^}]+\}/g,'__seg__'):asset.url);}catch{scope=undefined as unknown as URL;}
   if(!scope||!['http:','https:'].includes(scope.protocol))return false;
+  if(templated){
+   const pattern=scope.pathname.split('/').filter(Boolean);
+   const fixed=pattern.map(segment=>segment!=='__seg__');
+   return urls.some(url=>{
+    if(url.protocol!==scope.protocol||url.port!==scope.port||!hostsEquivalent(url.hostname,scope.hostname))return false;
+    const actual=url.pathname.split('/').filter(Boolean);
+    // Extra trailing segments are allowed; a missing fixed segment is not.
+    if(actual.length<pattern.length)return false;
+    return pattern.every((value,i)=>!fixed[i]||actual[i]===value);
+   });
+  }
   const prefix=scope.pathname.endsWith('/')?scope.pathname:scope.pathname+'/';
   return urls.some(url=>url.protocol===scope.protocol&&url.port===scope.port&&hostsEquivalent(url.hostname,scope.hostname)
     &&(url.pathname===scope.pathname||url.pathname.startsWith(prefix))&&(!scope.search||url.search===scope.search));

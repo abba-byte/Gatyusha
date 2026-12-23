@@ -61,7 +61,18 @@ export class PlannerOverview{
   if(Array.isArray(task.target_aliases)&&task.target_aliases.length)out.target_aliases=task.target_aliases;
   const contract=deliveryContract(task);
   if(contract.required)out.delivery={contract,...await submissionEvidence(this.pool,taskId,contract)};
-  if(includeCoverage){const coverage:Row=task.coverage_enabled===false?{}:{...await this.coverage(taskId),note:'coverage仅统计本任务observed事实关联的、经校验的成功执行回执。路由清单、普通事实、推断和关联任务历史不算本轮已测；分母包含当前及直接关联任务范围。资产有一次实测不代表全部参数、分支或目标已验收，不能仅凭coverage判定任务完成。'};if(task.coverage_enabled!==false&&!coverage.denominator)coverage.status='范围未锚定';coverage.host_count=await this.hostCount(taskId);out.coverage=coverage;}
+  if(includeCoverage){const coverage:Row=task.coverage_enabled===false?{}:{...await this.coverage(taskId),note:'coverage仅统计本任务observed事实关联的、经校验的成功执行回执。路由清单、普通事实、推断和关联任务历史不算本轮已测；分母包含当前及直接关联任务范围。资产有一次实测不代表全部参数、分支或目标已验收，不能仅凭coverage判定任务完成。'};if(task.coverage_enabled!==false&&!coverage.denominator)coverage.status='范围未锚定';coverage.host_count=await this.hostCount(taskId);
+   if(task.coverage_enabled!==false){
+    // An observed fact with no asset_test_evidence row was saved as an
+    // observation and never counted. Surface the count so the planner can
+    // route the work back through a countable record_fact call.
+    const gap=(await this.pool.query(`SELECT count(*)::int observed FROM exploration_nodes n
+      WHERE n.task_id=$1 AND n.kind='fact' AND n.payload->>'confidence'='observed' AND COALESCE(n.payload->>'evidence','')<>''
+       AND NOT EXISTS(SELECT 1 FROM asset_test_evidence e WHERE e.task_id=$1 AND e.fact_id=n.id)`,[taskId])).rows[0]?.observed??0;
+    if(Number(gap)>0){coverage.observed_facts_without_assets=Number(gap);
+     coverage.hint=`有 ${Number(gap)} 条 observed 事实未关联任何资产，因此未计入覆盖。若这些事实确实测试了目标，请用 record_fact 补 asset_ids（list_assets 返回的 id）与 validation.tool_call_ids 重新记录。`;}
+   }
+   out.coverage=coverage;}
   return out;
  }
  private async related(taskId:number):Promise<Row[]>{
