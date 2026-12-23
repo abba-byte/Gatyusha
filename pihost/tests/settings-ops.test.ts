@@ -80,10 +80,10 @@ test("POST /api/settings/python/detect returns an interpreter", async () => {
 });
 
 test("POST /api/settings/web-search/test validates backend, keys, proxy and body", async () => {
-  const unsupported = await call("POST", "/api/settings/web-search/test", { web_search_backend: "deepseek" }, TOKEN);
+  const unsupported = await call("POST", "/api/settings/web-search/test", { web_search_backend: "unknown-backend" }, TOKEN);
   assert.equal(unsupported.status, 200);
   assert.equal(unsupported.json.ok, false);
-  assert.equal(unsupported.json.backend, "deepseek");
+  assert.equal(unsupported.json.backend, "unknown-backend");
   assert.match(unsupported.json.error, /暂不支持/);
 
   const braveMissing = await call("POST", "/api/settings/web-search/test", { web_search_backend: "brave", brave_search_api_key: "" }, TOKEN);

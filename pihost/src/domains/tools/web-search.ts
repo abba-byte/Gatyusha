@@ -107,7 +107,10 @@ interface SearchOptions {
 }
 export function normalizeSearchBackend(value: unknown): string {
   const raw = String(value ?? "").trim();
-  return raw === "brave-free" ? "brave" : raw || "ddgs";
+  if (raw === "brave-free") return "brave";
+  // 旧版本设置页曾提供未实现的 deepseek 选项，统一回退到内置免费搜索。
+  if (raw === "deepseek") return "ddgs";
+  return raw || "ddgs";
 }
 async function savedSearchSettings(pool: Pool): Promise<Record<string, string>> {
   const rows = (

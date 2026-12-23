@@ -286,7 +286,6 @@ export default function SystemSettingsPage() {
                       <option value="ddgs">{tr("DuckDuckGo")}</option>
                       <option value="brave-free">{tr("Brave")}</option>
                       <option value="tavily">{tr("Tavily")}</option>
-                      <option value="deepseek">{tr("DeepSeek")}</option>
                     </select>
                   </SettingsRow>
                   {form.web_search_backend === "brave-free" && (
