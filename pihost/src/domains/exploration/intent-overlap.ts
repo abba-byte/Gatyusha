@@ -44,7 +44,8 @@ const EN_STOP = new Set(
     "the and for with from this that these those http https www com cn net org api json html htm js " +
     "css mjs map get post put delete patch head option true false null undefined task test check main " +
     "data text name type body code file files list info page user login register token auth form query " +
-    "string request response server client app web src index url uri path host port"
+    "string request response server client app web src index url uri path host port " +
+    "spring boot actuator java vue heasec mall range dsus admin maijia shanghu"
   ).split(/\s+/),
 );
 
@@ -97,11 +98,44 @@ export function overlapTokens(text: string): Set<string> {
 const STRONG_FILE = /\.(?:js|mjs|json|php|aspx?|jsp|do|action)$/i;
 const CN_BIGRAM = /^[\u4e00-\u9fff]{2}$/;
 
+/** Top-level directories or single-segment pages such as `/api`, `/assets`,
+ * `/vuln`, `/actuator` appear in almost every task goal and seed intent. They
+ * are useful warnings, but never sufficient to hard-block a concrete plan. */
+function isConcretePath(token: string): boolean {
+  if (!token.startsWith("/")) return false;
+  if (STRONG_FILE.test(token)) return true;
+  const segments = token.slice(1).split("/").filter(Boolean);
+  return segments.length >= 2;
+}
+
+const GLOB_DIR = /\/([a-z0-9_\-.]+)\/\*\.[a-z0-9]+/gi;
+const CONCRETE_FILE = /\/[a-z0-9_\-./]*[a-z0-9_\-]\.[a-z0-9]{1,8}(?![a-z0-9_])/gi;
+const matches = (text: string, re: RegExp): string[] =>
+  [...text.matchAll(re)].map((m) => (m[1] ? "/" + m[1] : m[0]).toLowerCase());
+
+/** `/assets/*.js` and `/assets/index-BgcBZbIS.js` target the same file set;
+ * collapse both sides to their directory so duplicate extraction is caught. */
+function duplicateResourceExtraction(a: string, b: string): boolean {
+  const globsA = matches(a, GLOB_DIR);
+  const globsB = matches(b, GLOB_DIR);
+  const filesA = matches(a, CONCRETE_FILE);
+  const filesB = matches(b, CONCRETE_FILE);
+  return (
+    globsA.some((dir) => filesB.some((file) => file.startsWith(dir + "/"))) ||
+    globsB.some((dir) => filesA.some((file) => file.startsWith(dir + "/")))
+  );
+}
+
 /** Only concrete shared endpoints/files or an identical test_key hard-block.
- * Chinese bigrams are too ambiguous to block (many unrelated directions share
- * words like 越权/会话/字段), so they only produce warnings. */
+ * Sharing one concrete file means duplicate resource extraction; sharing one
+ * endpoint is only a warning because different verification methods may target
+ * the same endpoint. Chinese bigrams are too ambiguous to block. */
 function isHardOverlap(strong: string[], latin: string[]): boolean {
-  return strong.length >= 2 || (strong.length >= 1 && latin.length >= 4);
+  return (
+    strong.length >= 2 ||
+    (strong.length >= 1 && latin.length >= 4) ||
+    strong.some((token) => STRONG_FILE.test(token))
+  );
 }
 
 function buildHit(
@@ -127,31 +161,37 @@ export function detectIntentOverlap(
   candidate: { summary: string; test_key?: string | null; branch_key?: string | null },
   active: OverlapIntent[],
 ): OverlapResult {
-  const candidateTokens = overlapTokens(
-    [candidate.summary ?? "", candidate.test_key ?? "", candidate.branch_key ?? ""].join("\n"),
-  );
+  const candidateText = [candidate.summary ?? "", candidate.test_key ?? "", candidate.branch_key ?? ""].join("\n");
+  const candidateTokens = overlapTokens(candidateText);
   const candidateKey = (candidate.test_key ?? "").trim().toLowerCase();
   let hard: OverlapHit | undefined;
   const warnings: OverlapHit[] = [];
   for (const intent of active) {
-    const activeTokens = overlapTokens(
-      [intent.summary ?? "", intent.test_key ?? "", intent.branch_key ?? "", intent.activity ?? ""].join("\n"),
-    );
+    const intentText = [intent.summary ?? "", intent.test_key ?? "", intent.branch_key ?? "", intent.activity ?? ""].join("\n");
+    const activeTokens = overlapTokens(intentText);
     const shared = [...candidateTokens].filter((token) => activeTokens.has(token));
     const activeKey = (intent.test_key ?? "").trim().toLowerCase();
     const sameKey = candidateKey.length >= 3 && candidateKey === activeKey;
     if (!shared.length && !sameKey) continue;
-    const strong = shared.filter((token) => token.startsWith("/") || STRONG_FILE.test(token));
+    const strong = shared.filter((token) => isConcretePath(token) || STRONG_FILE.test(token));
     const latin = shared.filter((token) => !token.startsWith("/") && !CN_BIGRAM.test(token));
     const cn = shared.filter((token) => CN_BIGRAM.test(token));
     const hit = buildHit(intent, shared);
     if (sameKey) hit.same_test_key = candidateKey;
-    const blocking = !hard && intent.state !== "paused" && (sameKey || isHardOverlap(strong, latin));
+    // A running seed/generic intent is the entire task goal; its wording
+    // inevitably overlaps every concrete decomposition, so only an exact
+    // test_key match can hard-block it. Overlap still surfaces as a warning.
+    const blocking =
+      !hard &&
+      intent.state !== "paused" &&
+      (sameKey ||
+        (!hit.generic &&
+          (isHardOverlap(strong, latin) || duplicateResourceExtraction(candidateText, intentText))));
     if (blocking) {
       hard = hit;
       continue;
     }
-    if (strong.length >= 1 || latin.length >= 2 || cn.length >= 3) warnings.push(hit);
+    if (hit.generic || strong.length >= 1 || latin.length >= 2 || cn.length >= 3) warnings.push(hit);
   }
   return { hard, warnings };
 }

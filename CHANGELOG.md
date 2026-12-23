@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026.12.19 — 2026-12-23
+
+- **收敛意图重叠硬拦截，消除泛化任务意图误杀**：泛化意图（`origin=seed` 或摘要以“完成任务目标：”开头）的摘要就是整份任务目标，天然包含 `/vuln`、`/api`、`/actuator`、Spring Boot、测试账号等泛词，导致具体分解方向总能凑够旧的「2 个路径 + 4 个拉丁词」被硬拦（任务 17 中登录契约与 Actuator 侦察各被误拦一次）。
+  - 泛化意图只对完全相同的 `test_key` 硬拦截；其余重叠降级为 `overlap_warnings`，仍提示 Planner 先查看其进展或复用其工作。
+  - 硬拦截的“强路径”只统计具体端点（≥2 段路径或带扩展名的文件），单层目录/页面（`/api`、`/assets`、`/vuln`、`/actuator`）不再单独凑数；技术栈与目标泛词（spring/boot/actuator/java/vue/heasec 等）移出拉丁特征词。
+  - 保留精确重复保护：共享 ≥2 个具体端点、共享具体文件、或通配符 `/assets/*.js` 与同目录具体文件重复抓取仍硬拦截；暂停意图与不同验证方法仍只警告。
+- **测试**：`tests/intent-overlap.test.ts` 更新泛化意图断言，新增任务 17 两次误杀的完整回归用例与同 `test_key` 硬拦断言。
+
 ## 2026.12.18 — 2026-12-23
 
 - **删除任务时同步清理发起它的 Auto 助手会话用量**：Auto 操作助手通过 `spawn_task` 创建任务时，会话 ID 记录在 `tasks.original_request.conversation_id`，但 Auto 会话不在 `conversations` 表内，因此删除任务只清了任务账本，`llm_usage`/`llm_records`/`skill_usage`/`tool_usage`/`business_events` 中 `chat:conv-N` 的历史调用仍留在仪表盘「模型用量」页。
