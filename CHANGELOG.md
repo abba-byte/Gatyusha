@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2026.12.5 — 2026-12-23
+
+- **清理已删除任务的残留漏洞**：发现库允许删除关联任务已被物理删除的漏洞，不再因 `task not found` 返回 500；修复 `lockFinding`/`lockTask` 对退役任务的锁检查，单条删除与批量删除均在单事务内同时清理 `findings` 记录与对应探索节点。
+- **发现页批量删除**：发现列表工具栏在勾选条目后新增“删除所选 N”按钮与二次确认对话框，调用新增的 `DELETE /api/exploration/findings` 批量接口（1-500 条，返回 `deleted` / `missing`），删除后刷新列表、分组、统计与资产树；新增八语言提示文案。
+- **删除任务时同步清理漏洞**：`DELETE /api/tasks/:id` 读取删除选项，勾选“同时删除漏洞”时清理该任务全部漏洞并返回前端所需的 `DeleteTaskResult` 字段；清理失败会返回 `cleanup_warning` 并保留手动清理入口。
+- **测试**：新增 `finding-delete.test.ts` 覆盖孤儿漏洞单删、批量删除与参数校验，并在 `tasks.test.ts` 覆盖删除任务连带清理漏洞；后端类型检查、相关测试、八语言 i18n 检查、前端类型检查与生产构建通过。
+
 ## 2026.12.4 — 2026-12-23
 
 - **目标可达性预检与别名改写**：新增 `tasks/target-preflight.ts`，任务受理时对属于主机别名组（回环、`host.docker.internal`、Linux 默认网关、`GATYUSHA_HOST_ALIASES`）的目标做 TCP 探测；声明地址不可达而等价别名可达时，自动把 `web_targets`/`modeling_targets` 改写为可达地址并把映射写入 `tasks.target_aliases`（迁移 `0139_target_aliases_delivery.sql`），规划与 Worker 提示词同步注入该映射。`http_request` 在连接失败或收到 502/503/504 等网关错误时探测同主机别名，在错误或结果中返回可达地址提示，避免 Worker 长时间重试容器内不可达的 `127.0.0.1`。
