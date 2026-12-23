@@ -1,5 +1,15 @@
 # 更新日志
 
+## 2026.12.14 — 2026-12-23
+
+- **资产保留任务实际目标地址**：资产身份归一化不再把 Docker 网关或配置的主机别名改写成 `127.0.0.1`，仅将 `localhost`/`127.0.0.1`/`::1` 等本机 loopback 名称合并；任务目标 `172.18.0.1:8081` 的服务与接口资产现在以真实地址入库、展示，不再与旧任务的 `127.0.0.1` 资产混在一起。
+- **`list_assets` DSL 支持主机别名匹配**：`domain`/`root_domain`/`ip`/`url` 过滤条件会按主机别名组自动扩展（如 `dsl:"172.18.0.1"` 也能命中历史上按 `127.0.0.1` 存储的资产），避免按任务目标地址查询返回 0 条。
+- **意图重叠硬拦截误杀收敛**：提取词元时先剥离 URL 的 scheme 与 host:port，站点根不再被当作强路径；中文二元词只产生 `overlap_warnings`，不再参与硬拦截；硬拦截改为相同 `test_key`、共享至少 2 个具体端点/文件路径，或 1 个共享端点加至少 4 个拉丁标识词。同端点不同验证方法仍可提交。
+- **专项规划轮次默认提升到 240 秒**：`round_seconds` 默认值从 180 提升到 240（上限仍为 300），旧默认 180 的实例通过迁移 `0142_strategic_round_default_240.sql` 自动升级，显式自定义值不受影响。
+- **专项校验报错可操作**：`record_strategy_review`/`save_logic_scenario` 证据校验无效时逐条列出无效 id 及原因（不存在/不属于当前任务/已删除/非 active/类型不符/非 confirmed 的 observed 事实）并给出当前可引用的 id；`business_logic` 派单缺少或填错 `scenario_id`/`business_system_id` 时列出当前任务可用场景及其所属系统 id；提示词说明保存场景一次一个、步骤精炼，避免输出截断。
+- **检查点与假设提交提示改进**：检查点引用不可用历史上下文时列出具体无效 `context:` 引用并提示只能照抄 `read_context` 返回的 ref；`submit_hypothesis_result` 说明强调 `verdict` 必须单独填写、`execution_ids` 只引用实际请求目标的回执（本地 grep/python 分析回执不参与 surface 匹配，无需额外凑请求）。
+- **测试**：新增 `host-alias-matching.test.ts`（真实目标 host 保留、DSL 别名扩展）；`intent-overlap.test.ts` 增加中文词元/共享 host 不拦截、`test_key` 相同与双端点拦截断言；同步更新默认轮时与检查点报错断言。
+
 ## 2026.12.13 — 2026-12-23
 
 - **假设验收放宽并给出可操作报错**：`confirmed`/`not_reproduced` 现在允许引用 1–3 条当前 attempt 的实际执行回执（三条基线/验证/负对照 observed 事实仍须各不相同，同一执行回执可支撑多个事实）；假设的 `surface` 匹配保留原有路径前缀规则，并接受同一 scheme/端口/主机的同源支撑请求（例如验证 `/vuln` 时抓取同源 `/assets/*.js`）。提交被拒时会逐条列出每个无效 `execution_id` 的具体原因（不存在、不属于当前意图、旧 attempt、未完成/后台受理、非执行工具、调用失败、目标不匹配 surface），事实无效时也会列出无效事实 id，避免 Worker 盲试或重复刷请求凑数。

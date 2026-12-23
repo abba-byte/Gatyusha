@@ -157,7 +157,14 @@ export class ExplorationService {
       await specialistAdmission(c,taskId,author,options.planningToken);
       const contract=validationContract(p.validation_contract);
       if(isSpecialist(author)&&(!contract||!canonical(p.hypothesis)||!canonical(p.stop_condition)))throw Error('专项派单需要验证契约、假设及停止条件');
-      if(author==='business_logic'&&(!p.scenario_id||!(await c.query('SELECT 1 FROM business_logic_scenarios WHERE id=$1 AND task_id=$2 AND system_id=$3',[p.scenario_id,taskId,p.business_system_id])).rowCount))throw Error('需要当前任务业务场景');
+      if(author==='business_logic'){
+        const scenarios=(await c.query('SELECT id,system_id FROM business_logic_scenarios WHERE task_id=$1 ORDER BY id',[taskId])).rows;
+        const available=scenarios.length?scenarios.map(r=>`scenario_id=${r.id}→business_system_id=${r.system_id}`).join('、'):'无（请先用 save_logic_scenario 保存业务场景）';
+        if(!p.scenario_id||!p.business_system_id)throw Error(`business_logic 派单必须同时提供 scenario_id 和 business_system_id（同一场景及其所属系统）。当前任务可用业务场景：${available}。请按 save_logic_scenario 返回的场景 id 与 system_id 成对填写。`);
+        const chosen=scenarios.find(r=>Number(r.id)===Number(p.scenario_id));
+        if(!chosen)throw Error(`scenario_id=${p.scenario_id} 不属于当前任务。当前任务可用业务场景：${available}`);
+        if(Number(chosen.system_id)!==Number(p.business_system_id))throw Error(`business_system_id=${p.business_system_id} 与场景 #${p.scenario_id} 所属 system_id=${chosen.system_id} 不一致。当前任务可用业务场景：${available}`);
+      }
       if(author==='counter_planner'&&!canonical(p.branch_key))throw Error('需要独立假设分支标识');
       if(author==='counter_planner'&&!(await c.query("SELECT 1 FROM strategy_reviews WHERE task_id=$1 AND role=$2 AND round_token=$3 AND phase='independent'",[taskId,author,options.planningToken])).rowCount)throw Error('先记录独立假设，再派单');
       const decision=p.decision as Record<string,unknown>|undefined;

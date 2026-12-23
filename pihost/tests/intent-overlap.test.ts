@@ -67,10 +67,43 @@ test("paused intents only warn and exact resource extraction duplicates are hard
   assert.ok(paused.warnings.some((warning) => warning.id === 9));
 });
 
-test("strategic round default is 180 seconds and accepts up to 300", () => {
-  assert.equal(strategicDefaults.round_seconds, 180);
+test("shared Chinese bigrams and shared origin host do not hard-block unrelated directions", () => {
+  const active = [
+    {
+      id: 84,
+      state: "running",
+      summary: "检查 http://172.18.0.1:8081/api/login 的登录枚举与会话授权边界",
+      activity: "在 http://172.18.0.1:8081/api/user/login 逐个测试参数与会话授权",
+    },
+  ];
+  const candidate = detectIntentOverlap(
+    { summary: "验证 http://172.18.0.1:8081/api/orders/172 的越权读取与资金字段篡改" },
+    active,
+  );
+  assert.equal(candidate.hard, undefined, "origin host and Chinese bigrams must not block");
+  const tokens = overlapTokens("访问 http://172.18.0.1:8081/api/orders 并检查");
+  assert.ok(tokens.has("/api/orders"));
+  assert.ok(![...tokens].some((token) => token.includes("172.18.0.1")));
+});
+
+test("same test_key or two shared concrete endpoints hard-blocks", () => {
+  const sameKey = detectIntentOverlap(
+    { summary: "另一段描述", test_key: "orders-idor" },
+    [{ id: 12, state: "running", summary: "完全不同的字面表达", test_key: "orders-idor" }],
+  );
+  assert.ok(sameKey.hard);
+  assert.equal(sameKey.hard?.same_test_key, "orders-idor");
+  const twoPaths = detectIntentOverlap(
+    { summary: "检查 /api/orders 与 /api/refunds 的并发问题" },
+    [{ id: 13, state: "running", summary: "验证 /api/orders 与 /api/refunds 的边界" }],
+  );
+  assert.ok(twoPaths.hard);
+});
+
+test("strategic round default is 240 seconds and accepts up to 300", () => {
+  assert.equal(strategicDefaults.round_seconds, 240);
   const config = { ...strategicDefaults };
-  assert.equal(validateStrategicSettings(config).round_seconds, 180);
+  assert.equal(validateStrategicSettings(config).round_seconds, 240);
   assert.equal(validateStrategicSettings({ ...config, round_seconds: 300 }).round_seconds, 300);
   assert.throws(() => validateStrategicSettings({ ...config, round_seconds: 301 }), /round_seconds/);
 });

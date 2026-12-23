@@ -1,6 +1,22 @@
 /** Asset filter language. Unknown field syntax is bare text;
  * AND binds tighter than OR; values always use PostgreSQL parameters. */
+import {aliasHostsFor,normalizeHostname} from './host-aliases.ts';
 const strings:Record<string,string>=Object.fromEntries(['domain','root_domain','ip','url','page_title','icp','service_name','app_name','bundle_id','category','app_icp','method','service_type','record_type'].map(k=>[k,k]));strings.title='page_title';
+const escapeRegExp=(value:string)=>value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+/** Host-bearing fields accept alias-equivalent hosts (for example a task
+ * declared 172.18.0.1 while older assets store 127.0.0.1). */
+function filterVariants(field:string,value:string):string[]{
+ if(!['domain','root_domain','ip','url'].includes(field))return [value];
+ const raw=value.trim();if(!raw||/[\s%*]/.test(raw))return [raw];
+ const out=new Set<string>([raw]);
+ if(field==='url'){
+  const match=raw.match(/^(?:https?:\/\/)?(\[[^\]]+\]|[^/:?#]+)/i),host=match?normalizeHostname(match[1]!.replace(/^\[|\]$/g,'')):'';
+  if(host)for(const alias of aliasHostsFor(host))if(alias)out.add(raw.replace(new RegExp(escapeRegExp(match![1]!),'gi'),alias));
+  return [...out];
+ }
+ for(const alias of aliasHostsFor(normalizeHostname(raw)))if(alias)out.add(alias);
+ return [...out];
+}
 const combinedTech="(COALESCE(technologies,'{}'::text[]) || COALESCE(fingerprint_technologies,'{}'::text[]))";
 const arrays:Record<string,string>={technology:combinedTech,technologies:combinedTech,tech:combinedTech};
 const numbers:Record<string,string>={port:'port',status_code:'status_code',status:'status_code'};
@@ -23,7 +39,14 @@ export function compileAssetDSL(input:string,base=0):{sql:string;args:unknown[]}
    return `${numbers[f]} ${e.op==='=='?'=':e.op} ${next(n)}`;
   }
   if(f in arrays){const col=arrays[f];if(e.op==='==')return `${next(e.value)} = ANY(${col})`;if(e.op==='!=')return `NOT (${next(e.value)} = ANY(${col}))`;if(e.op==='=')return `EXISTS (SELECT 1 FROM unnest(${col}) t(v) WHERE v ILIKE ${next(`%${e.value}%`)})`;throw new Error(`数组字段 ${f} 不支持运算符 ${e.op}`);}
-  const col=strings[f];if(e.op==='=')return `${col} ILIKE ${next(`%${e.value}%`)}`;if(e.op==='==')return `${col} = ${next(e.value)}`;if(e.op==='!=')return `${col} NOT ILIKE ${next(`%${e.value}%`)}`;throw new Error(`字符串字段 ${f} 不支持运算符 ${e.op}`);
+  const col=strings[f];
+  const variants=filterVariants(f,e.value);
+  if(variants.length>1){
+   const match=(v:string)=>e.op==='='?`${col} ILIKE ${next(`%${v}%`)}`:e.op==='=='?`${col} = ${next(v)}`:`${col} ILIKE ${next(`%${v}%`)}`;
+   const any=`(${variants.map(match).join(' OR ')})`;
+   return e.op==='!='?`NOT ${any}`:any;
+  }
+  if(e.op==='=')return `${col} ILIKE ${next(`%${e.value}%`)}`;if(e.op==='==')return `${col} = ${next(e.value)}`;if(e.op==='!=')return `${col} NOT ILIKE ${next(`%${e.value}%`)}`;throw new Error(`字符串字段 ${f} 不支持运算符 ${e.op}`);
  }
  function atom():string{const t=peek();if(t.kind==='FIELD'||t.kind==='BARE'){pos++;return leaf(t.leaf!);}if(t.kind==='LPAREN'){pos++;const sql=or();if(peek().kind!=='RPAREN')throw new Error("DSL 语法错误：缺少右括号 ')'");pos++;return sql;}if(t.kind==='EOF')throw new Error('DSL 语法错误：表达式不完整');throw new Error(`DSL 语法错误：意外的 token '${t.kind}'`);}
  function and():string{const parts=[atom()];while(peek().kind==='AND'){pos++;parts.push(atom());}return parts.length===1?parts[0]!:parts.map(p=>`(${p})`).join(' AND ');}

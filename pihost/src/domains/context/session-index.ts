@@ -160,8 +160,9 @@ export class SessionContextIndex {
     if(host.authorityFingerprint&&host.authorityFingerprint!==authority)throw new Error('Checkpoint authorization changed before save');
     const contextRefs=[...new Set([...state.evidence_refs,...state.executed_receipts??[],...Object.values(host.pinnedTools??{})].filter(ref=>ref.startsWith('context:')))];
     if(contextRefs.length){
-      const visible=(await this.pool.query('SELECT ref FROM context_documents WHERE scope_key=$1 AND authority_hash=$2 AND ref=ANY($3::text[])',[this.scopeKey,authority,contextRefs])).rows;
-      if(visible.length!==contextRefs.length)throw new Error('Checkpoint references unavailable or unauthorized historical context');
+      const visible=new Set((await this.pool.query('SELECT ref FROM context_documents WHERE scope_key=$1 AND authority_hash=$2 AND ref=ANY($3::text[])',[this.scopeKey,authority,contextRefs])).rows.map((row:{ref:string})=>row.ref));
+      const missing=contextRefs.filter(ref=>!visible.has(ref));
+      if(missing.length)throw new Error(`检查点引用了不可用的历史上下文：${missing.slice(0,8).join('、')}${missing.length>8?` 等 ${missing.length} 项`:''}。context: 引用只能照抄 read_context 返回的 ref（形如 context:<ref>），不能自行构造如 context:node87；无法确认时请删除该条证据引用后重试。`);
     }
     const dropped=host.droppedTools??[];
     const storedHost={...host,authorityFingerprint:authority,intentAttempt:this.scope.attempt??host.intentAttempt};

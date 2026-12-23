@@ -20,7 +20,7 @@ export const strategicWrapupGraceMs = 25_000;
 export const strategicDefaults: StrategicSettings = {
   enabled: true,
   max_rounds: 24,
-  round_seconds: 180,
+  round_seconds: 240,
   cooldown_seconds: 60,
   intents_per_round: 2,
   pending_per_role: 4,

@@ -4,6 +4,10 @@ import {readFileSync} from 'node:fs';
  * execution contexts (host, pihost container, docker gateway, agent shell).
  * Loopback inside a container is NOT the host target, so receipts often use a
  * gateway/host alias while the planner recorded 127.0.0.1. */
+/** Local-only loopback names collapsed for asset identity. The docker
+ * gateway and caller-configured aliases are reachable addresses in their own
+ * right and must stay visible as the declared target host. */
+const LOCAL_LOOPBACK_HOSTS=new Set(['127.0.0.1','localhost','::1','0.0.0.0','host.docker.internal']);
 const LOOPBACK_HOSTS=['127.0.0.1','localhost','::1','0.0.0.0','host.docker.internal'];
 let gatewayCache:string|null|undefined;
 function linuxDefaultGateway():string|null{
@@ -59,14 +63,15 @@ export function aliasHostsFor(host:string,groups?:readonly (readonly string[])[]
   }
   return out;
 }
-/** Canonical representative used for asset identity: loopback-group hosts
- * collapse to 127.0.0.1 so receipts from a gateway alias do not create a
- * second asset next to the declared loopback target. */
-export function canonicalHost(host:string,groups?:readonly (readonly string[])[]):string{
+/** Canonical representative used for asset identity: local loopback names
+ * collapse to 127.0.0.1 so `localhost` and `127.0.0.1` refer to one asset.
+ * Gateway/host IPs and configured aliases are preserved so the asset keeps
+ * the address the task actually targets; equivalence is handled at match
+ * time via hostsEquivalent/aliasHostsFor instead of rewriting stored URLs. */
+export function canonicalHost(host:string,_groups?:readonly (readonly string[])[]):string{
   const normalized=normalizeHostname(host);
   if(!normalized)return normalized;
-  const loopback=(groups??hostAliasGroups())[0];
-  if(loopback&&loopback.includes(normalized)&&loopback.includes('127.0.0.1'))return '127.0.0.1';
+  if(LOCAL_LOOPBACK_HOSTS.has(normalized))return '127.0.0.1';
   return normalized;
 }
 /** Replace the host of an absolute URL while keeping scheme, port, path and query. */

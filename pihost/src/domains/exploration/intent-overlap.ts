@@ -19,6 +19,7 @@ export interface OverlapHit {
   summary: string;
   shared: string[];
   generic: boolean;
+  same_test_key?: string;
 }
 
 export interface OverlapResult {
@@ -69,7 +70,12 @@ function addPathToken(out: Set<string>, raw: string): void {
 export function overlapTokens(text: string): Set<string> {
   const out = new Set<string>();
   if (!text) return out;
-  const src = text.toLowerCase();
+  // Hosts and ports (http://172.18.0.1:8081/...) are a shared origin, not a
+  // distinctive path; strip them so only the path portion is compared.
+  const src = text
+    .toLowerCase()
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s/?#]+/g, " ")
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}:\d+\b/g, " ");
   for (const match of src.matchAll(/\/[a-z0-9][a-z0-9_\-./*{}:]*/g)) addPathToken(out, match[0]);
   // Latin words are extracted outside path spans to avoid double-counting the
   // same endpoint as both `/vuln` and `vuln`.
@@ -89,10 +95,13 @@ export function overlapTokens(text: string): Set<string> {
 }
 
 const STRONG_FILE = /\.(?:js|mjs|json|php|aspx?|jsp|do|action)$/i;
+const CN_BIGRAM = /^[\u4e00-\u9fff]{2}$/;
 
-function isHardOverlap(shared: string[], strong: string[]): boolean {
-  const nonStrong = shared.length - strong.length;
-  return strong.length >= 2 || (strong.length >= 1 && nonStrong >= 3) || nonStrong >= 6;
+/** Only concrete shared endpoints/files or an identical test_key hard-block.
+ * Chinese bigrams are too ambiguous to block (many unrelated directions share
+ * words like 越权/会话/字段), so they only produce warnings. */
+function isHardOverlap(strong: string[], latin: string[]): boolean {
+  return strong.length >= 2 || (strong.length >= 1 && latin.length >= 4);
 }
 
 function buildHit(
@@ -121,6 +130,7 @@ export function detectIntentOverlap(
   const candidateTokens = overlapTokens(
     [candidate.summary ?? "", candidate.test_key ?? "", candidate.branch_key ?? ""].join("\n"),
   );
+  const candidateKey = (candidate.test_key ?? "").trim().toLowerCase();
   let hard: OverlapHit | undefined;
   const warnings: OverlapHit[] = [];
   for (const intent of active) {
@@ -128,15 +138,20 @@ export function detectIntentOverlap(
       [intent.summary ?? "", intent.test_key ?? "", intent.branch_key ?? "", intent.activity ?? ""].join("\n"),
     );
     const shared = [...candidateTokens].filter((token) => activeTokens.has(token));
-    if (!shared.length) continue;
+    const activeKey = (intent.test_key ?? "").trim().toLowerCase();
+    const sameKey = candidateKey.length >= 3 && candidateKey === activeKey;
+    if (!shared.length && !sameKey) continue;
     const strong = shared.filter((token) => token.startsWith("/") || STRONG_FILE.test(token));
+    const latin = shared.filter((token) => !token.startsWith("/") && !CN_BIGRAM.test(token));
+    const cn = shared.filter((token) => CN_BIGRAM.test(token));
     const hit = buildHit(intent, shared);
-    const blocking = !hard && intent.state !== "paused" && isHardOverlap(shared, strong);
+    if (sameKey) hit.same_test_key = candidateKey;
+    const blocking = !hard && intent.state !== "paused" && (sameKey || isHardOverlap(strong, latin));
     if (blocking) {
       hard = hit;
       continue;
     }
-    if (strong.length >= 1 || shared.length >= 2) warnings.push(hit);
+    if (strong.length >= 1 || latin.length >= 2 || cn.length >= 3) warnings.push(hit);
   }
   return { hard, warnings };
 }
@@ -144,5 +159,5 @@ export function detectIntentOverlap(
 export function formatOverlapSubject(hit: OverlapHit): string {
   const kind = hit.generic ? "泛化任务意图" : "活跃意图";
   const summary = hit.summary.length > 140 ? hit.summary.slice(0, 140) + "…" : hit.summary;
-  return `${kind} #${hit.id}（state=${hit.state}，摘要：${summary}）`;
+  return `${kind} #${hit.id}（state=${hit.state}${hit.same_test_key ? `，test_key=${hit.same_test_key}` : ""}，摘要：${summary}）`;
 }

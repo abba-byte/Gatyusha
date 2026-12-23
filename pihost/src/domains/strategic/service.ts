@@ -237,12 +237,42 @@ export class StrategicPlanning {
   private async evidence(db: PoolClient, taskId: number, value: unknown, observed = false) {
     const evidence = refs(value);
     if (evidence.length) {
-      const q = await db.query(
-        "SELECT id FROM exploration_nodes WHERE task_id=$1 AND id=ANY($2::bigint[]) AND kind IN('fact','finding') AND assessment_state='active' AND delete_reason IS NULL" +
-          (observed ? " AND kind='fact' AND payload->>'confidence'='observed' AND state='confirmed'" : ""),
-        [taskId, evidence],
-      );
-      if (q.rowCount !== evidence.length) throw Error("证据必须是当前任务有效的真实记录");
+      const rows = (
+        await db.query(
+          "SELECT id,kind,state,assessment_state,delete_reason,COALESCE(payload->>'confidence','') AS confidence FROM exploration_nodes WHERE task_id=$1 AND id=ANY($2::bigint[])",
+          [taskId, evidence],
+        )
+      ).rows;
+      const byId = new Map(rows.map((row: Row) => [Number(row.id), row]));
+      const reasons = evidence.flatMap((id) => {
+        const row = byId.get(id);
+        if (!row) return [`#${id} 不存在或不属于当前任务`];
+        if (row.delete_reason) return [`#${id} 已删除/失效`];
+        if (row.assessment_state !== "active") return [`#${id} assessment_state=${row.assessment_state}（需为 active）`];
+        if (!["fact", "finding"].includes(row.kind)) return [`#${id} 是 ${row.kind} 节点（只允许 fact/finding）`];
+        if (observed && (row.kind !== "fact" || row.state !== "confirmed" || row.confidence !== "observed"))
+          return [
+            `#${id} 不是 confirmed 的 observed 事实（kind=${row.kind},state=${row.state},confidence=${row.confidence || "空"}）`,
+          ];
+        return [];
+      });
+      if (reasons.length) {
+        const available = (
+          await db.query(
+            "SELECT id FROM exploration_nodes WHERE task_id=$1 AND kind IN('fact','finding') AND assessment_state='active' AND delete_reason IS NULL" +
+              (observed ? " AND kind='fact' AND state='confirmed' AND payload->>'confidence'='observed'" : "") +
+              " ORDER BY id DESC LIMIT 10",
+            [taskId],
+          )
+        ).rows.map((row: Row) => Number(row.id));
+        throw Error(
+          `证据引用无效：${reasons.join("；")}。` +
+            (observed
+              ? "此处证据必须是本任务 assessment_state=active 且 state=confirmed、payload.confidence=observed 的事实 id（不能填 finding、goal、hint、意图或推断事实）。"
+              : "此处证据必须是本任务 assessment_state=active 的有效 fact/finding id（不能填 goal、hint、意图或已失效记录）。") +
+            `可引用 id：${available.length ? available.join("、") : "暂无（当前任务还没有符合条件的记录）"}`,
+        );
+      }
     }
     return evidence;
   }
@@ -449,7 +479,7 @@ export class StrategicPlanning {
       },
       {
         key: "save_logic_scenario",
-        description: "保存长链路业务假设与阶段计划，不代表漏洞确认。",
+        description: "保存长链路业务假设与阶段计划，不代表漏洞确认。每次只保存一个场景，字段精炼（steps 建议不超过 8 步）避免输出截断；basis_fact_ids 仅填当前任务有效的 observed 事实 id，可省略。",
         schema: object(
           {
             system_id: { type: "integer", minimum: 1 },
