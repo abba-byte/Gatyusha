@@ -76,3 +76,22 @@ test('worker native browser tool accepts fill and returns a terminal blocked out
  const blocked=await runTool(pool,'task_browser',{action:'open',url:'https://outside.test'},ctx);
  assert.equal(blocked.status,'executed');assert.deepEqual(blocked.output,{status:'blocked',code:'BROWSER_TARGET_NOT_REGISTERED',retryable:false,message:'target not registered'});
 });
+test('unreachable alias target is rewritten at intake and recorded in target_aliases',async()=>{
+ const {createServer}=await import('node:net');
+ const server=createServer(socket=>socket.end());
+ await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+ const port=(server.address() as {port:number}).port;
+ const previous=process.env.GATYUSHA_HOST_ALIASES;
+ process.env.GATYUSHA_HOST_ALIASES='unreachable.invalid,127.0.0.1';
+ try{
+  const task=await create(`测试 http://unreachable.invalid:${port}/health 并登录 http://unreachable.invalid:${port}/login`);
+  assert.deepEqual(task.web_targets,[`http://127.0.0.1:${port}/health`,`http://127.0.0.1:${port}/login`]);
+  assert.deepEqual(task.target_aliases.map((item:any)=>({declared:item.declared,reachable:item.reachable})),[
+   {declared:`http://unreachable.invalid:${port}/health`,reachable:`http://127.0.0.1:${port}/health`},
+   {declared:`http://unreachable.invalid:${port}/login`,reachable:`http://127.0.0.1:${port}/login`},
+  ]);
+ }finally{
+  if(previous===undefined)delete process.env.GATYUSHA_HOST_ALIASES;else process.env.GATYUSHA_HOST_ALIASES=previous;
+  await new Promise<void>(resolve=>server.close(()=>resolve()));
+ }
+});

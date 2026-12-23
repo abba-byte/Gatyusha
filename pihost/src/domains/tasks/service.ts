@@ -17,6 +17,7 @@ import {initialTaskName} from "./name.ts";
 import {TaskLLMChains} from '../llm/task-chain.ts';
 import {normalizeTarget} from '../modeling/document.ts';
 import {taskWebTargets} from './targets.ts';
+import {preflightTargets} from './target-preflight.ts';
 
 export interface TaskInput {
   freescope?:boolean;
@@ -77,7 +78,14 @@ export class TaskService {
     }
     if(input.modeling_targets!==undefined&&(!Array.isArray(input.modeling_targets)||input.modeling_targets.length>20||input.modeling_targets.some(t=>typeof t!=='string'||t.length>2048)))return {ok:false,status:400,error:'建模目标须为最多 20 个地址的数组'};
     let targets:string[];try{targets=[...new Set((input.modeling_targets??[]).map(normalizeTarget))];}catch{return {ok:false,status:400,error:'无效的建模目标地址'};}
-    const webTargets=taskWebTargets({modeling_targets:targets,goal,description:input.description});
+    const declaredWebTargets=taskWebTargets({modeling_targets:targets,goal,description:input.description});
+    // Alias-group targets (loopback / docker gateway / configured aliases) are
+    // probed once at intake so web_targets records an address reachable from
+    // the execution environment; the declared address stays in target_aliases.
+    const preflight=await preflightTargets([...targets,...declaredWebTargets],{timeoutMs:Number(process.env.GATYUSHA_TARGET_PREFLIGHT_TIMEOUT_MS)||800});
+    const adjustedTargets=preflight.targets.slice(0,targets.length);
+    const webTargets=[...new Set(preflight.targets.slice(targets.length))];
+    const targetAliases=preflight.adjustments.map(({from,to,host})=>({declared:from,reachable:to,host}));
     const ids=input.llm_profile_ids??(input.llm_profile_id?[input.llm_profile_id]:[]);
     if(!Array.isArray(ids)||ids.some((n,i)=>!Number.isSafeInteger(n)||n<=0||ids.indexOf(n)!==i))return {ok:false,status:400,error:'LLM 配置 id 无效或重复'};
     for(const id of ids)if(!(await db.query('SELECT 1 FROM llm_profiles WHERE id=$1 AND api_key<>\'\'',[id])).rowCount)return {ok:false,status:400,error:`LLM 配置 #${id} 不存在或未设置 API Key`};
@@ -85,8 +93,8 @@ export class TaskService {
     const hb = Math.max(600, Number(input.plan_heartbeat_seconds) || 600);
     let r;try{r = await db.query(
       `WITH e AS (INSERT INTO explorations(goal,description) VALUES($2,$9) RETURNING id),
-        t AS (INSERT INTO tasks (name, goal, category, queued, plan_heartbeat_seconds, deadline_at, llm_profile_id,active_llm_profile_id, agent_key,description,exploration_id,timeout_seconds,queued_at,parent_ref,modeling_targets,network_mode,network_channel_id,network_version,web_targets,freescope,freescope_options,original_request)
-        SELECT $1,$2,$3,$4,$5, NULL, $7,$7, $8,$9,e.id,$6,CASE WHEN $4 THEN now() ELSE NULL END,$13,$15::jsonb,$16,$17,$18,$19::jsonb,$20,$21::jsonb,$22::jsonb FROM e RETURNING *),
+        t AS (INSERT INTO tasks (name, goal, category, queued, plan_heartbeat_seconds, deadline_at, llm_profile_id,active_llm_profile_id, agent_key,description,exploration_id,timeout_seconds,queued_at,parent_ref,modeling_targets,network_mode,network_channel_id,network_version,web_targets,freescope,freescope_options,original_request,target_aliases)
+        SELECT $1,$2,$3,$4,$5, NULL, $7,$7, $8,$9,e.id,$6,CASE WHEN $4 THEN now() ELSE NULL END,$13,$15::jsonb,$16,$17,$18,$19::jsonb,$20,$21::jsonb,$22::jsonb,$23::jsonb FROM e RETURNING *),
        chain AS (INSERT INTO task_llm_profiles(task_id,profile_id,position) SELECT t.id,p.id,p.ordinality-1 FROM t CROSS JOIN unnest($10::bigint[]) WITH ORDINALITY p(id,ordinality) RETURNING task_id)
        ,rules AS (INSERT INTO task_intercept_rules(task_id,scope_kind,value,kind,pattern,note,enabled,action)
        SELECT t.id,r.kind,r.pattern,r.kind,r.pattern,r.note,r.enabled,r.action FROM t CROSS JOIN jsonb_to_recordset($11::jsonb) AS r(kind text,pattern text,note text,enabled boolean,action text) RETURNING id)
@@ -101,7 +109,7 @@ export class TaskService {
         initialTaskName(input), goal, input.category ?? "",
         input.queued ?? false, hb, Number(input.timeout_seconds) || 0,
         ids[0]??null, input.agent_key ?? "",
-        input.description ?? '',ids,JSON.stringify(rules),sourceIDs,input.parent_ref??'',input.seed_first_intent===true,JSON.stringify(targets),network.mode,network.channelId,network.version,JSON.stringify(webTargets),input.freescope??false,JSON.stringify(input.freescope_options??{}),JSON.stringify(originalRequest),
+        input.description ?? '',ids,JSON.stringify(rules),sourceIDs,input.parent_ref??'',input.seed_first_intent===true,JSON.stringify(adjustedTargets),network.mode,network.channelId,network.version,JSON.stringify(webTargets),input.freescope??false,JSON.stringify(input.freescope_options??{}),JSON.stringify(originalRequest),JSON.stringify(targetAliases),
       ],
     );
     }catch(error){if((error as {code?:string}).code==='40001')return {ok:false,status:409,error:'网络配置已更新，请重新选择通道后创建任务'};throw error;}

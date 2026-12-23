@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import type {PoolClient} from 'pg';
 import {isExecutionEvidenceTool} from '../../storage/tool-receipt.ts';
+import {hostsEquivalent} from './host-aliases.ts';
 
 type Row=Record<string,any>;
 export function receiptExecutionComplete(result:unknown,params:Row={}):boolean{
@@ -21,10 +22,25 @@ export function receiptTargetsAsset(params:unknown,asset:Row):boolean{
  const serialized=JSON.stringify(params??{});
  const candidates=(asset.url?[asset.url]:[asset.domain,asset.ip,asset.root_domain,asset.app_name]).filter((v):v is string=>typeof v==='string'&&v.length>0);
  // A locator must be an actual argument/command token, not a coincidental id.
- return candidates.some(locator=>{
+ const exact=candidates.some(locator=>{
   const escaped=locator.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
   return new RegExp('(?<![A-Za-z0-9_.-])'+escaped+'(?![A-Za-z0-9_./:%-])').test(serialized);
  });
+ if(exact)return true;
+ // Alias-aware: the same target host may be reached through a loopback or
+ // gateway alias, so a receipt for 172.18.0.1 still counts for 127.0.0.1.
+ const urls:URL[]=[];
+ for(const match of serialized.matchAll(/https?:\/\/[^\s"'`<>\\]+/g)){try{urls.push(new URL(match[0]));}catch{/* ignore malformed */}}
+ if(!urls.length)return false;
+ if(typeof asset.url==='string'&&asset.url){
+  let scope:URL;try{scope=new URL(asset.url);}catch{scope=undefined as unknown as URL;}
+  if(!scope||!['http:','https:'].includes(scope.protocol))return false;
+  const prefix=scope.pathname.endsWith('/')?scope.pathname:scope.pathname+'/';
+  return urls.some(url=>url.protocol===scope.protocol&&url.port===scope.port&&hostsEquivalent(url.hostname,scope.hostname)
+    &&(url.pathname===scope.pathname||url.pathname.startsWith(prefix))&&(!scope.search||url.search===scope.search));
+ }
+ const hostLocator=[asset.domain,asset.ip,asset.root_domain].find((value):value is string=>typeof value==='string'&&value.length>0);
+ return !!hostLocator&&urls.some(url=>hostsEquivalent(url.hostname,hostLocator));
 }
 /** Called in the fact transaction. Evidence with no execution reference remains
  * a useful observation, but cannot silently turn an inventory entry into tested. */

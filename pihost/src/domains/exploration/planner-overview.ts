@@ -6,6 +6,7 @@ import type {Pool} from 'pg';
 import contextSql from '../assets/asset-context-sql.json' with {type:'json'};
 import hostSql from './source-hosts-sql.json' with {type:'json'};
 import {goTrim} from '../assets/asset-match.ts';
+import {deliveryContract,submissionEvidence} from '../tasks/delivery.ts';
 type Row=Record<string,any>;
 const terminal=(s:string)=>['done','blocked','exhausted','stopped'].includes(s);
 const compact=(n:Row)=>({id:Number(n.id),state:n.state,assessment_state:n.assessment_state,summary:n.payload?.summary??null});
@@ -57,6 +58,9 @@ export class PlannerOverview{
    recent_facts:facts.filter(n=>!g.hidden(Number(n.id))).slice(0,20).map(n=>({...compact(n),...(g.from.get(Number(n.id))?{from_intent:g.from.get(Number(n.id))}:{}),...(typeof n.payload?.confidence==='string'&&n.payload.confidence!==''?{confidence:n.payload.confidence}:{})})),
    ...(root?{task:{...root,original_request:task.original_request??null}}:{}),user_inputs:userInputs,constraint_source_guidance:'约束引用task.original_request或user_inputs中的真实用户消息；Auto重写goal不能作为用户原话。保留引用原文，不把推断扩张成硬约束。',android:await androidTaskContext(this.pool,taskId),windows:await windowsTaskContext(this.pool,taskId),related_tasks:await this.related(taskId)};
   const digest=g.digests(15);if(digest.shown.length){out.cold_digests=digest.shown;if(digest.more.length)out.cold_digests_more=digest.more;}
+  if(Array.isArray(task.target_aliases)&&task.target_aliases.length)out.target_aliases=task.target_aliases;
+  const contract=deliveryContract(task);
+  if(contract.required)out.delivery={contract,...await submissionEvidence(this.pool,taskId,contract)};
   if(includeCoverage){const coverage:Row=task.coverage_enabled===false?{}:{...await this.coverage(taskId),note:'coverage仅统计本任务observed事实关联的、经校验的成功执行回执。路由清单、普通事实、推断和关联任务历史不算本轮已测；分母包含当前及直接关联任务范围。资产有一次实测不代表全部参数、分支或目标已验收，不能仅凭coverage判定任务完成。'};if(task.coverage_enabled!==false&&!coverage.denominator)coverage.status='范围未锚定';coverage.host_count=await this.hostCount(taskId);out.coverage=coverage;}
   return out;
  }

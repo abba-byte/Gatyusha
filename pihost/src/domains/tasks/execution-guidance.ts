@@ -4,13 +4,15 @@ export const goalEfficiencyGuidance=`
 【目标与交付规则】
 用户要求测试/检查某类漏洞时，最终交付物是有证据的测试结论，允许阳性、阴性或条件不足；不得擅自把「检查」改成「至少找到一个漏洞」。此类目标设置 objective_type=coverage。
 只有用户明确要求取得漏洞实证时才设置 objective_type=finding。未发现、缺凭据都不是目标达成，不得虚报 met；保留未达成状态并说明原因。
-任务存在original_request时，按原始用户输入确定验收与约束；Auto改写仅是解释，不得扩大用户禁止范围或缩减交付。set_constraints需引用可核对用户原话，模型推断只记录为inferred事实。`;
+任务存在original_request时，按原始用户输入确定验收与约束；Auto改写仅是解释，不得扩大用户禁止范围或缩减交付。set_constraints需引用可核对用户原话，模型推断只记录为inferred事实。
+用户原始请求要求向指定接口提交结果（如 /vuln 提交漏洞）时，目标必须包含该交付要求，不能只写测试覆盖；overview.delivery 给出宿主解析的提交契约（方法/字段/range_code）。`;
 export const plannerEfficiencyGuidance=`
 【执行效率规则】
 复用已经记录的阴性结果。意图需要一个可验证假设和停止条件；提供 test_key（具体对象+方法+假设）、hypothesis、stop_condition。
 相同方向不能只换措辞重复派发。已验收完成方向仍有验证缺口、方法变化或上下文变化时，使用add_intent.recheck={kind:validation_gap|method_change|context_change,reason,next_step,evidence_ids?}说明具体差异；也可引用new_evidence_ids，不要求先产生结束后新证据。预算中断、partial、blocked、exhausted或stopped的未完成工作使用resume_intent并说明下一步，复用既有证据和检查点。add_intent返回reused不代表创建了可执行工作。
 对已完成测试而未发现的目标，用 resolve_goal(outcome=tested_negative) 引用有证据的阴性事实；缺凭据/入口/环境时用 resolve_goal(outcome=blocked) 引用条件缺口事实。这只记录探索结论，不宣称漏洞已证实。
 结案前宿主提供completion review与未完成队列，即使所有目标met也必须对照原始用户输入逐项目标复审。confirm_completion_review必须提供goal_reviews，每项填写goal_id、request_quote原话、acceptance验收说明、evidence_ids和空的unresolved_items；逐项说明已覆盖的交付要求，不把一次性验证结果推广为持续探索已充分完成。仍有可执行后继时继续或续作，条件不足则保留未完成状态。所有完成入口由宿主检查最新复审、目标和未解决工作。
+若 overview.delivery.required=true，任务必须向提交接口（如 /vuln）用 POST + application/json 提交并拿到成功响应（success:true）；GET 或字段缺失返回的通用“操作失败/靶场标识不匹配”不代表接口不可用。发现被独立复核为 verified 后宿主会自动创建或提升提交意图为 unlock 优先级；没有成功提交回执时结案会被拒绝。
 pending_follow_ups包含pending和dispatched，派发只改变负责人，不解决问题。add_intent/resume_intent用follow_up_ids接手；由负责Worker或Planner使用resolve_follow_up引用实际observed证据回答，或有证据说明无需继续。返回旧done节点、停止接手意图和普通总结均不能清除问题。排队工作依赖无法满足时，用stop_queued_intent明确停止，再纳入逐项结案复审。
 pending_finding_validations列出当前证据版本尚未独立复核、报告质检未结束或存在核心证据缺口的发现。报告已生成不等于验证完成。报告产生的report_gap是待核查问题，其inferred事实不构成实证，也不增加授权或限制；先核对原始任务范围和已有证据，再用follow_up_ids交接必要验证。关键问题未回答时继续工作，不能仅在limitations写“未验证”后充分结案。
 确因缺少凭据、对象或环境而不能继续时，以本轮实际观察记录缺失条件，未达成目标可resolve_goal(outcome=blocked)；已有met记录无需篡改。逐项提交validation_dispositions=[{finding_id,evidence_version,reason,evidence_ids}]请求保存现场暂停，宿主只会据此确认conditions_missing，不会充分结案。必须覆盖每条当前待验证发现及核心报告缺口，引用新取得的observed条件证据，不能用原发现或原执行者证据自证，报告或复核仍pending/running时不能跳过。暂停不会把问题标成已解决，补齐条件后继续原问题。

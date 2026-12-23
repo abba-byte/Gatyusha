@@ -3,6 +3,7 @@ import type {Pool,PoolClient} from 'pg';
 import {isIP} from 'node:net';
 import {getDomain} from 'tldts';
 import statements from './asset-upsert-sql.json' with {type:'json'};
+import {canonicalHost,normalizeHostname} from './host-aliases.ts';
 export interface SourceAssetInput {
   type:string;domain?:string;icp?:string;ip?:string;service_ip?:string;
   bound_domains?:string[];open_ports?:{port:number;service?:string}[];
@@ -27,7 +28,18 @@ export function normalizeAssetURL(raw:string):string{
   const auth=match[2]!,at=auth.lastIndexOf('@'),authority=at<0?auth.toLowerCase():auth.slice(0,at+1)+auth.slice(at+1).toLowerCase();
   const suffix=match[3]==='/'?'':match[3];return `${match[1]!.toLowerCase()}://${authority}${suffix}`;
 }
-function parseURL(raw:string){try{const url=new URL(raw);return {domain:url.hostname.replace(/^\[|\]$/g,'').toLowerCase(),port:Number(url.port)||(url.protocol==='https:'?443:url.protocol==='http:'?80:0),service:url.protocol.slice(0,-1).toUpperCase()};}catch{return {domain:'',port:0,service:''};}}
+function parseURL(raw:string){try{const url=new URL(raw);return {domain:canonicalHost(url.hostname.replace(/^\[|\]$/g,'').toLowerCase()),port:Number(url.port)||(url.protocol==='https:'?443:url.protocol==='http:'?80:0),service:url.protocol.slice(0,-1).toUpperCase()};}catch{return {domain:'',port:0,service:''};}}
+/** Loopback/gateway aliases denote one asset: canonicalize the host so a
+ * receipt from 172.18.0.1 does not create a second asset next to 127.0.0.1. */
+export function canonicalAssetURL(raw:string):string{
+  const normalized=normalizeAssetURL(raw);
+  let url:URL;try{url=new URL(normalized);}catch{return normalized;}
+  const host=normalizeHostname(url.hostname),canonical=canonicalHost(host);
+  if(canonical===host)return normalized;
+  url.hostname=canonical.includes(':')?`[${canonical}]`:canonical;
+  return normalizeAssetURL(url.href);
+}
+const canonicalIp=(value:string)=>value&&isIP(value)?canonicalHost(value):value;
 function requireValue(value:unknown,error:string){if(value===undefined||value===null||value==='')throw new Error(error);}
 
 export class SourceAssetWrites {
@@ -81,7 +93,7 @@ export class SourceAssetWrites {
         args=[domain,nullString(input.icp),await this.company(tx,domain,'',input.icp??''),taskIds];break;
       }
       case 'ip':{
-        requireValue(ip,'ip is required');sql=statements.UpsertIP[0]!;
+        requireValue(ip,'ip is required');ip=canonicalIp(ip);sql=statements.UpsertIP[0]!;
         args=[ip,await this.network(tx,ip),input.bound_domains??[],arrayJson((input.open_ports??[]).map(p=>({port:p.port,service:p.service??''}))),await this.company(tx,'',ip,''),taskIds];break;
       }
       case 'subdomain':{
@@ -99,17 +111,18 @@ export class SourceAssetWrites {
         else {sql=statements.UpsertApp[1]!;args=[input.app_name,nullString(input.category),nullString(input.description),nullString(input.app_icp),company,source,taskIds];}break;
       }
       case 'service':{
-        if(input.url){const url=normalizeAssetURL(input.url),parsed=parseURL(url);domain=parsed.domain;root=rootDomain(domain);ip=input.service_ip||ip;if(ip&&!isIP(ip))throw new Error('invalid asset ip');sql=statements.UpsertHTTPService[0]!;
+        if(input.url){const url=canonicalAssetURL(input.url),parsed=parseURL(url);domain=parsed.domain;root=rootDomain(domain);ip=canonicalIp(input.service_ip||ip);if(ip&&!isIP(ip))throw new Error('invalid asset ip');sql=statements.UpsertHTTPService[0]!;
           args=[url,parsed.service,nullString(domain),nullString(ip),parsed.port||null,root,await this.network(tx,ip),nullString(input.favicon_mmh3),input.technologies??[],input.status_code??null,input.content_length??null,nullString(input.page_title),arrayJson(input.auth),await this.company(tx,root,ip,''),taskIds];
           post=async()=>{await this.host(tx,domain,root,input);if(ip)await this.write(tx,{type:'ip',ip,bound_domains:domain?[domain]:[],open_ports:parsed.port?[{port:parsed.port,service:parsed.service}]:[],task_id:input.task_id});};
         }else{
-          if(!domain&&!ip)throw new Error('domain or ip is required');requireValue(input.port,'port is required');requireValue(input.service_name,'service_name is required');const service=input.service_name!.trim().toLowerCase();
+          domain=domainKey(domain);if(domain)domain=canonicalHost(domain);
+          if(!domain&&!ip)throw new Error('domain or ip is required');requireValue(input.port,'port is required');requireValue(input.service_name,'service_name is required');const service=input.service_name!.trim().toLowerCase();ip=canonicalIp(ip);
           sql=statements.UpsertOtherService[0]!;args=[service,nullString(domain),nullString(ip),input.port,nullString(root),await this.network(tx,ip),arrayJson(input.auth),await this.company(tx,root,ip,''),taskIds];
           post=async()=>{if(ip)await this.write(tx,{type:'ip',ip,bound_domains:domain?[domain]:[],open_ports:[{port:input.port!,service}],task_id:input.task_id});await this.host(tx,domain,root,input);};
         }break;
       }
       case 'endpoint':{
-        requireValue(input.url,'url is required');requireValue(input.method,'method is required');const url=normalizeAssetURL(input.url!),parsed=parseURL(url);domain=parsed.domain;root=rootDomain(domain);ip=input.service_ip||ip;
+        requireValue(input.url,'url is required');requireValue(input.method,'method is required');const url=canonicalAssetURL(input.url!),parsed=parseURL(url);domain=parsed.domain;root=rootDomain(domain);ip=canonicalIp(input.service_ip||ip);
         if(ip&&!isIP(ip))throw new Error('invalid asset ip');
         sql=statements.UpsertEndpoint[0]!;args=[url,input.method!.toUpperCase(),nullString(domain),nullString(ip),parsed.port||null,nullString(root),arrayJson(input.params),await this.company(tx,root,ip,''),taskIds,await this.network(tx,ip)];
         post=async()=>{await this.host(tx,domain,root,input);if(ip)await this.write(tx,{type:'ip',ip,task_id:input.task_id});};break;

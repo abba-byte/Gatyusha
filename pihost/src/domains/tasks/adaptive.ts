@@ -3,6 +3,7 @@ import type {Pool,PoolClient} from 'pg';
 import {registerTool,type ToolContext} from '../tools/gate.ts';
 import {requireVerificationEvidence} from '../findings/verification-evidence.ts';
 import {submitWorkerResult} from './worker-completion.ts';
+import {deliveryContract,ensureSubmissionIntent} from './delivery.ts';
 export const ADAPTIVE_TOOLS=['orchestration_state','publish_capability','invalidate_capability','record_assertion','resolve_conflict','correct_fact','verification_context','submit_finding_verification','finish_intent'];
 const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const ids=(v:unknown)=>[...new Set((Array.isArray(v)?v:[]).map(Number))].filter(n=>Number.isSafeInteger(n)&&n>0);
@@ -150,6 +151,9 @@ export class AdaptiveOrchestration{
    await c.query('UPDATE finding_verifications SET state=$2,summary=$3,proof_ids=$4,evidence_roles=$5,evidence_receipts=$6::jsonb,finished_at=now() WHERE id=$1',[row.id,verdict,summary,JSON.stringify(proof),JSON.stringify(roles),JSON.stringify(receipts)]);
    await c.query('UPDATE findings SET verification_status=$2 WHERE id=$1',[row.finding_id,verdict]);
    await this.event(c,Number(t.id),'finding_verification_completed',{finding_id:Number(row.finding_id),verdict,review_intent_id:ctx.intentId,proof_ids:proof,evidence_receipt_ids:receipts.map(receipt=>Number(receipt.id))});
+   // A verified finding unlocks the task's delivery/submission requirement:
+   // create or promote the submission intent so it is not starved behind open work.
+   if(verdict==='verified')await ensureSubmissionIntent(c,t,deliveryContract(t));
    return {saved:true,verdict,note:'原始漏洞、原始证据及人工处置状态保留；复核状态与报告整理状态分开。'};
   });
  }

@@ -11,6 +11,7 @@ import {ScoutPool} from '../swarm/scout-pool.ts';
 import {rosterFromPlan} from '../swarm/population.ts';
 import {ExperienceService,EXPERIENCE_TOOLS,EXPERIENCE_WORKER_GUIDANCE,EXPERIENCE_PLANNER_GUIDANCE} from './experience.ts';
 import {executionConstraints,readTaskPolicy,taskPolicyFromRow} from './freescope.ts';
+import {deliveryContract,deliveryGuidance} from './delivery.ts';
 import {readEfficiencyOptions} from './efficiency-settings.ts';
 
 import {taskActions} from './action-pause.ts';
@@ -1119,6 +1120,7 @@ export class TaskEngine {
         plannerRecoveryPrompt(plan),
         plannerFrame.text,
         '原始用户输入决定交付范围；不得自行增加硬约束或把局部观察改成最终验收。',
+        '任务目标中的地址可能因执行环境不同不可达：overview.target_aliases 给出任务受理时探测到的可达等价地址（declared→reachable），规划 surface/validation_contract 时使用 reachable 地址；overview.delivery 给出交付提交契约，required=true 时结案前必须有成功的 POST 提交回执（GET 返回的通用“操作失败”不代表接口不可用）。',
         'context_catalogue保留历史、未关联和当前有效性不同的全部事实，按next_after分页可遍历完整目录；read_context_fact读取当前原文和关系。目录索引、摘要和节选不是完整证据；新增事实不替代历史交叉复查。global_recheck=true时按索引分批重新审视全目录及旧结论的前提。轮转位置仅记录材料交付，不代表假设验证、处置或任务完成。',
         '同一上下文中已读且版本未变的内容可用条件读取；需要原文时用force_full。相关节点可用read_nodes批量读取。新会话或压缩后不能假定旧全文仍在。',
         'required=true时必须逐项核对未完成工作及最新证据：仍可推进则用resume_intent接续或add_intent提交不同方向；确无可执行后继才用本轮token调用confirm_completion_review并逐项说明处置理由。不得把模型本轮正常结束当作复审通过。required=false时不调用确认。待验证假设无论是否已展开详情，仍须实际派发、执行并通过原验收；材料读取不算验收。',
@@ -1171,7 +1173,7 @@ export class TaskEngine {
       h=await createHostedSession(this.pool,this.config,{kind:'planner',businessId:ctx.businessId,cwd:taskWorkDir(this.config,run.taskId),systemPrompt:spec.systemPrompt+WINDOWS_PLANNER_GUIDANCE+ANDROID_PLANNER_GUIDANCE+artifactSpec(taskWorkDir(this.config,run.taskId))+goalEfficiencyGuidance+continuousGuidance(task),...await this.profile(task,spec),customTools:await this.augmentedTools([...GRAPH_TOOLS.goals,'android_capabilities','windows_capabilities'],ctx,await this.gateOptions()),freshContext:true,activity:{taskId:run.taskId,worker:"planner"}});
       run.sessions.add(h);if(!(await this.admitted(run,generation)))return;
       const originalRequest=(await this.pool.query('SELECT original_request FROM tasks WHERE id=$1',[run.taskId])).rows[0]?.original_request;
-      await h.session.prompt(`任务目标：\n${task.goal}\n用户原始输入：\n${JSON.stringify(originalRequest??{kind:'legacy',text:task.goal})}\n以用户原始输入核对最终交付物，不把Auto改写中自行添加的停止条件升级为用户要求。\n${(await readTaskPolicy(this.pool,run.taskId)).freescope?'Freescope：不提取操作约束，直接用 set_goals 提交可核验的高影响目标。':'使用 set_constraints 只摘录用户明确的操作约束，source.kind=user，source.reference=task.original_request，source.quote与text保持原话；旧任务没有原始输入时可引用task.goal。再用 set_goals 提交最终可核验目标。'}`);await h.flushEvents();if(h.modelFailure)throw new Error(h.modelFailure);
+      await h.session.prompt(`任务目标：\n${task.goal}\n用户原始输入：\n${JSON.stringify(originalRequest??{kind:'legacy',text:task.goal})}\n以用户原始输入核对最终交付物，不把Auto改写中自行添加的停止条件升级为用户要求。\n${(await readTaskPolicy(this.pool,run.taskId)).freescope?'Freescope：不提取操作约束，直接用 set_goals 提交可核验的高影响目标。':'使用 set_constraints 只摘录用户明确的操作约束，source.kind=user，source.reference=task.original_request，source.quote与text保持原话；旧任务没有原始输入时可引用task.goal。再用 set_goals 提交最终可核验目标。'}${deliveryGuidance(deliveryContract(task))}`);await h.flushEvents();if(h.modelFailure)throw new Error(h.modelFailure);
     }catch(e){if(await this.admitted(run,generation))await this.emit(run.taskId,'goals_error',{error:String(e)});}
     finally{if(h){await h.dispose();run.sessions.delete(h);this.releaseIdleSlot(run);}}
     if(!(await this.admitted(run,generation)))return;
@@ -1262,7 +1264,9 @@ export class TaskEngine {
       const producerProfile=await this.profile(task,spec);
       const producerModel=[producerProfile.provider,producerProfile.modelId].filter(Boolean).join('/');
       if(producerModel)await control(()=>this.pool.query('UPDATE exploration_nodes SET producer_model=$2 WHERE id=$1 AND task_id=$3',[intentId,producerModel,run.taskId]));
-      h = await createHostedSession(this.pool, this.config, {kind:'worker', businessId:`task-${run.taskId}-intent-${intentId}`,cwd:taskWorkDir(this.config,run.taskId,intentId),systemPrompt:spec.systemPrompt+explorationAutonomyGuidance+ADAPTIVE_WORKER_GUIDANCE+REASONING_WORKER_GUIDANCE+EXPERIENCE_WORKER_GUIDANCE+WINDOWS_GUIDANCE+ANDROID_GUIDANCE+BROWSER_GUIDANCE+(await extensionAvailable('fingerprints',run.taskId)?FINGERPRINT_GUIDANCE:'')+(await extensionAvailable('pocs',run.taskId)?POC_GUIDANCE:'')+MODELING_GUIDANCE+continuousGuidance(task)+artifactSpec(taskWorkDir(this.config,run.taskId,intentId),true)+TRAFFIC_GUIDANCE+reverseWorkerGuidance+'\n用提供的工具完成任务，真实观察用 record_fact 写回探索图；漏洞用 report_finding 登记。\n业务模型目录：'+JSON.stringify(await this.modeling.catalog(run.taskId))+'\n操作约束：'+JSON.stringify(constraints),...producerProfile,customTools:await this.workerTools(run,intentId,generation,signal,workerName),activity:{taskId:run.taskId,nodeId:intentId,worker:workerName}});
+      const deliveryNote=deliveryGuidance(deliveryContract(task));
+      const aliasNote=Array.isArray(task?.target_aliases)&&task.target_aliases.length?`\n【可达目标别名】${JSON.stringify(task.target_aliases)}；声明的目标地址从当前执行环境不可达时改用 reachable 地址（主机别名匹配已启用，回执按可达地址记录即可）。`:'';
+      h = await createHostedSession(this.pool, this.config, {kind:'worker', businessId:`task-${run.taskId}-intent-${intentId}`,cwd:taskWorkDir(this.config,run.taskId,intentId),systemPrompt:spec.systemPrompt+explorationAutonomyGuidance+ADAPTIVE_WORKER_GUIDANCE+REASONING_WORKER_GUIDANCE+EXPERIENCE_WORKER_GUIDANCE+WINDOWS_GUIDANCE+ANDROID_GUIDANCE+BROWSER_GUIDANCE+(await extensionAvailable('fingerprints',run.taskId)?FINGERPRINT_GUIDANCE:'')+(await extensionAvailable('pocs',run.taskId)?POC_GUIDANCE:'')+MODELING_GUIDANCE+continuousGuidance(task)+artifactSpec(taskWorkDir(this.config,run.taskId,intentId),true)+TRAFFIC_GUIDANCE+reverseWorkerGuidance+deliveryNote+aliasNote+'\n用提供的工具完成任务，真实观察用 record_fact 写回探索图；漏洞用 report_finding 登记。\n业务模型目录：'+JSON.stringify(await this.modeling.catalog(run.taskId))+'\n操作约束：'+JSON.stringify(constraints),...producerProfile,customTools:await this.workerTools(run,intentId,generation,signal,workerName),activity:{taskId:run.taskId,nodeId:intentId,worker:workerName}});
       run.sessions.add(h);
       work.session=h;
       if (signal.aborted||!(await this.admitted(run, generation))) return;

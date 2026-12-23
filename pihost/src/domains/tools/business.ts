@@ -19,6 +19,7 @@ import type {EvidenceStore} from '../findings/evidence.ts';
 import {registerEvidenceTools} from '../findings/evidence-tools.ts';
 import type {ModelingService} from '../modeling/service.ts';
 import {MODELING_HTTP_TIMEOUT_MS} from '../modeling/execution.ts';
+import {aliasReachabilityHint,checkTargetReachability,reachabilityMessage} from '../tasks/target-preflight.ts';
 
 export interface BusinessToolDeps {
   trafficFlow?:import('../traffic/flow.ts').TrafficFlow;
@@ -72,8 +73,18 @@ export function registerBusinessTools(deps: BusinessToolDeps): void {
       let route:import('../traffic/network.ts').TargetRoute|undefined;
       if(proxy){if(!deps.reverseProxies)throw new Error('逆向代理管理器不可用');route=await deps.reverseProxies.authorize(ctx.taskId,proxy,url,method);}
       if(checkId){if(!deps.trafficFlow)throw new Error('检查登记不可用');await deps.trafficFlow.request(ctx,checkId,url,method,headers,route?.reverseProxyId);}
-      const resp=await targetRequest(url,method,method==='GET'||method==='HEAD'?undefined:String(p.body??''),
-        ctx.signal?AbortSignal.any([ctx.signal,AbortSignal.timeout(ctx.agentKey==='modeler'?MODELING_HTTP_TIMEOUT_MS:20_000)]):AbortSignal.timeout(ctx.agentKey==='modeler'?MODELING_HTTP_TIMEOUT_MS:20_000),proxy||undefined,{taskId:ctx.taskId,intentId:ctx.intentId,checkId,proxyId:route?.reverseProxyId,browserEnvironmentId:browserIdentity?.environment_id},headers,route);
+      let resp;
+      try{
+        resp=await targetRequest(url,method,method==='GET'||method==='HEAD'?undefined:String(p.body??''),
+          ctx.signal?AbortSignal.any([ctx.signal,AbortSignal.timeout(ctx.agentKey==='modeler'?MODELING_HTTP_TIMEOUT_MS:20_000)]):AbortSignal.timeout(ctx.agentKey==='modeler'?MODELING_HTTP_TIMEOUT_MS:20_000),proxy||undefined,{taskId:ctx.taskId,intentId:ctx.intentId,checkId,proxyId:route?.reverseProxyId,browserEnvironmentId:browserIdentity?.environment_id},headers,route);
+      }catch(error){
+        // A container-local 127.0.0.1 is not the host target. Probe same-host
+        // aliases and surface the reachable equivalent in the error message.
+        const message=String((error as Error)?.message??error);
+        const probe=await checkTargetReachability(url,{timeoutMs:500}).catch(()=>null);
+        const hint=probe?reachabilityMessage(probe):'';
+        throw new Error(hint?`${message}；${hint}`:message);
+      }
       if(browserSession?.acceptResponse)await browserSession.acceptResponse(resp.headers);
       if(checkId&&resp.capture_id)await deps.trafficFlow!.attach(checkId,resp.capture_id);
       if(deps.fingerprints&&ctx.taskId)await deps.fingerprints.observeHTTP({taskId:ctx.taskId,intentId:ctx.intentId,businessId:ctx.businessId,signal:ctx.signal,canExecute:ctx.canExecute},{url,method,status:resp.status,headers:resp.headers,body:resp.body,bytes:resp.bytes}).catch(e=>console.warn('[fingerprints] capture:',String(e)));
@@ -91,11 +102,16 @@ export function registerBusinessTools(deps: BusinessToolDeps): void {
           : '';
       const binaryNote = binary ? { binary: true, bytes: resp.bytes.length,
         note: `响应是二进制（${contentType || '未声明类型'}，${resp.bytes.length} 字节），未返回正文；需要落盘请用 download_file。` } : {};
+      // 502/503/504 on a loopback/gateway alias usually means the request went
+      // through a proxy that cannot reach the target; report reachable aliases.
+      const gatewayFailure=[502,503,504,520,521,522,523,524].includes(resp.status);
+      const reachability=gatewayFailure?await aliasReachabilityHint(url).catch(()=>null):null;
       return { ...(browserIdentity?{browser_auth:browserIdentity}:{}),request_id: resp.request_id, capture_id: resp.capture_id, wire_capture_id: resp.wire_capture_id,
         status: resp.status, headers: resp.headers, body: bodyText,
         ...(resp.truncated ? {truncated: true, received_bytes: resp.bytes.length} : {}),
         ...(resp.decode_error ? {decode_error: resp.decode_error} : {}),
         ...(truncationNote ? {note: truncationNote} : {}), ...binaryNote,
+        ...(reachability?{reachability:{status:resp.status,...reachability,note:'当前地址返回网关/上游错误；这是可达性提示，不代表目标接口不可用。'}}:{}),
         ...(deps.fingerprints&&ctx.taskId?{fingerprints:await deps.fingerprints.receipt(ctx.taskId,url).catch(()=>({state:'unavailable'}))}:{}) };
     },
   });
