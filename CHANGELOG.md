@@ -1,5 +1,10 @@
 # 更新日志
 
+## 2026.12.16 — 2026-12-23
+
+- **删除任务的建模事件不再残留**：`cleanupTaskRows` 除 `task`/conversation 事件范围外，同时按 `business_kind='modeling' AND business_id=任务ID` 清理建模任务自身的事件账本；`cleanupOrphanModelingData` 回收孤儿建模子任务时同样适用。此前删除建模任务后，`modeling_created`/`modeling_linked`/`modeling_failed` 等事件会留在 `business_events` 中。
+- **测试**：`tests/task-delete-cleanup.test.ts` 增加建模事件的删除与存活任务保留断言。
+
 ## 2026.12.15 — 2026-12-23
 
 - **删除任务的“同时清理关联数据”真正生效**：此前 `DELETE /api/tasks/:id` 只校验并使用 `delete_findings`，返回体里 `assets_deleted`/`assets_detached`/`traffic_deleted`/`files_deleted`/`llm_records_deleted` 全是写死的 0；仅在演示用的 mock 处理器里实现过。现在 5 个开关全部校验并实现，返回真实计数，清理失败时通过 `cleanup_warning` 明确提示。

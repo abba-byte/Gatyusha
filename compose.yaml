@@ -1,7 +1,7 @@
 name: gatyusha
 services:
   gatyusha:
-    image: ${GATYUSHA_IMAGE:-gatyusha:2026.12.15}
+    image: ${GATYUSHA_IMAGE:-gatyusha:2026.12.16}
     build:
       context: .
       target: core

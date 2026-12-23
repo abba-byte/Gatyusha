@@ -23,7 +23,7 @@ test('task deletion cleanup removes orphan ledger/usage/session rows and detache
   const shared=Number((await q("INSERT INTO assets(type,domain,url,task_ids) VALUES('endpoint','shared.test','http://shared.test/api',$1::bigint[]) RETURNING id",[`{${task},${other}}`])).rows[0].id);
   await q('INSERT INTO task_assets(task_id,asset_id,rel) VALUES($1,$2,\'observed\')',[task,exclusive]);
   // Ledger, usage, tool calls, session map, traffic and llm records.
-  await q("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('task',$1,'message_update','{}'::jsonb),('worker',$2,'message_update','{}'::jsonb),('worker',$3,'message_update','{}'::jsonb)",[String(task),sid,oid]);
+  await q("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('task',$1,'message_update','{}'::jsonb),('worker',$2,'message_update','{}'::jsonb),('worker',$3,'message_update','{}'::jsonb),('modeling',$1,'modeling_created','{}'::jsonb),('modeling',$4,'modeling_created','{}'::jsonb)",[String(task),sid,oid,String(other)]);
   await q("INSERT INTO llm_usage(business_kind,business_id,task_id) VALUES('task',$1,$2),('task',$3,$4)",[String(task),task,String(other),other]);
   await q("INSERT INTO tool_usage(task_id,tool_key) VALUES($1,'http_request'),($2,'http_request')",[task,other]);
   await q("INSERT INTO tool_calls(business_kind,business_id,tool_key,params,result,is_error,execution_ms,preflight_ms,ts,finished_at) VALUES('worker',$1,'http_request','{}'::jsonb,'{}'::jsonb,false,0,0,now(),now()),('worker',$2,'http_request','{}'::jsonb,'{}'::jsonb,false,0,0,now(),now())",[sid,oid]);
@@ -46,6 +46,7 @@ test('task deletion cleanup removes orphan ledger/usage/session rows and detache
   const child=Number((await q("INSERT INTO tasks(name,goal,status,kind) VALUES('modeling child','fixture','failed','modeling') RETURNING id")).rows[0].id);
   await q('INSERT INTO task_business_models(task_id,system_id,modeling_task_id) VALUES($1,$2,$3)',[task,system,child]);
   await q("INSERT INTO business_model_runs(task_id,system_id,scope_key,execution_key,trigger_kind,document) VALUES($1,$2,'fixture','fixture','initial','{}'::jsonb)",[child,system]);
+  await q("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('modeling',$1,'modeling_failed','{}'::jsonb)",[String(child)]);
 
   const hosts=await taskAssetHosts(pool,task);
   assert.deepEqual(hosts.all.sort(),['shared.test','victim.test']);
@@ -66,7 +67,7 @@ test('task deletion cleanup removes orphan ledger/usage/session rows and detache
   assert.equal(await n('SELECT count(*) FROM assets'),1,'shared asset survives');
   assert.deepEqual((await q('SELECT task_ids FROM assets WHERE id=$1',[shared])).rows[0].task_ids.map(Number),[other],'shared asset is detached from the deleted task');
   assert.equal(await n('SELECT count(*) FROM task_assets'),0);
-  assert.equal(await n('SELECT count(*) FROM business_events'),1,'survivor event retained');
+  assert.equal(await n('SELECT count(*) FROM business_events'),3,'survivor events and not-yet-reclaimed child modeling event retained');
   assert.equal(await n('SELECT count(*) FROM llm_usage'),1,'survivor usage retained');
   assert.equal(await n('SELECT count(*) FROM tool_usage'),1,'survivor tool usage retained');
   assert.equal(await n('SELECT count(*) FROM tool_calls'),1,'survivor tool call retained');
@@ -86,6 +87,7 @@ test('task deletion cleanup removes orphan ledger/usage/session rows and detache
   assert.equal(await n('SELECT count(*) FROM business_model_versions'),0);
   assert.equal(await n('SELECT count(*) FROM business_systems'),0);
   assert.equal(await n('SELECT count(*) FROM pi_activity_capture'),0);
+  assert.equal(await n('SELECT count(*) FROM business_events'),2,'modeling events of deleted and reclaimed tasks are gone');
   assert.equal(await n('SELECT count(*) FROM tasks'),1,'surviving task is untouched');
  }finally{
   if(pool)await pool.end();

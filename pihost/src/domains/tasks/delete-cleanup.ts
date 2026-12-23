@@ -51,6 +51,8 @@ export async function cleanupTaskRows(
   // Scope must be computed before the bound conversations are deleted.
   const scope = await taskEventScope(client, sid), where = bare(scope.sql), v = scope.values;
   await client.query(`DELETE FROM business_events e WHERE ${scope.sql}`, v);
+  // Modeling child tasks write their ledger under business_kind='modeling', outside taskEventScope.
+  await client.query("DELETE FROM business_events WHERE business_kind='modeling' AND business_id=$1", [sid]);
   for (const table of ['llm_usage', 'tool_calls', 'skill_usage', 'pi_session_map'])
     await client.query(`DELETE FROM ${table} WHERE ${where}`, v);
   await client.query('DELETE FROM llm_usage WHERE task_id::text=$1 OR exploration_id::text=$2', [sid, eid]);
