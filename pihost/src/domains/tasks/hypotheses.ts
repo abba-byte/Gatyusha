@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import type {Pool,PoolClient} from 'pg';
 import {isExecutionEvidenceTool} from '../../storage/tool-receipt.ts';
 import {receiptExecutionComplete} from '../assets/test-evidence.ts';
-import {matchesSurface,terminalFailure} from './evidence-receipts.ts';
+import {matchesSurfaceOrOrigin,terminalFailure} from './evidence-receipts.ts';
 
 type DB=Pick<Pool,'query'>;
 type Row=Record<string,any>;
@@ -14,7 +14,8 @@ export interface HypothesisInput {
 export interface HypothesisResultInput {
  hypothesis_id:number;revision:number;verdict:'confirmed'|'not_reproduced'|'blocked';summary:string;
  baseline_id?:number;proof_id?:number;control_id?:number;
- /** For completed validation, exactly three receipts in baseline/proof/control order. */
+ /** For completed validation, 1-3 receipts in execution order; three facts are
+  * still required as baseline/proof/control (one receipt may back several). */
  execution_ids:number[];blocker_evidence_ids?:number[];
 }
 export interface HypothesisRecord {
@@ -134,7 +135,30 @@ async function receipts(db:DB,row:Row,intent:Row,receiptIds?:number[],allowFailu
    AND c.finished_at IS NOT NULL AND c.ts>=GREATEST($2::timestamptz,$3::timestamptz)
    AND ($4::bigint[] IS NULL OR c.id=ANY($4::bigint[])) ORDER BY c.id`,[`task-${row.task_id}-intent-${row.assigned_intent_id}`,row.assigned_at,intent.claimed_at,receiptIds??null])).rows;
  return found.filter(r=>isExecutionEvidenceTool(String(r.tool_key))&&(allowFailure||!r.is_error)&&
-  (receiptExecutionComplete(r.result,r.params)||allowFailure&&terminalFailure(r.result,r.params))&&(!row.surface||matchesSurface(r.params,String(row.surface))));
+  (receiptExecutionComplete(r.result,r.params)||allowFailure&&terminalFailure(r.result,r.params))&&(!row.surface||matchesSurfaceOrOrigin(r.params,String(row.surface))));
+}
+/** Explain every execution id that did not pass receipt admission so a worker
+ * does not have to blind-probe ids after a generic rejection. */
+async function diagnoseExecutionIds(db:DB,row:Row,intent:Row,requested:number[],allowFailure:boolean,accepted:Set<number>):Promise<string[]>{
+ const missing=requested.filter(id=>!accepted.has(id));
+ if(!missing.length)return [];
+ const rows=(await db.query(`SELECT id,business_kind,business_id,tool_key,is_error,execution_ms,result,params,
+   (ts < GREATEST($2::timestamptz,$3::timestamptz)) AS before_window,(finished_at IS NULL) AS unfinished
+   FROM tool_calls WHERE id=ANY($1::bigint[])`,[missing,row.assigned_at,intent.claimed_at])).rows;
+ const byId=new Map(rows.map(r=>[Number(r.id),r]));
+ const businessId=`task-${row.task_id}-intent-${row.assigned_intent_id}`;
+ return missing.map(id=>{
+  const r=byId.get(id);
+  if(!r)return `#${id} 不存在`;
+  if(r.business_kind!=='worker'||r.business_id!==businessId)return `#${id} 不属于当前意图`;
+  if(r.before_window)return `#${id} 早于当前attempt（旧回执）`;
+  if(r.unfinished||r.execution_ms===null||Number(r.execution_ms)<0)return `#${id} 未完成执行或无执行耗时（后台受理/预检拒绝）`;
+  if(!isExecutionEvidenceTool(String(r.tool_key)))return `#${id} 的工具 ${r.tool_key} 不是执行证据类`;
+  if(r.is_error&&!allowFailure)return `#${id} 调用失败`;
+  if(!(receiptExecutionComplete(r.result,r.params)||allowFailure&&terminalFailure(r.result,r.params)))return `#${id} 结果未完整返回或仅后台受理`;
+  if(row.surface&&!matchesSurfaceOrOrigin(r.params,String(row.surface)))return `#${id} 请求目标不属于 surface ${row.surface} 或其同源地址`;
+  return `#${id} 不满足当前验收条件`;
+ });
 }
 async function observed(c:DB,row:Row,intent:Row,evidence:number[],since:string){
  const found=await c.query(`SELECT n.id FROM exploration_nodes n
@@ -144,7 +168,11 @@ async function observed(c:DB,row:Row,intent:Row,evidence:number[],since:string){
    AND (n.payload#>>ARRAY['intent_attempts',$3::text]=$4::text OR n.created_at>=$5::timestamptz)
    AND (n.created_at>=$6::timestamptz OR (n.payload#>>ARRAY['intent_confirmed_at',$3::text])::timestamptz>=$6::timestamptz)`,
  [row.task_id,evidence,row.assigned_intent_id,intent.attempts,intent.claimed_at,since]);
- if(found.rowCount!==evidence.length)throw new HypothesisEvidenceError('假设验收需当前分配意图当前attempt在对应执行之后取得或宿主重确认的有效observed事实，不能用原假设、旧证据或其他意图自证');
+ if(found.rowCount!==evidence.length){
+  const foundIds=new Set((await c.query('SELECT id FROM exploration_nodes WHERE id=ANY($1::bigint[])',[evidence])).rows.map(r=>Number(r.id)));
+  const missing=evidence.filter(id=>!foundIds.has(id));
+  throw new HypothesisEvidenceError('假设验收需当前分配意图当前attempt在对应执行之后取得或宿主重确认的有效observed事实，不能用原假设、旧证据或其他意图自证'+(missing.length?`（无效事实 id：${missing.join(', ')}）`:''));
+ }
 }
 
 export class TaskHypotheses {
@@ -209,8 +237,12 @@ export class TaskHypotheses {
    if(!row||Number(row.revision)!==input.revision||Number(row.assigned_intent_id)!==ctx.intentId)throw new Error('假设版本已变化或不属于当前分配意图');
    if(row.state==='resolved')throw new Error('本版本假设已验收，不重复覆盖结论');
    const owner=await currentIntent(c,taskId,ctx.intentId,true);
-   const receiptRows=await receipts(c,row,owner,executionIds,input.verdict==='blocked');
-   if(!executionIds.length||receiptRows.length!==executionIds.length)throw new Error('必须引用本假设分配后当前attempt实际完成的执行回执，不能用预检拒绝、管理工具、后台受理、其他任务或旧attempt回执');
+   const allowFailure=input.verdict==='blocked';
+   const receiptRows=await receipts(c,row,owner,executionIds,allowFailure);
+   if(!executionIds.length||receiptRows.length!==executionIds.length){
+    const reasons=await diagnoseExecutionIds(c,row,owner,executionIds,allowFailure,new Set(receiptRows.map(r=>Number(r.id))));
+    throw new Error('必须引用本假设分配后当前attempt实际完成的执行回执，不能用预检拒绝、管理工具、后台受理、其他任务或旧attempt回执'+(reasons.length?`；无效回执：${reasons.join('；')}`:''));
+   }
    const ordered=executionIds.map(id=>receiptRows.find(r=>Number(r.id)===id)!);
    let evidence:number[],roles:Record<string,number>={};
    if(input.verdict==='blocked'){
@@ -218,8 +250,12 @@ export class TaskHypotheses {
     await observed(c,row,owner,evidence,ordered.at(-1)!.completed_at);
    }else{
     evidence=ids([input.baseline_id,input.proof_id,input.control_id],'baseline/proof/control');
-    if(evidence.length!==3||executionIds.length!==3)throw new Error('假设验收需要三个不同基线/验证/负对照事实及分别对应的三个执行回执');
-    for(let i=0;i<3;i++)await observed(c,row,owner,[evidence[i]!],ordered[i]!.completed_at);
+    if(evidence.length!==3)throw new Error('假设验收需要三个不同的事实分别作为基线/验证/负对照（baseline_id、proof_id、control_id 不能重复或缺失）');
+    if(executionIds.length>3)throw new Error('confirmed/not_reproduced 最多引用3条执行回执，请只保留实际承担验证动作的回执');
+    // A single execution action (for example fetching the app bundle that
+    // exposes an API) can support several observed facts; each fact must still
+    // be obtained after the receipt that backs its position.
+    for(let i=0;i<3;i++)await observed(c,row,owner,[evidence[i]!],ordered[Math.min(i,ordered.length-1)]!.completed_at);
     roles={baseline_id:Number(input.baseline_id),proof_id:Number(input.proof_id),control_id:Number(input.control_id)};
    }
    const accepted=input.verdict!=='blocked',receiptSnapshots=ordered.map(r=>({id:Number(r.id),tool:String(r.tool_key),finished_at:r.completed_at,execution_ms:Number(r.execution_ms),params_sha256:hashJson(r.params),result_sha256:hashJson(r.result)}));
@@ -243,15 +279,16 @@ async function acceptedStillValid(db:DB,row:Row):Promise<boolean>{
  let receiptIds:number[],roles:number[];
  try{receiptIds=ids(saved.execution_ids,'execution_ids',3);roles=ids([saved.evidence_roles?.baseline_id,saved.evidence_roles?.proof_id,saved.evidence_roles?.control_id],'evidence_roles',3);}catch{return false;}
  try{
-  if(receiptIds.length!==3||roles.length!==3||!Array.isArray(saved.receipts)||saved.receipts.length!==3)return false;
+  if(receiptIds.length<1||receiptIds.length>3||roles.length!==3||!Array.isArray(saved.receipts)||saved.receipts.length!==receiptIds.length)return false;
   const epoch={...row,assigned_intent_id:saved.intent_id},owner={attempts:saved.attempt,claimed_at:saved.claimed_at};
   const current=await receipts(db,epoch,owner,receiptIds);
-  if(current.length!==3)return false;
-  for(let i=0;i<3;i++){
-   const receipt=current.find(r=>Number(r.id)===receiptIds[i]),snapshot=saved.receipts.find((r:Row)=>Number(r.id)===receiptIds[i]);
+  if(current.length!==receiptIds.length)return false;
+  const ordered=receiptIds.map(id=>current.find(r=>Number(r.id)===id)!);
+  for(let i=0;i<receiptIds.length;i++){
+   const receipt=ordered[i]!,snapshot=saved.receipts.find((r:Row)=>Number(r.id)===receiptIds[i]);
    if(!receipt||!snapshot||snapshot.params_sha256!==hashJson(receipt.params)||snapshot.result_sha256!==hashJson(receipt.result))return false;
-   await observed(db,epoch,owner,[roles[i]!],receipt.completed_at);
   }
+  for(let i=0;i<3;i++)await observed(db,epoch,owner,[roles[i]!],ordered[Math.min(i,ordered.length-1)]!.completed_at);
   return true;
  }catch(error){if(error instanceof HypothesisEvidenceError)return false;throw error;}
 }

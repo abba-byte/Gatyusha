@@ -127,6 +127,12 @@ async function lockParent(pool: Querier, p: SideParent): Promise<void> {
   }
 }
 const nullable = (v?: number) => (v ? v : null);
+/** PostgreSQL jsonb rejects NUL (\u0000) and lone surrogates; drop them before
+ * persisting instead of discarding the whole checkpoint snapshot. */
+export const cleanJsonbText = (value: string) =>
+  value.replace(/\u0000/g, "").replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
+export const stringifySnapshot = (s: SideSnapshot) =>
+  JSON.stringify(s, (_key, value) => (typeof value === "string" ? cleanJsonbText(value) : value));
 
 export class SideStore {
   constructor(readonly pool: Pool) {}
@@ -140,7 +146,7 @@ export class SideStore {
         `INSERT INTO side_question_sessions(session_key,conversation_id,task_id,exploration_id,intent_id,run_id,version,snapshot)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(session_key) DO UPDATE SET run_id=EXCLUDED.run_id,version=EXCLUDED.version,snapshot=EXCLUDED.snapshot
          WHERE (side_question_sessions.run_id,side_question_sessions.version)<(EXCLUDED.run_id,EXCLUDED.version)`,
-        [parentKey(s.parent), nullable(s.parent.conversationId), nullable(s.parent.taskId), nullable(s.parent.explorationId), nullable(s.parent.intentId), s.run_id, s.version, JSON.stringify(s)],
+        [parentKey(s.parent), nullable(s.parent.conversationId), nullable(s.parent.taskId), nullable(s.parent.explorationId), nullable(s.parent.intentId), s.run_id, s.version, stringifySnapshot(s)],
       );
       await c.query("COMMIT");
     } catch (e) { await c.query("ROLLBACK").catch(() => {}); throw e; } finally { c.release(); }

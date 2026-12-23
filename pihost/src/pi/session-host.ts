@@ -200,6 +200,8 @@ export interface CreateHostedSessionArgs {
   customToolsOnly?: boolean;
   /** Enable employee search and PTY without adding unrelated business tools. */
   employeeCapabilities?:boolean;
+  /** Strategic specialists only plan and dispatch; they never execute probes themselves. */
+  disableInteractiveShell?:boolean;
   /** Gatyusha planner/goals rounds start from a fresh context; chats/workers resume. */
   freshContext?: boolean;
   /** Main planner only; presence follows the actual request, never a historical seen flag. */
@@ -329,7 +331,7 @@ async function createHostedSessionInternal(
   const general=!args.customToolsOnly&&policy&&policy.ctx.agentKey!=='goals'
     ?await generalTools(pool,args.cwd??sessionDir,policy.ctx,policy.gate):undefined;
 
-  const interactive=employeeCaps&&policy?await interactiveShellTools(pool,args.cwd??sessionDir,policy.ctx,policy.gate):undefined;
+  const interactive=employeeCaps&&policy&&!args.disableInteractiveShell?await interactiveShellTools(pool,args.cwd??sessionDir,policy.ctx,policy.gate):undefined;
   if(interactive){const bash=general?.tools.find(tool=>tool.name==='Bash');if(bash)bash.description+='\n\n需要【交互输入】的程序（msfconsole / ssh 交互登录 / mysql、psql、python 等 REPL / 密码或 yes/no 提示 / nc 反弹 shell）不要用 Bash（它没有 stdin、会卡住），改用 shell_open 开交互会话（用完 shell_close）。一次性、非交互命令仍用 Bash。';}
   const custom=!args.customToolsOnly&&policy?await customSessionTools(pool,policy.ctx,policy.gate):undefined;
   if(custom?.shellHints.length){const bash=general?.tools.find(tool=>tool.name==='Bash');if(bash)bash.description+='\n\n以下工具已安装在此 bash 环境中，可直接通过 Bash 调用：\n'+custom.shellHints.join('\n');}

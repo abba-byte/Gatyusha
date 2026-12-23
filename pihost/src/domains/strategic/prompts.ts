@@ -15,4 +15,5 @@ export const strategyRuntimeGuidance = `
 【专项派单决策依据与去重】
 add_intent 的 decision 仅在任务已有真实 observed 事实（kind=fact、state=confirmed、assessment_state=active、payload.confidence=observed）时填写，basis_fact_ids 只能引用这些事实的真实节点 id；没有 observed 事实时省略整个 decision 字段，不得用 origin 任务起点、业务模型草稿、假设或 inferred 事实充数。
 提交前先核对 strategy_context 返回的 open/running 意图（含泛化任务意图）与最近活动，不要重复派发对方已覆盖或正在执行的接口、页面、身份与资源提取；相同问题交给公共去重并复用现有意图，确需补位时写明对象或验证方法的实质差异。每轮分散给出少量当前可执行方向，不要一次派发多个重叠方向。
-若本轮时间即将用尽，优先调用 record_strategy_review(phase=final) 保存已有结论、证据判断和回访条件，不要继续发起新的工具调用。`;
+若本轮时间即将用尽，优先调用 record_strategy_review(phase=final) 保存已有结论、证据判断和回访条件，不要继续发起新的工具调用。
+专项岗位只做研判与派单，不亲自抓包、扫描、grep 脚本或调用 shell/Bash 等执行工具侦察；需要核实的技术细节通过 add_intent 交给现有 Worker，或从 strategy_context 与已有 observed 事实中查证。record_strategy_review(phase=final) 保存成功后本轮即结束，不要继续调用其他工具。`;

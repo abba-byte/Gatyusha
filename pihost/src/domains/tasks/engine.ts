@@ -886,27 +886,37 @@ export class TaskEngine {
     let h:HostedSession|undefined,error='';const generation=run.generation;
     const ctl=new AbortController();const signal=AbortSignal.any([run.abort.signal,run.execution.signal,ctl.signal]);
     let grace:NodeJS.Timeout|undefined;
-    const timer=setTimeout(()=>{
+    const finalSaved=async()=>{try{return !!(await this.pool.query("SELECT 1 FROM strategy_reviews WHERE task_id=$1 AND role=$2 AND round_token=$3 AND phase='final'",[run.taskId,round.role,round.token])).rowCount;}catch{return false;}};
+    // A saved final review completes the round; end the session promptly
+    // instead of letting the deadline timer abort it into a degraded state.
+    let reviewWatch:NodeJS.Timeout|undefined;
+    const stopTimers=()=>{clearTimeout(timer);if(grace)clearTimeout(grace);if(reviewWatch)clearInterval(reviewWatch);};
+    const timer=setTimeout(()=>{void (async()=>{
       if(ctl.signal.aborted)return;
+      if(await finalSaved()){if(!ctl.signal.aborted)ctl.abort(new Error('STRATEGIC_ROUND_REVIEWED'));return;}
       const wrap='【收尾要求】本轮时间即将用尽，请立即调用 record_strategy_review(phase=final) 保存当前结论、证据判断和回访条件，不要继续派发新方向或调用其他工具。';
       if(h)void h.session.steer(wrap).catch(e=>console.warn('[strategy] wrapup steer deferred',String(e)));
       grace=setTimeout(()=>ctl.abort(new Error('专项规划本轮时间已用完')),strategicWrapupGraceMs);
-    },round.seconds*1000);
+    })();},round.seconds*1000);
+    reviewWatch=setInterval(()=>{void (async()=>{
+      if(ctl.signal.aborted)return;
+      if(await finalSaved()&&!ctl.signal.aborted){clearTimeout(timer);if(grace)clearTimeout(grace);if(reviewWatch)clearInterval(reviewWatch);ctl.abort(new Error('STRATEGIC_ROUND_REVIEWED'));}
+    })();},2000);
     try{
       const spec=await this.deps.agents.resolveSessionSpec(round.role,{Goal:String(task.goal??''),DataDir:this.config.dataDir});
       const ctx:ToolContext={businessKind:'planner',businessId:'task-'+run.taskId+'-'+round.role,agentKey:round.role,workerName:round.role,taskId:run.taskId,planningToken:round.token,signal,canExecute:()=>this.admitted(run,generation)};
       const tools=await assembleTools(this.pool,STRATEGY_TOOLS.filter(k=>k!=='save_logic_scenario'||round.role==='business_logic'),ctx,await this.gateOptions());
-      h=await createHostedSession(this.pool,this.config,{kind:'planner',businessId:ctx.businessId,cwd:taskWorkDir(this.config,run.taskId),systemPrompt:spec.systemPrompt+strategyRuntimeGuidance,...await this.profile(task,spec),customTools:tools,customToolsOnly:true,employeeCapabilities:true,freshContext:true,activity:{taskId:run.taskId,worker:round.role}});
+      h=await createHostedSession(this.pool,this.config,{kind:'planner',businessId:ctx.businessId,cwd:taskWorkDir(this.config,run.taskId),systemPrompt:spec.systemPrompt+strategyRuntimeGuidance,...await this.profile(task,spec),customTools:tools,customToolsOnly:true,employeeCapabilities:true,disableInteractiveShell:true,freshContext:true,activity:{taskId:run.taskId,worker:round.role}});
       run.sessions.add(h);const abort=()=>{void h?.session.abort();};signal.addEventListener('abort',abort,{once:true});
       try{
         if(signal.aborted||!await this.admitted(run,generation))return;
         const experience=await this.experience.deliver(run.taskId,0,'strategy_'+round.role).catch(()=>({items:[],unavailable:true}));
         await h.session.prompt('依据当前任务开展一轮独立专项规划。先调用 strategy_context，不依赖口头交接替代图谱派单。经验候选：'+JSON.stringify(experience)+'。本轮最多派发少量当前可执行方向；用 record_strategy_review(phase=final) 保存结论和回访条件；反向岗位还须先提交 phase=independent 的独立假设。若时间即将用尽，先保存已有结论并结束本轮。');
         await h.flushEvents();if(h.modelFailure)throw Error(h.modelFailure);
-        if(ctl.signal.aborted)throw Error('专项规划本轮超时');
+        if(ctl.signal.aborted&&!(await finalSaved()))throw Error('专项规划本轮超时');
       }finally{signal.removeEventListener('abort',abort);}
-    }catch(e){error=String(e).slice(0,600);}
-    finally{clearTimeout(timer);if(grace)clearTimeout(grace);if(h){await h.dispose().catch(()=>{});run.sessions.delete(h);this.releaseIdleSlot(run);}await this.strategy.finish(run.taskId,round,error,run.abort.signal.aborted||run.execution.signal.aborted||generation!==run.generation);this.notify(run.taskId);}
+    }catch(e){if(!(await finalSaved()))error=String(e).slice(0,600);}
+    finally{stopTimers();if(h){await h.dispose().catch(()=>{});run.sessions.delete(h);this.releaseIdleSlot(run);}await this.strategy.finish(run.taskId,round,error,run.abort.signal.aborted||run.execution.signal.aborted||generation!==run.generation);this.notify(run.taskId);}
   }
   private async efficiencyLoop(run:RunContext):Promise<void>{
     let nextCheck=0;

@@ -2,8 +2,8 @@ import {createHash} from 'node:crypto';
 import type {Pool} from 'pg';
 import {isExecutionEvidenceTool} from '../../storage/tool-receipt.ts';
 import {receiptExecutionComplete} from '../assets/test-evidence.ts';
-import {matchesSurface} from './surface.ts';
-export {matchesSurface};
+import {matchesSurface,matchesSurfaceOrOrigin} from './surface.ts';
+export {matchesSurface,matchesSurfaceOrOrigin};
 
 export type DB=Pick<Pool,'query'>;
 export type Row=Record<string,any>;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {hostAliasGroups,hostsEquivalent,matchesSurface,normalizeHostname} from '../src/domains/tasks/surface.ts';
+import {hostAliasGroups,hostsEquivalent,matchesSurface,matchesSurfaceOrOrigin,normalizeHostname} from '../src/domains/tasks/surface.ts';
 
 test('surface matching treats loopback, docker host alias and configured gateway as the same target host',()=>{
   const groups=[['127.0.0.1','localhost','::1','host.docker.internal','172.18.0.1']];
@@ -10,6 +10,17 @@ test('surface matching treats loopback, docker host alias and configured gateway
   assert.equal(matchesSurface({url:'http://127.0.0.1:8082/login'},'http://127.0.0.1:8081/login',groups),false,'different ports are different surfaces');
   assert.equal(matchesSurface({url:'https://127.0.0.1:8081/login'},'http://127.0.0.1:8081/login',groups),false);
   assert.equal(matchesSurface({url:'http://10.0.0.9:8081/login'},'http://127.0.0.1:8081/login',groups),false,'unrelated hosts never alias');
+});
+
+test('hypothesis surface accepts same-origin supporting receipts but rejects other hosts',()=>{
+  const groups=[['127.0.0.1','localhost','::1','host.docker.internal','172.18.0.1']];
+  const surface='http://172.18.0.1:8081/vuln';
+  assert.equal(matchesSurface({url:'http://172.18.0.1:8081/assets/VulnView-abc.js'},surface,groups),false,'strict asset surface still requires the path prefix');
+  assert.equal(matchesSurfaceOrOrigin({url:'http://172.18.0.1:8081/assets/VulnView-abc.js'},surface,groups),true,'same-origin support asset is accepted for hypotheses');
+  assert.equal(matchesSurfaceOrOrigin({url:'http://127.0.0.1:8081/api/vulns/validate'},surface,groups),true,'host aliases still apply');
+  assert.equal(matchesSurfaceOrOrigin({url:'http://172.18.0.1:8082/assets/app.js'},surface,groups),false,'other ports are rejected');
+  assert.equal(matchesSurfaceOrOrigin({url:'http://evil.example:8081/assets/app.js'},surface,groups),false,'other hosts are rejected');
+  assert.equal(matchesSurfaceOrOrigin({url:'https://172.18.0.1:8081/assets/app.js'},surface,groups),false,'scheme must match');
 });
 
 test('default alias groups include loopback aliases and honour GATYUSHA_HOST_ALIASES',()=>{

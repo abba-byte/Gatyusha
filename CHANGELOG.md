@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026.12.13 — 2026-12-23
+
+- **假设验收放宽并给出可操作报错**：`confirmed`/`not_reproduced` 现在允许引用 1–3 条当前 attempt 的实际执行回执（三条基线/验证/负对照 observed 事实仍须各不相同，同一执行回执可支撑多个事实）；假设的 `surface` 匹配保留原有路径前缀规则，并接受同一 scheme/端口/主机的同源支撑请求（例如验证 `/vuln` 时抓取同源 `/assets/*.js`）。提交被拒时会逐条列出每个无效 `execution_id` 的具体原因（不存在、不属于当前意图、旧 attempt、未完成/后台受理、非执行工具、调用失败、目标不匹配 surface），事实无效时也会列出无效事实 id，避免 Worker 盲试或重复刷请求凑数。
+- **专项规划保存 final 后立即按成功收尾**：后台监视本轮 `record_strategy_review(phase=final)`，一旦保存即结束会话并按 `reviewed` 处理，不再被 `round_seconds` 定时器标成 `degraded`；只有确实未保存 final 的轮次才会超时降级。
+- **专项岗位不再自行执行侦察**：专项规划会话关闭交互式 shell 工具（`shell_open`/`shell_send`/`shell_read` 等），并在运行时提示中明确专项岗位只做研判与派单，不得亲自抓包、grep 或执行探测，需要核实细节通过 `add_intent` 交给 Worker。
+- **检查点保存清洗非法字符**：旁路提问保存上下文快照前移除 `NUL`（`\u0000`）与孤立代理项，避免 PostgreSQL jsonb 报 `unsupported Unicode escape sequence` 导致整条检查点被丢弃。
+- **测试**：新增 `hypothesis-acceptance.test.ts`（单回执 + 同源支撑路径验收、逐条无效回执原因）、`snapshot-sanitize.test.ts`（NUL/孤立代理项清洗）与同源 surface 匹配断言；`surface-aliases`、`task-hypotheses`、`hypothesis-completion`、`strategic-planning` 等相关测试通过。
+
 ## 2026.12.12 — 2026-12-23
 
 - **专项规划不再被短超时打断**：单轮默认时间从 75 秒提升到 180 秒，可配置上限从 180 提升到 300 秒；已保存旧默认 75 秒的实例通过迁移自动升级到 180 秒（显式自定义值不受影响）。`round_seconds` 到点时不再立即中止会话，而是先发送一次收尾提示要求保存 `record_strategy_review(phase=final)`，给予 25 秒宽限再中止；租约与截止时间预留同步加上宽限时间。
