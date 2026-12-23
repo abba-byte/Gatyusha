@@ -114,6 +114,17 @@ test("POST /api/settings/web-search/test validates backend, keys, proxy and body
   assert.equal(badBody.json.error, "请求体格式无效");
 });
 
+test("legacy deepseek search backend is normalized to ddgs", async () => {
+  const { normalizeSearchBackend } = await import("../src/domains/tools/web-search.ts");
+  assert.equal(normalizeSearchBackend("deepseek"), "ddgs");
+  assert.equal(normalizeSearchBackend("DeepSeek"), "ddgs");
+  assert.equal(normalizeSearchBackend("brave-free"), "brave");
+  assert.equal(normalizeSearchBackend(""), "ddgs");
+  const saved = await call("PUT", "/api/settings", { web_search_backend: "deepseek" }, TOKEN);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.json.web_search_backend, "ddgs");
+});
+
 test("teardown", async () => {
   await pool.query("DELETE FROM app_settings WHERE key LIKE 'settings.%' OR key LIKE 'secret.%'");
   server.close();

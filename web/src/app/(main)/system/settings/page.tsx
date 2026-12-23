@@ -46,8 +46,16 @@ export default function SystemSettingsPage() {
     api
       .settings()
       .then((value) => {
-        setBase(value);
-        setForm(value);
+        // 旧版本可能保存了已移除的 deepseek 后端，加载时归一为内置免费搜索。
+        const normalized = {
+          ...value,
+          web_search_backend:
+            (value.web_search_backend ?? "").trim().toLowerCase() === "deepseek"
+              ? "ddgs"
+              : value.web_search_backend || "ddgs",
+        };
+        setBase(normalized);
+        setForm(normalized);
       })
       .catch((reason) => setError((reason as Error).message));
   }, []);
@@ -344,7 +352,10 @@ export default function SystemSettingsPage() {
                         setTesting(true);
                         try {
                           const result = await api.testWebSearch({
-                            web_search_backend: form.web_search_backend,
+                            web_search_backend:
+                              (form.web_search_backend ?? "").trim().toLowerCase() === "deepseek"
+                                ? "ddgs"
+                                : form.web_search_backend || "ddgs",
                             web_search_proxy: form.web_search_proxy ?? "",
                             brave_search_api_key: brave,
                             tavily_search_api_key: tavily,

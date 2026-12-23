@@ -186,9 +186,14 @@ export class SettingsService {
         case "web_search_proxy":
         case "global_proxy":
         case "python_interpreter":
-        case "web_search_backend":
           await set(field, DEFS[field]!.key, String(v).trim());
           break;
+        case "web_search_backend": {
+          const raw = String(v).trim();
+          // 旧版设置页的 deepseek 选项未实现，保存时归一为内置免费搜索。
+          await set(field, DEFS[field]!.key, raw.toLowerCase() === "deepseek" ? "ddgs" : raw);
+          break;
+        }
         case "network_channel_id":
         case "workers":
         case "batch_task_timeout_seconds":

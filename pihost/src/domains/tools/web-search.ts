@@ -106,8 +106,8 @@ interface SearchOptions {
   interpreter: string;
 }
 export function normalizeSearchBackend(value: unknown): string {
-  const raw = String(value ?? "").trim();
-  if (raw === "brave-free") return "brave";
+  const raw = String(value ?? "").trim().toLowerCase();
+  if (raw === "brave-free" || raw === "brave") return "brave";
   // 旧版本设置页曾提供未实现的 deepseek 选项，统一回退到内置免费搜索。
   if (raw === "deepseek") return "ddgs";
   return raw || "ddgs";
