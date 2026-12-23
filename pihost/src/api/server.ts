@@ -17,6 +17,7 @@ import {routeTaskTemplates} from './task-templates.ts';
 import {AndroidError} from '../domains/android/errors.ts';
 import {routeReverseSettings} from './reverse-settings.ts';
 import {routeNetworkChannels} from './network-channels.ts';
+import {routeSettingsOps} from './settings-ops.ts';
 import {routeFindingAlerts} from './finding-alerts.ts';
 import {routeModeling} from './modeling.ts';
 import {routePocs} from './pocs.ts';
@@ -235,6 +236,7 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
       if(await routeConversations(req,res,url,ctx,json))return;
       if(await routeInterceptReviews(req,res,url,ctx,json))return;
       if(await routeLlmManagement(req,res,url,ctx,json))return;
+      if (await routeSettingsOps(req, res, url, ctx, json)) return;
       if (req.method === "GET" && path === "/api/settings") {
         return json(res, 200, await ctx.settings.payload());
       }

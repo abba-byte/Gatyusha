@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2026.12.7 — 2026-12-23
+
+- **修复系统配置“检测/测试”提示 `not_found`**：补全后端缺失的 `POST /api/settings/python/detect` 与 `POST /api/settings/web-search/test` 接口。
+- **Python 解释器检测**：按已保存配置、镜像内置搜索虚拟环境（`GATYUSHA_SEARCH_PYTHON`）、系统 Python 的顺序探测并返回实际可用路径，探测失败时跳过该候选；运行环境页“检测”按钮不再 404。
+- **搜索配置连接测试**：按表单当前（尚未保存的）后端、代理与密钥执行一次真实搜索测试，留空密钥回退到已保存配置，并校验代理格式与后端支持情况；搜索服务页“测试当前配置”按钮不再 404。
+- **测试**：新增 `settings-ops.test.ts` 覆盖鉴权、解释器检测与搜索测试参数校验；后端类型检查与测试通过。
+
 ## 2026.12.6 — 2026-12-23
 
 - **移除任务数据回传通道**：删除遥测后端服务与策略、`/api/telemetry`、`/api/auth/telemetry-policy` 及启动接线；删除 `/system/telemetry` 页面、侧边栏“数据回传”入口和前端回传授权逻辑；登录与初始化只确认使用须知与免责声明。同时移除 `collector/` 接收端、`compose.collector.yaml`、`GATYUSHA_TELEMETRY_DISABLED` 配置与 Dockerfile 复制项。

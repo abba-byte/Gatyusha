@@ -5,117 +5,192 @@ import { request as httpsRequest } from "node:https";
 import type { Pool } from "pg";
 import { registerTool, type ToolContext, type GateOptions } from "./gate.ts";
 import { assembleTools } from "./assembly.ts";
-import { proxyAgent } from "../traffic/network.ts";
+import { proxyAgent, validateGlobalProxy } from "../traffic/network.ts";
 const exec = promisify(execFile);
 const script =
   "import json,sys\nfrom ddgs import DDGS\np=json.loads(sys.argv[1])\nr=DDGS(proxy=p.get('proxy') or None,timeout=12).text(p['query'],max_results=p['limit'],backend='auto')\nprint(json.dumps(r,ensure_ascii=False))";
+const SEARCH_KEYS = [
+  "settings.web_search_enabled",
+  "settings.web_search_backend",
+  "settings.web_search_proxy",
+  "settings.python_interpreter",
+  "secret.brave_search_api_key",
+  "secret.tavily_search_api_key",
+];
+const SUPPORTED_BACKENDS = ["ddgs", "brave", "tavily"];
+interface SearchOptions {
+  backend: string;
+  proxy: string;
+  braveKey: string;
+  tavilyKey: string;
+  interpreter: string;
+}
+export function normalizeSearchBackend(value: unknown): string {
+  const raw = String(value ?? "").trim();
+  return raw === "brave-free" ? "brave" : raw || "ddgs";
+}
+async function savedSearchSettings(pool: Pool): Promise<Record<string, string>> {
+  const rows = (
+    await pool.query("SELECT key,value FROM app_settings WHERE key = ANY($1)", [SEARCH_KEYS])
+  ).rows;
+  return Object.fromEntries(rows.map((r) => [String(r.key), String(r.value ?? "")]));
+}
+/** 执行一次真实搜索；调用方负责权限/开关判定与错误提示。 */
+async function performSearch(
+  options: SearchOptions,
+  query: string,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<Record<string, any>[]> {
+  const { backend, proxy, braveKey, tavilyKey } = options;
+  if (!SUPPORTED_BACKENDS.includes(backend))
+    throw Error("搜索后端暂不支持：" + backend + "；请选择 DDGS、Brave 或 Tavily");
+  if (proxy) {
+    const invalid = validateGlobalProxy(proxy);
+    if (invalid) throw Error(invalid);
+  }
+  if (backend === "ddgs") {
+    try {
+      const timeout = AbortSignal.timeout(25000);
+      const result = await exec(
+        options.interpreter || process.env.GATYUSHA_SEARCH_PYTHON || "python3",
+        ["-c", script, JSON.stringify({ query, limit, proxy })],
+        { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, timeout: 25000, maxBuffer: 1024 * 1024 },
+      );
+      const rows = JSON.parse(result.stdout);
+      return Array.isArray(rows) ? rows : [];
+    } catch (e) {
+      if (signal?.aborted) throw Error("联网搜索已取消");
+      throw Error("联网搜索暂不可用：请检查配置的 Python 是否安装 ddgs，以及搜索网络连接。");
+    }
+  }
+  const key = backend === "brave" ? braveKey : tavilyKey;
+  if (!key) throw Error("所选搜索后端尚未配置密钥");
+  const url =
+    backend === "brave"
+      ? "https://api.search.brave.com/res/v1/web/search?" + new URLSearchParams({ q: query, count: String(limit) })
+      : "https://api.tavily.com/search";
+  const body =
+    backend === "tavily"
+      ? JSON.stringify({ query, max_results: limit, include_answer: false, include_raw_content: false })
+      : undefined;
+  const data = await new Promise<any>((resolve, reject) => {
+    const uri = new URL(url),
+      timeout = AbortSignal.timeout(20000),
+      requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout,
+      req = (uri.protocol === "https:" ? httpsRequest : httpRequest)(
+        uri,
+        {
+          method: body ? "POST" : "GET",
+          signal: requestSignal,
+          agent: proxy ? proxyAgent(proxy, true) : false,
+          headers:
+            backend === "brave"
+              ? { "X-Subscription-Token": key }
+              : { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          let size = 0;
+          res.on("data", (chunk) => {
+            size += chunk.length;
+            if (size > 1024 * 1024) {
+              req.destroy(Error("搜索响应过大"));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("end", () => {
+            if ((res.statusCode ?? 500) >= 400) {
+              reject(Error("搜索后端 HTTP " + res.statusCode));
+              return;
+            }
+            try {
+              resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            } catch {
+              reject(Error("搜索后端响应格式无效"));
+            }
+          });
+        },
+      );
+    req.on("error", () => reject(Error("搜索后端连接失败或已取消")));
+    req.end(body);
+  });
+  const rows = backend === "brave" ? (data.web?.results ?? []) : (data.results ?? []);
+  return Array.isArray(rows) ? rows : [];
+}
 export class WebSearch {
   constructor(readonly pool: Pool) {}
   async run(ctx: ToolContext, p: Record<string, unknown>) {
     const query = typeof p.query === "string" ? p.query.trim() : "";
     if (!query || query.length > 500) throw Error("搜索关键词须为1至500字");
-    const settings = Object.fromEntries(
-      (
-        await this.pool.query(
-          "SELECT key,value FROM app_settings WHERE key IN('settings.web_search_enabled','settings.web_search_backend','settings.web_search_proxy','settings.python_interpreter','secret.brave_search_api_key','secret.tavily_search_api_key')",
-        )
-      ).rows.map((r) => [r.key, r.value]),
-    );
+    const settings = await savedSearchSettings(this.pool);
     if (
       settings["settings.web_search_enabled"] === "false" ||
       !(await this.pool.query("SELECT 1 FROM agents WHERE key=$1 AND web_search AND enabled", [ctx.agentKey])).rowCount
     )
       throw Error("当前岗位联网搜索已关闭");
     const limit = Math.min(8, Math.max(1, Number(p.limit) || 5)),
-      backend =
-        (settings["settings.web_search_backend"] === "brave-free"
-          ? "brave"
-          : settings["settings.web_search_backend"]) || "ddgs",
-      proxy = String(settings["settings.web_search_proxy"] || "");
-    let rows: Record<string, any>[] = [];
-    if (backend === "ddgs") {
-      try {
-        const result = await exec(
-          settings["settings.python_interpreter"] || process.env.GATYUSHA_SEARCH_PYTHON || "python3",
-          ["-c", script, JSON.stringify({ query, limit, proxy })],
-          { signal: ctx.signal, timeout: 25000, maxBuffer: 1024 * 1024 },
-        );
-        rows = JSON.parse(result.stdout);
-      } catch (e) {
-        if (ctx.signal?.aborted) throw Error("联网搜索已取消");
-        throw Error("联网搜索暂不可用：请检查配置的 Python 是否安装 ddgs，以及搜索网络连接。");
-      }
-    } else {
-      if (!["brave", "tavily"].includes(backend))
-        throw Error("搜索后端暂不支持：" + backend + "；请选择 DDGS、Brave 或 Tavily");
-      const key = settings[backend === "brave" ? "secret.brave_search_api_key" : "secret.tavily_search_api_key"];
-      if (!key) throw Error("所选搜索后端尚未配置密钥");
-      const url =
-        backend === "brave"
-          ? "https://api.search.brave.com/res/v1/web/search?" + new URLSearchParams({ q: query, count: String(limit) })
-          : backend === "tavily"
-            ? "https://api.tavily.com/search"
-            : "";
-      if (!url) throw Error("搜索后端暂不支持：" + backend);
-      const body =
-        backend === "tavily"
-          ? JSON.stringify({ query, max_results: limit, include_answer: false, include_raw_content: false })
-          : undefined;
-      const data = await new Promise<any>((resolve, reject) => {
-        const uri = new URL(url),
-          signal = AbortSignal.any([...(ctx.signal ? [ctx.signal] : []), AbortSignal.timeout(20000)]),
-          req = (uri.protocol === "https:" ? httpsRequest : httpRequest)(
-            uri,
-            {
-              method: body ? "POST" : "GET",
-              signal,
-              agent: proxy ? proxyAgent(proxy, true) : false,
-              headers:
-                backend === "brave"
-                  ? { "X-Subscription-Token": key }
-                  : { Authorization: "Bearer " + key, "Content-Type": "application/json" },
-            },
-            (res) => {
-              const chunks: Buffer[] = [];
-              let size = 0;
-              res.on("data", (chunk) => {
-                size += chunk.length;
-                if (size > 1024 * 1024) {
-                  req.destroy(Error("搜索响应过大"));
-                  return;
-                }
-                chunks.push(chunk);
-              });
-              res.on("end", () => {
-                if ((res.statusCode ?? 500) >= 400) {
-                  reject(Error("搜索后端 HTTP " + res.statusCode));
-                  return;
-                }
-                try {
-                  resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-                } catch {
-                  reject(Error("搜索后端响应格式无效"));
-                }
-              });
-            },
-          );
-        req.on("error", () => reject(Error("搜索后端连接失败或已取消")));
-        req.end(body);
-      });
-      rows = backend === "brave" ? (data.web?.results ?? []) : (data.results ?? []);
-    }
+      backend = normalizeSearchBackend(settings["settings.web_search_backend"]),
+      rows = await performSearch(
+        {
+          backend,
+          proxy: String(settings["settings.web_search_proxy"] || ""),
+          braveKey: String(settings["secret.brave_search_api_key"] || ""),
+          tavilyKey: String(settings["secret.tavily_search_api_key"] || ""),
+          interpreter: String(settings["settings.python_interpreter"] || ""),
+        },
+        query,
+        limit,
+        ctx.signal,
+      );
     return {
       backend,
       query,
-      results: (Array.isArray(rows) ? rows : [])
-        .slice(0, limit)
-        .map((r) => ({
-          title: String(r.title ?? "").slice(0, 300),
-          url: String(r.href ?? r.url ?? "").slice(0, 2000),
-          summary: String(r.body ?? r.description ?? r.content ?? "").slice(0, 1800),
-        })),
+      results: rows.slice(0, limit).map((r) => ({
+        title: String(r.title ?? "").slice(0, 300),
+        url: String(r.href ?? r.url ?? "").slice(0, 2000),
+        summary: String(r.body ?? r.description ?? r.content ?? "").slice(0, 1800),
+      })),
       notice: "搜索结果属于公开资料线索，需核对来源与当前目标证据；不代表已验证漏洞。",
     };
+  }
+}
+/** 设置页“测试当前配置”：优先使用表单里尚未保存的值，留空项回退到已保存配置。 */
+export async function testWebSearchConfig(
+  pool: Pool,
+  patch: Record<string, unknown> = {},
+): Promise<{ ok: boolean; backend?: string; count?: number; error?: string }> {
+  const saved = await savedSearchSettings(pool);
+  const pickString = (value: unknown, fallback: string) =>
+    typeof value === "string" && value.trim() ? value.trim() : fallback;
+  const backend = normalizeSearchBackend(
+    typeof patch.web_search_backend === "string" && patch.web_search_backend.trim()
+      ? patch.web_search_backend
+      : saved["settings.web_search_backend"],
+  );
+  const proxy =
+    typeof patch.web_search_proxy === "string"
+      ? patch.web_search_proxy.trim()
+      : String(saved["settings.web_search_proxy"] ?? "").trim();
+  const options: SearchOptions = {
+    backend,
+    proxy,
+    braveKey: pickString(patch.brave_search_api_key, String(saved["secret.brave_search_api_key"] ?? "").trim()),
+    tavilyKey: pickString(patch.tavily_search_api_key, String(saved["secret.tavily_search_api_key"] ?? "").trim()),
+    interpreter: String(saved["settings.python_interpreter"] ?? "").trim(),
+  };
+  if (!SUPPORTED_BACKENDS.includes(backend))
+    return { ok: false, backend, error: "搜索后端暂不支持：" + backend + "；请选择 DDGS、Brave 或 Tavily" };
+  if (backend === "brave" && !options.braveKey)
+    return { ok: false, backend, error: "所选搜索后端尚未配置密钥" };
+  if (backend === "tavily" && !options.tavilyKey)
+    return { ok: false, backend, error: "所选搜索后端尚未配置密钥" };
+  try {
+    const rows = await performSearch(options, "OpenAI", 3);
+    return { ok: true, backend, count: rows.length };
+  } catch (e) {
+    return { ok: false, backend, error: (e as Error).message || "连接失败" };
   }
 }
 registerTool({
