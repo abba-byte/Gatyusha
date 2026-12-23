@@ -22,6 +22,7 @@ import {
   ShieldAlertIcon,
   TriangleAlertIcon,
   SlidersHorizontalIcon,
+  Trash2Icon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -37,6 +38,16 @@ import {
   SurfaceHeader,
   SurfaceTitle,
 } from "@/components/workbench-layout";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import {
   Dialog,
   DialogContent,
@@ -272,6 +283,8 @@ export default function FindingsPage() {
   const [exportScope, setExportScope] = React.useState<"filtered" | "all" | "selected">("filtered");
   const [exportFormat, setExportFormat] = React.useState<"md-single" | "md-zip" | "csv" | "json">("md-single");
   const [exporting, setExporting] = React.useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = React.useState(false);
+  const [bulkDeleting, setBulkDeleting] = React.useState(false);
 
   const toggleSelected = React.useCallback((id: string, checked: boolean) => {
     setSelectedIds((prev) => {
@@ -748,6 +761,51 @@ export default function FindingsPage() {
     [refreshAfterMutation, setFindings],
   );
 
+  // deleteSelectedFindings 批量删除勾选漏洞:后端单事务清理 findings 与来源节点,
+  // 已删除任务遗留的漏洞也能一并清理。成功后同步各视图缓存并刷新统计。
+  const deleteSelectedFindings = React.useCallback(
+    async (ids: string[]) => {
+      if (!ids.length || bulkDeleting) return;
+      setBulkDeleting(true);
+      try {
+        const result = await api.deleteFindings(ids);
+        const deleted = new Set(result.deleted.map(String));
+        const requested = new Set(ids);
+        setFindings((cur) => cur.filter((x) => !x.finding_id || !deleted.has(x.finding_id)));
+        setSelectedIds((current) => {
+          const next = new Set(current);
+          for (const id of requested) next.delete(id);
+          return next;
+        });
+        setTotal((t) => Math.max(0, t - deleted.size));
+        setFlat((cur) => ({ ...cur, total: Math.max(0, cur.total - deleted.size) }));
+        toast.success(tr("已删除 {{v0}} 个漏洞", { v0: deleted.size }));
+        setBulkDeleteOpen(false);
+        api
+          .findingStats()
+          .then(setStats)
+          .catch(() => {
+            // The deletion remains valid even if the aggregate refresh fails.
+          });
+        if (view === "flat" || view === "asset") {
+          void loadFlat();
+          if (view === "asset") void loadAssetTree();
+        } else {
+          void refreshGroups();
+          for (const key of expandedGroupsRef.current) {
+            const state = groupFindingsRef.current[key];
+            if (state?.loaded) void loadGroup(key, state.page, state.pageSize);
+          }
+        }
+      } catch (e) {
+        toast.error(tr("批量删除失败：{{v0}}", { v0: (e as Error).message }));
+      } finally {
+        setBulkDeleting(false);
+      }
+    },
+    [bulkDeleting, loadAssetTree, loadFlat, loadGroup, refreshGroups, setFindings, view],
+  );
+
   const openDeepen = React.useCallback((f: Finding) => {
     setDeepenFinding(f);
     setDeepenDescription("");
@@ -999,6 +1057,11 @@ export default function FindingsPage() {
             {selectedIds.size > 0 && (
               <span className="text-xs text-muted-foreground tabular-nums">{tr("已选 {{v0}} 条", {v0: selectedIds.size})}</span>
             )}
+            {selectedIds.size > 0 && (
+              <Button size="sm" variant="outline" onClick={() => setBulkDeleteOpen(true)} disabled={bulkDeleting}>
+                <Trash2Icon className="text-destructive" /> {tr("删除所选")} {selectedIds.size}
+              </Button>
+            )}
             <Button size="sm" variant="outline" onClick={openExport}>
               <DownloadIcon /> {tr("导出")}</Button>
           </div>
@@ -1201,6 +1264,33 @@ export default function FindingsPage() {
           onClose={() => setRetestFinding(null)}
         />
       ) : null}
+
+      <AlertDialog
+        open={bulkDeleteOpen}
+        onOpenChange={(open) => {
+          if (!bulkDeleting) setBulkDeleteOpen(open);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{tr("确认删除所选 {{v0}} 个漏洞？", {v0: selectedIds.size})}</AlertDialogTitle>
+            <AlertDialogDescription>{tr("删除所选漏洞及其关联记录，此操作不可撤销。")}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={bulkDeleting}>{tr("取消")}</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={bulkDeleting || selectedIds.size === 0}
+              onClick={(event) => {
+                event.preventDefault();
+                void deleteSelectedFindings([...selectedIds]);
+              }}
+            >
+              {bulkDeleting && <Spinner data-icon="inline-start" />}
+              {bulkDeleting ? tr("删除中…") : tr("确认删除")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <Dialog
         open={deepenFinding !== null}

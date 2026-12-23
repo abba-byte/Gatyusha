@@ -5677,7 +5677,10 @@
     "报告草稿已保存，当前证据版本尚未通过独立验证；补充验证后会重新核对正文。": "The report draft is saved. The current evidence version has not passed independent verification; the text will be checked again after validation.",
     "整理完成表示当前证据版本通过报告发布检查；实际影响以独立验证及原始证据为准。": "Preparation complete means the current evidence version passed report publication checks. Actual impact depends on independent verification and original evidence.",
     "以下关键证据缺口仍待解决；报告中的未验证说明不会自动变成新的任务范围。": "The following key evidence gaps remain unresolved. Unverified statements in a report do not automatically become a new task scope.",
-    "将为 {{v0}} 条待完善发现安排报告整理。报告作业仅读取已有证据；待验证或待补证保留为草稿，后续验证由原任务处理，已完成报告保留。": "Report preparation will be scheduled for {{v0}} findings needing work. Report jobs only read existing evidence; unverified or incomplete reports remain drafts. The original task handles further validation, and completed reports are preserved."
+    "将为 {{v0}} 条待完善发现安排报告整理。报告作业仅读取已有证据；待验证或待补证保留为草稿，后续验证由原任务处理，已完成报告保留。": "Report preparation will be scheduled for {{v0}} findings needing work. Report jobs only read existing evidence; unverified or incomplete reports remain drafts. The original task handles further validation, and completed reports are preserved.",
+    "确认删除所选 {{v0}} 个漏洞？": "Delete {{v0}} selected findings?",
+    "删除所选漏洞及其关联记录，此操作不可撤销。": "Delete the selected findings and their related records. This action cannot be undone.",
+    "已删除 {{v0}} 个漏洞": "Deleted {{v0}} findings"
   },
   "guides": {
     "quickstart": {

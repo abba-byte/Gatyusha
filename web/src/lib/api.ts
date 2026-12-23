@@ -749,6 +749,9 @@ export const api = {
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
   // 删除漏洞:移除 findings 记录 + 来源探索节点(从发现列表/任务发现 Tab/探索图一并消失)。
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
+  // 批量删除漏洞:单事务清理所选 findings 与对应探索节点，已删除任务留下的漏洞同样可清理。
+  deleteFindings: (ids: string[]) =>
+    del<{ deleted: number[]; missing: number[] }>("/exploration/findings", { ids }),
   findingRetests: (id: string) =>
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),

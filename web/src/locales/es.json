@@ -5677,7 +5677,10 @@
     "报告草稿已保存，当前证据版本尚未通过独立验证；补充验证后会重新核对正文。": "El borrador está guardado. La versión actual de las pruebas no ha superado la verificación independiente; el texto se revisará de nuevo tras la validación.",
     "整理完成表示当前证据版本通过报告发布检查；实际影响以独立验证及原始证据为准。": "La preparación completada indica que la versión actual de las pruebas superó los controles de publicación. El impacto real depende de la verificación independiente y las pruebas originales.",
     "以下关键证据缺口仍待解决；报告中的未验证说明不会自动变成新的任务范围。": "Las siguientes lagunas clave de evidencia siguen sin resolverse. Las afirmaciones no verificadas de un informe no se convierten automáticamente en un nuevo alcance de la tarea.",
-    "将为 {{v0}} 条待完善发现安排报告整理。报告作业仅读取已有证据；待验证或待补证保留为草稿，后续验证由原任务处理，已完成报告保留。": "Se programará la preparación de informes para {{v0}} hallazgos pendientes. Los trabajos solo leen pruebas existentes; los informes sin verificar o incompletos siguen como borradores. La tarea original gestiona la validación posterior y se conservan los informes completados."
+    "将为 {{v0}} 条待完善发现安排报告整理。报告作业仅读取已有证据；待验证或待补证保留为草稿，后续验证由原任务处理，已完成报告保留。": "Se programará la preparación de informes para {{v0}} hallazgos pendientes. Los trabajos solo leen pruebas existentes; los informes sin verificar o incompletos siguen como borradores. La tarea original gestiona la validación posterior y se conservan los informes completados.",
+    "确认删除所选 {{v0}} 个漏洞？": "¿Eliminar las {{v0}} vulnerabilidades seleccionadas?",
+    "删除所选漏洞及其关联记录，此操作不可撤销。": "Se eliminarán las vulnerabilidades seleccionadas y sus registros relacionados. Esta acción no se puede deshacer.",
+    "已删除 {{v0}} 个漏洞": "Se eliminaron {{v0}} vulnerabilidades"
   },
   "guides": {
     "quickstart": {

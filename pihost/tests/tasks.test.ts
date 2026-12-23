@@ -32,7 +32,8 @@ await pool.query("DELETE FROM llm_profiles");
 await pool.query("DELETE FROM agent_prompts");
 
 const agents = new AgentsService(pool, "/tmp/pihost-test-dlq.jsonl");
-const taskEngine = new TaskEngine(pool, config, { agents: agents, assets: new AssetsService(pool, "/tmp/pihost-test-dlq.jsonl"), findings: new FindingsService(pool, "/tmp/pihost-test-dlq.jsonl"), intercept: new InterceptService(pool, "/tmp/pihost-test-dlq.jsonl") , settingsConsumers: null });
+const findingsService = new FindingsService(pool, "/tmp/pihost-test-dlq.jsonl");
+const taskEngine = new TaskEngine(pool, config, { agents: agents, assets: new AssetsService(pool, "/tmp/pihost-test-dlq.jsonl"), findings: findingsService, intercept: new InterceptService(pool, "/tmp/pihost-test-dlq.jsonl") , settingsConsumers: null });
 const tasks = new TaskService(pool, "/tmp/pihost-test-dlq.jsonl", (id) => void taskEngine.launch(id), (id, action) => action === "stop" ? taskEngine.stopExecution(id) : action === "pause" ? taskEngine.pause(id) : taskEngine.resume(id));
 import { TaskArchives } from '../src/domains/tasks/archives.ts';
 const ctx: AppContext = {
@@ -48,6 +49,7 @@ const ctx: AppContext = {
   workspace: new WorkspaceService(pool, "/tmp/pihost-test-dlq.jsonl", "/tmp/pihost-test-ws"),
   tasks,
   taskEngine,
+  findings: findingsService,
 };
 const server = createServer((req, res) => void routeRequest(req, res, ctx));
 await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -111,7 +113,20 @@ test("F03 控制面：pause/resume/stop/删除排他/归档", async () => {
   const stopped = await call("GET", `/api/tasks/${id}`);
   assert.equal(stopped.json.status, "failed");
   assert.equal(stopped.json.stopped_reason, "manual");
-  assert.equal((await call("DELETE", `/api/tasks/${id}`)).status, 200, "非运行中可删");
+  const finding = await pool.query(
+    "INSERT INTO findings(task_id,name,severity,status) VALUES($1,'delete-with-task','high','pending') RETURNING id",
+    [id],
+  );
+  const findingID = Number(finding.rows[0].id);
+  const removed = await call("DELETE", `/api/tasks/${id}`, { delete_findings: true });
+  assert.equal(removed.status, 200, "非运行中可删");
+  assert.equal(removed.json.findings_deleted, 1, "勾选删除漏洞时连同任务漏洞一起清理");
+  assert.equal(removed.json.deleted, String(id));
+  assert.equal(
+    Number((await pool.query("SELECT count(*)::int AS n FROM findings WHERE id=$1", [findingID])).rows[0].n),
+    0,
+    "任务删除后漏洞不再残留",
+  );
   assert.equal((await call("GET", `/api/tasks/${id}`)).status, 404);
 
   const fin = await call("POST", "/api/tasks", { goal: "归档测试", queued: true });

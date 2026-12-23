@@ -143,10 +143,32 @@ export class FindingsService {
   }
 
   async remove(id: number): Promise<boolean> {
-    const c=await this.pool.connect();try{await c.query('BEGIN');await c.query('SELECT pg_advisory_xact_lock($1)',[EVIDENCE_LOCK]);
-      if(this.evidenceStore){if(!(await c.query('SELECT 1 FROM findings WHERE id=$1',[id])).rowCount){await c.query('COMMIT');return false;}await this.evidenceStore.lockFinding(c,id);}
-      const r=await c.query('DELETE FROM findings WHERE id=$1 RETURNING node_id',[id]);const node=r.rows[0]?.node_id;if(node)await c.query("DELETE FROM exploration_nodes WHERE id=$1 AND kind='finding'",[node]);await c.query('COMMIT');return !!r.rowCount;
-    }catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}
+    return (await this.removeMany([id])).deleted.length > 0;
+  }
+  /** Delete findings and their graph nodes atomically. Retired tasks (deleted row or
+   * missing task) must not block cleaning up findings left behind by task deletion. */
+  async removeMany(ids: number[]): Promise<{ deleted: number[]; missing: number[] }> {
+    const unique = [...new Set(ids)].sort((a, b) => a - b);
+    if (!unique.length) return { deleted: [], missing: [] };
+    const c = await this.pool.connect();
+    try {
+      await c.query('BEGIN');
+      await c.query('SELECT pg_advisory_xact_lock($1)', [EVIDENCE_LOCK]);
+      const found = (await c.query('SELECT id FROM findings WHERE id = ANY($1::bigint[]) ORDER BY id', [unique])).rows.map((r) => Number(r.id));
+      if (this.evidenceStore) for (const id of found) await this.evidenceStore.lockFinding(c, id, undefined, true);
+      const deleted = found.length ? (await c.query('DELETE FROM findings WHERE id = ANY($1::bigint[]) RETURNING id, node_id', [found])).rows : [];
+      const deletedIds = deleted.map((r) => Number(r.id)).sort((a, b) => a - b);
+      const nodes = deleted.map((r) => r.node_id).filter((node) => node != null).map(Number);
+      if (nodes.length) await c.query("DELETE FROM exploration_nodes WHERE id = ANY($1::bigint[]) AND kind='finding'", [nodes]);
+      await c.query('COMMIT');
+      const done = new Set(deletedIds);
+      return { deleted: deletedIds, missing: unique.filter((id) => !done.has(id)) };
+    } catch (e) {
+      await c.query('ROLLBACK');
+      throw e;
+    } finally {
+      c.release();
+    }
   }
   /** Original setFindingCol: standalone write commits, graph sync best effort. */
   async setColumn(id:number,column:'severity'|'name'|'vulnclass',value:string):Promise<boolean>{

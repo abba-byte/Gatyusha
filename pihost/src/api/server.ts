@@ -460,15 +460,37 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
           return json(res, 200, { ...(dtos[0] ?? {}), ...t, ...(stallReview?{stall_review:stallReview}:{}) });
         }
         if (!action && req.method === "DELETE") {
+          let options:Record<string,any>;
+          try { options=await readObject(req,64*1024,true,true); }
+          catch(e){ return json(res,400,{error:"bad json: "+(e as Error).message}); }
+          if(options.delete_findings!==undefined&&typeof options.delete_findings!=="boolean")
+            return json(res,400,{error:"delete_findings 必须为布尔值"});
           // G03：删除屏障——期间主 Agent 拒新消息、引擎终止且终态后不再写入
           await ctx.taskEngine.beginDelete(id);
           try {
             await ctx.taskChat?.stopTask(id);
             try{await ctx.windows?.prepareTaskDeletion(id);await ctx.android?.prepareTaskDeletion(id);}catch(e){if(e instanceof AndroidError)return json(res,e.status,e.toJSON());if(e instanceof WindowsError)return json(res,e.status,{error:e.code,message:e.message});throw e;}
             const r = await ctx.tasks.remove(id);
+            let findingsDeleted=0, cleanupWarning:string|undefined;
             // 只有真正删掉了才清理文件；归档走的是 drainSide，不会到达这里
-            if (r.ok) await ctx.taskEngine.purgeTaskData(id).catch(() => {});
-            return r.ok ? json(res, 200, { status: "ok" }) : json(res, r.status!, { error: r.error });
+            if (r.ok) {
+              if(options.delete_findings===true){
+                try{
+                  const rows=(await ctx.pool.query("SELECT id FROM findings WHERE task_id=$1",[id])).rows;
+                  if(rows.length) findingsDeleted=(await ctx.findings.removeMany(rows.map((row)=>Number(row.id)))).deleted.length;
+                }catch(e){
+                  cleanupWarning="任务已删除，但漏洞清理失败，可在发现页手动删除："+(e as Error).message;
+                  console.error("[task-delete] findings cleanup:", e);
+                }
+              }
+              await ctx.taskEngine.purgeTaskData(id).catch(() => {});
+              return json(res,200,{
+                deleted:String(id), assets_deleted:0, assets_detached:0, traffic_deleted:0,
+                files_deleted:false, findings_deleted:findingsDeleted, llm_records_deleted:0,
+                ...(cleanupWarning?{cleanup_warning:cleanupWarning}:{}),
+              });
+            }
+            return json(res, r.status!, { error: r.error });
           } finally {
             ctx.taskEngine.endDelete(id);
           }

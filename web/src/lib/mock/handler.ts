@@ -2047,8 +2047,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   // 单条 finding:GET 详情 / PATCH 改状态/严重度/名称/类别(demo 直接改内存对象)。
   if (seg[0] === "exploration" && seg[1] === "findings" && seg.length === 3 && seg[2] !== "stats") {
-    const f = mockFindings.find((x) => x.id === seg[2]);
-    if (!f) return {};
+    const index = mockFindings.findIndex((x) => x.id === seg[2]);
+    if (index < 0) return {};
+    if (m === "DELETE") {
+      mockFindings.splice(index, 1);
+      return { deleted: true, id: Number(seg[2]) };
+    }
+    const f = mockFindings[index];
     if (m === "PATCH") {
       if (typeof b.status === "string") f.status = b.status as typeof f.status;
       if (typeof b.severity === "string") f.severity = b.severity as typeof f.severity;
@@ -2071,6 +2076,21 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     };
   }
   if (path === "/exploration/findings") {
+    if (m === "DELETE") {
+      const requested = Array.isArray(b?.ids) ? b.ids.map(String) : [];
+      const deleted: number[] = [];
+      const missing: number[] = [];
+      for (const id of requested) {
+        const index = mockFindings.findIndex((item) => item.id === id);
+        if (index >= 0) {
+          mockFindings.splice(index, 1);
+          deleted.push(Number(id));
+        } else {
+          missing.push(Number(id));
+        }
+      }
+      return { deleted, missing };
+    }
     // finding_id=id：真后端用独立表行 id 作为状态/详情句柄,mock 里用自身 id 顶上。
     // report 仅详情接口返回,列表剥掉(与后端一致)。
     const withFid = (f: (typeof mockFindings)[number]) => ({

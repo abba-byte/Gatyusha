@@ -8,12 +8,18 @@ import {trafficSummary} from '../domains/findings/evidence.ts';
 import {zipSync,unzipSync} from 'fflate';
 const pagination=(raw:string|null,fallback:number,max=0)=>{const n=raw!==null&&/^[+-]?\d+$/.test(raw)?Number(raw):fallback;return !Number.isSafeInteger(n)||n<=0?fallback:max?Math.min(max,n):n;};
 export async function routeFindingView(req:IncomingMessage,res:ServerResponse,url:URL,ctx:AppContext,json:(r:ServerResponse,s:number,v:unknown)=>void):Promise<boolean>{
- const base='/api/exploration/findings',detail=/^\/api\/exploration\/findings\/([^/]+)$/.exec(url.pathname),name=url.pathname;
- if(req.method!=='GET'&&(!detail||!['PATCH','DELETE'].includes(req.method??'')))return false;
+ const base='/api/exploration/findings',detail=/^\/api\/exploration\/findings\/([^/]+)$/.exec(url.pathname),name=url.pathname,bulkDelete=name===base&&req.method==='DELETE';
+ if(req.method!=='GET'&&!bulkDelete&&(!detail||!['PATCH','DELETE'].includes(req.method??'')))return false;
  if(![base,base+'/stats',base+'/groups',base+'/asset-tree',base+'/export'].includes(name)&&!detail)return false;
  if(detail&&req.method==='GET'&&['stats','groups','asset-tree','export'].includes(detail[1]!)){}else if(detail){const id=Number(detail[1]);if(!/^[+]?[0-9]+$/.test(detail[1]!)||!Number.isSafeInteger(id)||id<=0){json(res,400,{error:'bad finding id'});return true;}}
  const view=new FindingView(ctx.pool),q=url.searchParams;
  try{
+  if(bulkDelete){
+   let body:Record<string,any>;try{body=await readObject(req,64*1024);}catch(e){json(res,400,{error:'bad json: '+(e as Error).message});return true;}
+   if(!Array.isArray(body.ids)||body.ids.length===0||body.ids.length>500){json(res,400,{error:'ids 数量必须为 1-500'});return true;}
+   const ids:number[]=[];for(const raw of body.ids){const s=typeof raw==='number'||typeof raw==='string'?String(raw).trim():'';if(!/^[+]?[0-9]+$/.test(s)||!Number.isSafeInteger(Number(s))||Number(s)<=0){json(res,400,{error:'bad finding id'});return true;}ids.push(Number(s));}
+   json(res,200,await ctx.findings.removeMany(ids));return true;
+  }
   if(detail&&req.method==='DELETE'){const id=Number(detail[1]);if(!await ctx.findings.remove(id)){json(res,404,{error:'finding not found'});return true;}json(res,200,{deleted:true,id});return true;}
   if(detail&&req.method==='PATCH'){
    const id=Number(detail[1]);let body:Record<string,any>;try{body=await readObject(req,Number.MAX_SAFE_INTEGER);for(const k of ['status','severity','name','vulnclass'])if(body[k]!=null&&typeof body[k]!=='string')throw new Error('invalid '+k);}catch(e){json(res,400,{error:'bad json: '+(e as Error).message});return true;}
