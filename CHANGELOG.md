@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2026.12.4 — 2026-12-23
+
+- **目标可达性预检与别名改写**：新增 `tasks/target-preflight.ts`，任务受理时对属于主机别名组（回环、`host.docker.internal`、Linux 默认网关、`GATYUSHA_HOST_ALIASES`）的目标做 TCP 探测；声明地址不可达而等价别名可达时，自动把 `web_targets`/`modeling_targets` 改写为可达地址并把映射写入 `tasks.target_aliases`（迁移 `0139_target_aliases_delivery.sql`），规划与 Worker 提示词同步注入该映射。`http_request` 在连接失败或收到 502/503/504 等网关错误时探测同主机别名，在错误或结果中返回可达地址提示，避免 Worker 长时间重试容器内不可达的 `127.0.0.1`。
+- **交付提交契约与结案校验**：新增 `tasks/delivery.ts`，从原始请求解析提交契约（如 `/vuln`、`range_code`、POST + application/json）。发现被独立复核为 `verified` 后，宿主自动创建或把已有的提交意图提升为 `origin=delivery`、`scheduling_class=unlock`、优先级 9，避免提交工作排在大量普通意图之后被饿死；`completion-review` 在尚无成功 POST 提交回执（2xx 且响应 `success:true`）时拒绝结案，并把提交 POST 纳入结案 revision，GET 或失败 POST 均不计为成功。规划/目标/Worker 提示词同步说明提交方法与字段要求。
+- **资产去重与覆盖统计别名修正**：`source-writes.ts` 写入 service/endpoint 的 URL 与 IP 时按主机别名组规范化（回环组统一为 `127.0.0.1`），`localhost`、`127.0.0.1` 与网关别名登记为同一资产；`receiptTargetsAsset` 支持别名主机匹配（仍要求协议、端口与路径前缀一致），使别名地址取得的执行回执能正确计入规范资产的实测覆盖。
+- **测试**：新增 `target-preflight`、`delivery-contract`、`asset-alias-dedup` 用例并扩充 `task-web-targets` 的受理预检用例；后端类型检查与相关回归测试通过。
+
 ## 2026.12.3 — 2026-12-23
 
 - **LLM 端点级并发闸门**：`endpoint-budget.ts` 新增按端点/账号共享的并发信号量（planner、worker、chat、reporter 共用，默认上限 4，可通过 `GATYUSHA_LLM_MAX_CONCURRENCY` 或 profile `retry.endpoint_concurrency` 调整），`profile-wire.ts` 在请求期间占用槽位；收到 HTTP 429/503 或网关文本型并发错误（如 `Concurrency limit exceeded for user`）时按 AIMD 降低并发并进入退避冷却，成功后逐步恢复；未产生任何已发送事件前在调用内自动重试并发错误。
