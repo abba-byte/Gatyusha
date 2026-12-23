@@ -272,7 +272,10 @@ async function createHostedSessionInternal(
   // on the next turn. Pi's session log can contain additional custom entries.
   let currentContextMessages:readonly unknown[]=[];
   const indexedTools=contextIndex?createContextTools(contextIndex,worksets,{canReadFacts,
-    checkpointHost:async state=>({...checkpointHost(currentContextMessages),pinnedTools:await contextIndex.pinTools(state,currentContextMessages)})}):[];
+    checkpointHost:async state=>{
+      const {pinnedTools,dropped}=await contextIndex.pinTools(state,currentContextMessages);
+      return {...checkpointHost(currentContextMessages),pinnedTools,droppedTools:dropped};
+    }}):[];
   const taskModel=args.activity?.taskId&&['planner','worker','mainagent'].includes(args.kind)
     ?new TaskModelResolver(pool,config,runtime,args.activity.taskId,policy?.ctx.agentKey??args.kind):undefined;
   const initialSelection=await taskModel?.current();
@@ -556,7 +559,7 @@ async function createHostedSessionInternal(
             framePresent:!frameText||!restorePlannerFrame(messages,frameText).restored,
             checkpointStatus:checkpoint?.status,externalizedResults:history.stats.externalizedResults}});
           sending=true;
-          return baseline(original);
+          return baseline(original.map(withToolCallId));
         }
         args.plannerReads?.sync(messages);
         const phasePolicy=stagePolicy(stage,config.context);
@@ -565,7 +568,7 @@ async function createHostedSessionInternal(
           projectedHistoryBytes:Buffer.byteLength(JSON.stringify(messages)),indexedCharacters:history.stats.indexedCharacters,
         };
         sending=true;
-        const output=await withCallContext(callPolicy,()=>stream(model,{...context,messages},options));
+        const output=await withCallContext(callPolicy,()=>stream(model,{...context,messages:messages.map(withToolCallId)},options));
         const capture=output.result.bind(output);
         let completed:ReturnType<typeof capture>|undefined;
         output.result=()=>completed??=(async()=>{const result=await capture();
@@ -612,6 +615,19 @@ async function createHostedSessionInternal(
     const payload={...budgetEnd};budgetEnd=undefined;
     if(args.activity)payload._activity={...args.activity,runId:sessionId,ordinal:ordinal++};
     persistEvent('agent_run_end',payload);
+  };
+  // The provider serializer drops toolCallId from the wire (only the prefix
+  // survives as call_id), so the model never sees the ID it must cite in
+  // evidence_refs. Echo it on every receipt that carries no context marker.
+  const withToolCallId=<T extends {role?:string;toolCallId?:string;content?:unknown}>(m:T):T=>{
+    if(m?.role!=='toolResult'||!m.toolCallId||!Array.isArray(m.content))return m;
+    const blocks=m.content as {type?:string;text?:string}[];
+    if(blocks.some(b=>b?.type==='text'&&typeof b.text==='string'&&b.text.includes('"tool_call_id"')))return m;
+    const marker=`[tool_call_id: ${m.toolCallId}]`;
+    const index=blocks.findIndex(b=>b?.type==='text'&&typeof b.text==='string');
+    if(index<0)return {...m,content:[{type:'text',text:marker},...blocks]} as T;
+    const target=blocks[index]!;
+    return {...m,content:blocks.map((b,i)=>i===index?{...b,text:marker+'\n'+b.text}:b)} as T;
   };
   const unsubscribe = created.session.subscribe((ev) => {
     if(contextIndex&&ev.type==='tool_execution_end'&&ev.toolCallId&&Array.isArray((ev.result as {content?:unknown})?.content)){
