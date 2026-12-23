@@ -1,5 +1,9 @@
 # 更新日志
 
+## 2026.12.8 — 2026-12-23
+
+- **修复免费联网搜索在受限网络下不可用**：搜索脚本不再只依赖 ddgs（DuckDuckGo/Startpage 等站点在部分网络不可达，且默认 Bing 引擎被 ddgs 禁用）；改为在未配置代理时依次尝试 360 搜索与 Bing RSS，再回退 ddgs；配置代理时优先通过代理执行 ddgs，失败后再回退直连引擎。设置页“测试当前配置”与 `web_search` 工具均受益，搜索超时调整为 35 秒。
+
 ## 2026.12.7 — 2026-12-23
 
 - **修复系统配置“检测/测试”提示 `not_found`**：补全后端缺失的 `POST /api/settings/python/detect` 与 `POST /api/settings/web-search/test` 接口。

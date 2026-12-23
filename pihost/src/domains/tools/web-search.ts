@@ -7,8 +7,88 @@ import { registerTool, type ToolContext, type GateOptions } from "./gate.ts";
 import { assembleTools } from "./assembly.ts";
 import { proxyAgent, validateGlobalProxy } from "../traffic/network.ts";
 const exec = promisify(execFile);
-const script =
-  "import json,sys\nfrom ddgs import DDGS\np=json.loads(sys.argv[1])\nr=DDGS(proxy=p.get('proxy') or None,timeout=12).text(p['query'],max_results=p['limit'],backend='auto')\nprint(json.dumps(r,ensure_ascii=False))";
+// 免费搜索脚本：按网络可达性依次尝试 360 搜索、Bing RSS 与 ddgs；
+// 容器内 DuckDuckGo/Startpage 等站点经常不可达，但 360 与 Bing 可直连。
+const script = `
+import gzip, json, re, sys, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
+from lxml import html
+
+payload = json.loads(sys.argv[1])
+query = payload["query"]
+limit = max(1, int(payload.get("limit") or 5))
+proxy = (payload.get("proxy") or "").strip()
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
+
+def clean(value):
+    return re.sub(r"\\s+", " ", value or "").strip()
+
+def fetch(url, timeout=8):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
+    if proxy.startswith(("http://", "https://")):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        resp = opener.open(req, timeout=timeout)
+    else:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    with resp:
+        data = resp.read()
+        if resp.headers.get("Content-Encoding") == "gzip":
+            data = gzip.decompress(data)
+        return data.decode("utf-8", "ignore")
+
+def search_so360():
+    doc = html.fromstring(fetch("https://www.so.com/s?q=" + urllib.parse.quote(query)))
+    rows = []
+    for li in doc.xpath("//li[contains(@class,'res-list')]"):
+        a = li.xpath(".//h3//a")
+        if not a:
+            continue
+        href = (a[0].get("data-mdurl") or a[0].get("href") or "").strip()
+        title = clean("".join(a[0].itertext()))
+        if not href.startswith("http") or not title:
+            continue
+        body = clean("".join(li.xpath(".//p//text()") or li.xpath(".//div[contains(@class,'res-desc')]//text()")))
+        rows.append({"title": title, "href": href, "body": body})
+    return rows
+
+def search_bing():
+    root = ET.fromstring(fetch("https://cn.bing.com/search?format=rss&count=10&q=" + urllib.parse.quote(query)))
+    rows = []
+    for item in root.findall(".//item"):
+        href = (item.findtext("link") or "").strip()
+        title = clean(item.findtext("title"))
+        if not href.startswith("http") or not title:
+            continue
+        rows.append({"title": title, "href": href, "body": clean(item.findtext("description"))})
+    return rows
+
+def search_ddgs(backends):
+    from ddgs import DDGS
+    found = DDGS(proxy=proxy or None, timeout=8).text(query, max_results=limit, backend=backends)
+    rows = []
+    for item in found or []:
+        href = str(item.get("href") or item.get("url") or "").strip()
+        title = clean(str(item.get("title") or ""))
+        if not href.startswith("http") or not title:
+            continue
+        rows.append({"title": title, "href": href, "body": clean(str(item.get("body") or item.get("description") or ""))})
+    return rows
+
+def try_search(fn):
+    try:
+        return fn() or []
+    except Exception:
+        return []
+
+rows = []
+if proxy:
+    rows = try_search(lambda: search_ddgs("duckduckgo,brave"))
+if not rows:
+    rows = try_search(search_so360) or try_search(search_bing)
+if not rows:
+    rows = try_search(lambda: search_ddgs("duckduckgo"))
+print(json.dumps(rows[:max(limit, 8)], ensure_ascii=False))
+`;
 const SEARCH_KEYS = [
   "settings.web_search_enabled",
   "settings.web_search_backend",
@@ -51,11 +131,11 @@ async function performSearch(
   }
   if (backend === "ddgs") {
     try {
-      const timeout = AbortSignal.timeout(25000);
+      const timeout = AbortSignal.timeout(35000);
       const result = await exec(
         options.interpreter || process.env.GATYUSHA_SEARCH_PYTHON || "python3",
         ["-c", script, JSON.stringify({ query, limit, proxy })],
-        { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, timeout: 25000, maxBuffer: 1024 * 1024 },
+        { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, timeout: 35000, maxBuffer: 1024 * 1024 },
       );
       const rows = JSON.parse(result.stdout);
       return Array.isArray(rows) ? rows : [];
