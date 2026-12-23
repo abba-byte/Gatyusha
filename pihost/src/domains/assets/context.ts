@@ -32,7 +32,7 @@ export class AssetContextService{
   // scoped assets at all. Tell the caller which, and how to proceed.
   if(taskId>0){
    const scoped=Number((await this.pool.query(`WITH ${statements.scopeTargetCTE} SELECT count(*)::int c FROM target`,[taskId])).rows[0]?.c??0);
-   if(!scoped)return {count:0,assets:null,note:'本任务当前没有已登记资产，任何 dsl 查询都会返回空。这不是查询条件写错。请直接用 http_request/Bash 等执行工具访问目标，执行回执本身即可作为覆盖证据；如果目标需要先登记为资产，用 insert_assets 登记后再引用其 id。'};
+   if(!scoped)return {count:0,assets:null,note:'本任务当前没有已登记资产，任何 dsl 查询都会返回空。这不是查询条件写错，也不能只靠执行回执计入实测覆盖：请先用 insert_assets 登记目标入口（service/endpoint/ip/子域），再用 list_assets 取得真实 id；record_fact 计入实测覆盖必须同时提供 asset_ids 与 validation.tool_call_ids，仅查阅资料或未关联资产时不要提供 validation。'};
    return {count:0,assets:null,note:`本任务范围内共有 ${scoped} 个资产，但没有匹配该 dsl 的项。可放宽条件（去掉 dsl 改用 id，或换成 ip=、url= 等更短的模糊词），也可先调用 list_untested_assets 查看尚未测试的资产及其 id。`};
   }
   return {count:0,assets:null};

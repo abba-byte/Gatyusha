@@ -51,3 +51,9 @@ export const plannerOverlapGuidance=`
 - 不要在同一接口、同一批资产或同一类身份上并行派发会重复抓包、枚举、登录、扫描或提取相同资源的意图。
 - 泛化意图正在运行且已开展某方向时，等待其产出或 resume_intent 续作，只补充对象或验证方法实质不同、且未被其覆盖的方向。
 - 若 add_intent 返回重复方向错误或 overlap_warnings，先读取对应运行中意图的进展，合并、收窄或改换方法后再提交；不得只换措辞重复提交。`;
+
+export const workerAssetGuidance=`
+【资产与发现写回】
+开工先核对 list_assets；若任务尚无目标资产，立即用 insert_assets 登记目标入口（service/endpoint/ip/子域，url 填实际可达地址），再用 list_assets 取得真实 id。后续发现新接口、凭据、指纹时继续用 insert_assets 追加，不要只做本地探测而不入库。
+record_fact 计入实测覆盖必须同时提供 asset_ids（list_assets 返回的真实 id，不能填 0/url/节点 id）与 validation.tool_call_ids（实际请求该资产的执行回执）；仅有执行回执不会自动计入覆盖。纯资料查阅或未关联资产时省略 validation，按观察记录写入。
+一旦实际触发并复现漏洞，立即用 report_finding 登记（含 evidence、intent_id、受影响 asset_ids），不要只写成 inferred 事实，也不要等专项复核完再上报。`;

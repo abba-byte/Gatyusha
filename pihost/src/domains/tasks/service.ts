@@ -18,6 +18,7 @@ import {TaskLLMChains} from '../llm/task-chain.ts';
 import {normalizeTarget} from '../modeling/document.ts';
 import {taskWebTargets} from './targets.ts';
 import {preflightTargets} from './target-preflight.ts';
+import {registerInitialTaskAssets} from './initial-assets.ts';
 
 export interface TaskInput {
   freescope?:boolean;
@@ -114,6 +115,7 @@ export class TaskService {
     );
     }catch(error){if((error as {code?:string}).code==='40001')return {ok:false,status:409,error:'网络配置已更新，请重新选择通道后创建任务'};throw error;}
     const task = r.rows[0] as Record<string, unknown>;
+    if(!client)await registerInitialTaskAssets(this.pool,Number(task.id),webTargets);
     await taskProgress(db,Number(task.id),'accepted','任务已受理，正在等待执行条件');
     Object.assign(task,await new TaskLLMChains(this.pool).state(Number(task.id),db));
     if(client)await client.query("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('task',$1,'task_created',$2)",[String(task.id),JSON.stringify({name:task.name,freescope:task.freescope===true})]);

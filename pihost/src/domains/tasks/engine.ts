@@ -82,7 +82,7 @@ import {registerTraceTools,TRACE_TOOLS} from '../activity/tools.ts';
 import {TaskModelResolver} from '../llm/profile-runtime.ts';
 import {EfficiencySupervisor,efficiencyDecision,type ProgressSample} from './efficiency.ts';
 import {observeStallReview} from './stall-review.ts';
-import {goalEfficiencyGuidance,plannerEfficiencyGuidance,plannerReverseGuidance,explorationAutonomyGuidance,plannerDecisionGuidance,plannerOverlapGuidance} from './execution-guidance.ts';
+import {goalEfficiencyGuidance,plannerEfficiencyGuidance,plannerReverseGuidance,explorationAutonomyGuidance,plannerDecisionGuidance,plannerOverlapGuidance,workerAssetGuidance} from './execution-guidance.ts';
 import {WorkerHandoffs,HANDOFF_TOOLS} from './handoff.ts';
 import {ReverseProxies} from '../reverse/proxy.ts';
 import {registerReverseTools,REVERSE_PROXY_TOOLS,reverseWorkerGuidance} from '../reverse/tools.ts';
@@ -1283,7 +1283,7 @@ export class TaskEngine {
       if(producerModel)await control(()=>this.pool.query('UPDATE exploration_nodes SET producer_model=$2 WHERE id=$1 AND task_id=$3',[intentId,producerModel,run.taskId]));
       const deliveryNote=deliveryGuidance(deliveryContract(task));
       const aliasNote=Array.isArray(task?.target_aliases)&&task.target_aliases.length?`\n【可达目标别名】${JSON.stringify(task.target_aliases)}；声明的目标地址从当前执行环境不可达时改用 reachable 地址（主机别名匹配已启用，回执按可达地址记录即可）。`:'';
-      h = await createHostedSession(this.pool, this.config, {kind:'worker', businessId:`task-${run.taskId}-intent-${intentId}`,cwd:taskWorkDir(this.config,run.taskId,intentId),systemPrompt:spec.systemPrompt+explorationAutonomyGuidance+ADAPTIVE_WORKER_GUIDANCE+REASONING_WORKER_GUIDANCE+EXPERIENCE_WORKER_GUIDANCE+WINDOWS_GUIDANCE+ANDROID_GUIDANCE+BROWSER_GUIDANCE+(await extensionAvailable('fingerprints',run.taskId)?FINGERPRINT_GUIDANCE:'')+(await extensionAvailable('pocs',run.taskId)?POC_GUIDANCE:'')+MODELING_GUIDANCE+continuousGuidance(task)+artifactSpec(taskWorkDir(this.config,run.taskId,intentId),true)+TRAFFIC_GUIDANCE+reverseWorkerGuidance+deliveryNote+aliasNote+'\n用提供的工具完成任务，真实观察用 record_fact 写回探索图；漏洞用 report_finding 登记。\n业务模型目录：'+JSON.stringify(await this.modeling.catalog(run.taskId))+'\n操作约束：'+JSON.stringify(constraints),...producerProfile,customTools:await this.workerTools(run,intentId,generation,signal,workerName),activity:{taskId:run.taskId,nodeId:intentId,worker:workerName}});
+      h = await createHostedSession(this.pool, this.config, {kind:'worker', businessId:`task-${run.taskId}-intent-${intentId}`,cwd:taskWorkDir(this.config,run.taskId,intentId),systemPrompt:spec.systemPrompt+workerAssetGuidance+explorationAutonomyGuidance+ADAPTIVE_WORKER_GUIDANCE+REASONING_WORKER_GUIDANCE+EXPERIENCE_WORKER_GUIDANCE+WINDOWS_GUIDANCE+ANDROID_GUIDANCE+BROWSER_GUIDANCE+(await extensionAvailable('fingerprints',run.taskId)?FINGERPRINT_GUIDANCE:'')+(await extensionAvailable('pocs',run.taskId)?POC_GUIDANCE:'')+MODELING_GUIDANCE+continuousGuidance(task)+artifactSpec(taskWorkDir(this.config,run.taskId,intentId),true)+TRAFFIC_GUIDANCE+reverseWorkerGuidance+deliveryNote+aliasNote+'\n用提供的工具完成任务，真实观察用 record_fact 写回探索图；漏洞用 report_finding 登记。\n业务模型目录：'+JSON.stringify(await this.modeling.catalog(run.taskId))+'\n操作约束：'+JSON.stringify(constraints),...producerProfile,customTools:await this.workerTools(run,intentId,generation,signal,workerName),activity:{taskId:run.taskId,nodeId:intentId,worker:workerName}});
       run.sessions.add(h);
       work.session=h;
       if (signal.aborted||!(await this.admitted(run, generation))) return;

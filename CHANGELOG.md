@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026.12.17 — 2026-12-23
+
+- **资产与发现入库链解冻**：此前任务创建只写入 `web_targets`/`target_aliases` 而不登记 `assets`/`task_scope`，`list_assets` 空返回又提示“执行回执本身即可作为覆盖证据”，与 `record_fact` 强制要求 `asset_ids` 的校验矛盾，导致 Worker 跳过 `insert_assets`、实测覆盖和漏洞上报长期为 0。
+  - 任务创建后自动把 `web_targets` 中的入口地址（按 origin 去重）登记为 `service` 资产并写入 `task_scope`，`list_assets` 开工即有真实 id；批量创建走事务的路径不受影响。
+  - 修正 `list_assets` 空返回提示：明确仅靠执行回执不能计入覆盖，必须先 `insert_assets` 登记目标并获得真实 `asset_ids`，再配合 `validation.tool_call_ids` 写回事实。
+  - 新增 Worker 运行时引导 `workerAssetGuidance`：开工先核对/登记入口资产，实测覆盖绑定 `asset_ids`，确认漏洞立即 `report_finding`，无需等待专项复核。该引导拼在可编辑角色提示词之后，不覆盖用户已保存的提示词版本。
+- **测试**：新增 `tests/initial-task-assets.test.ts`，覆盖初始资产登记、幂等性、范围写入与空清单提示文案。
+
 ## 2026.12.16 — 2026-12-23
 
 - **删除任务的建模事件不再残留**：`cleanupTaskRows` 除 `task`/conversation 事件范围外，同时按 `business_kind='modeling' AND business_id=任务ID` 清理建模任务自身的事件账本；`cleanupOrphanModelingData` 回收孤儿建模子任务时同样适用。此前删除建模任务后，`modeling_created`/`modeling_linked`/`modeling_failed` 等事件会留在 `business_events` 中。
