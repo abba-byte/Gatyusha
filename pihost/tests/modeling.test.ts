@@ -27,7 +27,7 @@ import {TaskChatService} from '../src/domains/tasks/chat.ts';
 import {SkillsService} from '../src/domains/skills/service.ts';
 import {McpService} from '../src/domains/mcp/service.ts';
 import {chatToolsFor,registerPlatformTools} from '../src/domains/tools/platform.ts';
-import {probeModelingEntrance,modelingRunBudget} from '../src/domains/modeling/execution.ts';
+import {probeModelingEntrance,modelingRunBudget,MODELING_EXECUTION_GUIDANCE,MODELING_SETTLEMENT_PROMPT} from '../src/domains/modeling/execution.ts';
 import type {AppContext} from '../src/api/server.ts';
 import type {PihostConfig} from '../src/config.ts';
 
@@ -274,8 +274,13 @@ test('queued modeling keeps its full execution budget and reserves time for a bo
   const job=await service.request({target:'https://queued-budget.test',queued:true});
   const queued=(await pool.query('SELECT first_run_at,deadline_at,timeout_seconds FROM tasks WHERE id=$1',[job.task_id])).rows[0];
   assert.equal(queued.first_run_at,null);assert.equal(queued.deadline_at,null);assert.equal(queued.timeout_seconds,900);
-  const budget=modelingRunBudget(900000,900,0);assert.ok(budget.seconds+budget.settlementSeconds<900);assert.equal(budget.settlementSeconds,60);
-  const short=modelingRunBudget(30000,900,0);assert.ok(short.seconds+short.settlementSeconds<=30);
+  const budget=modelingRunBudget(900000,900,0);assert.ok(budget.seconds+budget.settlementSeconds<900);assert.equal(budget.settlementSeconds,120);
+  const short=modelingRunBudget(30000,900,0);assert.ok(short.seconds+short.settlementSeconds<=30);assert.equal(short.settlementSeconds,7);
+  const tiny=modelingRunBudget(20000,900,0);assert.ok(tiny.settlementSeconds<tiny.seconds);
+  assert.match(MODELING_EXECUTION_GUIDANCE,/20 个以上路径/);
+  assert.match(MODELING_EXECUTION_GUIDANCE,/actuator\/mappings/);
+  assert.match(MODELING_SETTLEMENT_PROMPT,/立即调用 api_model_done/);
+  assert.match(MODELING_SETTLEMENT_PROMPT,/禁止再次提交草稿/);
 });
 
 test('an unreachable entrance fails before any model call, records the cause and preserves a retry draft',async()=>{
@@ -344,8 +349,8 @@ test('modeler turn budget enters a network-free settlement and publishes the sav
   const engine=new TaskEngine(pool,config,{modelingProbe:syntheticEntrance,agents:new AgentsService(pool,dlq),assets:new AssetsService(pool,dlq),findings:new FindingsService(pool,dlq),intercept:new InterceptService(pool,dlq),settingsConsumers:null});engines.push(engine);
   try{
     const job=await engine.modeling.request({target:'https://settlement-fixture.test'});await waitFor(async()=>(await engine.modeling.get(job.task_id)).status==='done');
-    const settled=mock.state.calls.filter(call=>JSON.stringify(call.body?.messages).includes('现在停止扩展建模范围'));
-    assert.ok(settled.length);const names=(settled[0].body?.tools as {name:string}[]).map(t=>t.name);assert.ok(names.includes('api_model_done'));assert.ok(!names.includes('http_request'));assert.ok(!names.includes('Bash'));
+    const settled=mock.state.calls.filter(call=>JSON.stringify(call.body?.messages).includes('收尾最后一步：立即调用 api_model_done'));
+    assert.ok(settled.length);const names=(settled[0].body?.tools as {name:string}[]).map(t=>t.name);assert.ok(names.includes('api_model_done'));assert.ok(!names.includes('http_request'));assert.ok(!names.includes('Bash'));assert.ok(!names.includes('api_model_submit'));
     assert.equal((await engine.modeling.get(job.task_id)).versions.length,1);
   }finally{await pool.query("UPDATE agents SET max_turns=0 WHERE key='modeler'");await engine.shutdown();resetPiRuntime();mock.server.closeAllConnections();await new Promise<void>(r=>mock.server.close(()=>r()));}
 });

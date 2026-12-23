@@ -52,9 +52,17 @@ export function startMockAnthropic(
       const names=((parsed.tools??[]) as {name:string}[]).map(t=>t.name);
       // Fixed toolCalls sequences belong to workers, not planners/goals.
       const modeler=names.includes('api_model_submit');
-      const worker=!modeler&&(names.includes('http_request')||names.includes('insert_assets'));
+      // Settlement keeps only api_model_done available; the fixture must still
+      // recognize that phase so it can publish instead of looping on text.
+      const settling=!modeler&&names.includes('api_model_done');
+      const worker=!modeler&&!settling&&(names.includes('http_request')||names.includes('insert_assets'));
       if (worker) withToolsCount += 1;
       let toolCall = opts.tool ? opts.tool(parsed,n) : worker ? opts.toolCalls?.[withToolsCount - 1] : undefined;
+      if(settling&&!toolCall){
+        const messages=parsed.messages as {content:{type:string;name?:string}[]}[];
+        const used=(name:string)=>messages.some(m=>m.content.some(c=>c.type==='tool_use'&&c.name===name));
+        if(!used('api_model_done'))toolCall={name:'api_model_done',input:{summary:'仅覆盖本地协议夹具接口；无真实目标探测或验证'}};
+      }
       if(modeler&&!toolCall){
         const messages=parsed.messages as {content:{type:string;name?:string}[]}[];
         const used=(name:string)=>messages.some(m=>m.content.some(c=>c.type==='tool_use'&&c.name===name));

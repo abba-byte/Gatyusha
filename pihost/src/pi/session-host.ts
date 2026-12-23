@@ -414,8 +414,11 @@ async function createHostedSessionInternal(
     if(key==='modeler'){
       const modeled=modelingRunBudget(clock?new Date(clock).getTime():0,ownSeconds);
       return {maxTurns:Math.max(0,Number(row?.max_turns)||0),runSeconds:modeled.seconds,
-        settlement:{prompt:MODELING_SETTLEMENT_PROMPT,maxTurns:Number(row?.wrapup_max_turns)>0?Number(row.wrapup_max_turns):3,runSeconds:modeled.settlementSeconds,
-          disabledTools:uniqueTools.filter(t=>!['api_model_submit','api_model_done','api_model_read','Read','Write','LS'].includes(t.name)).map(t=>t.name)}};
+        settlement:{prompt:MODELING_SETTLEMENT_PROMPT,maxTurns:Number(row?.wrapup_max_turns)>0?Number(row.wrapup_max_turns):2,runSeconds:modeled.settlementSeconds,
+          // Settlement must only publish the already-submitted draft. Letting the
+          // modeler keep api_model_submit/api_model_read open caused last-minute
+          // "diff patch" loops that consumed the wrap-up window without api_model_done.
+          disabledTools:uniqueTools.filter(t=>t.name!=='api_model_done').map(t=>t.name)}};
     }
     const duration=clampRunSeconds(clock?new Date(clock).getTime():0,taskPolicy.freescope?(key==='planner'?efficiency.plannerRunSeconds:0):ownSeconds);
     const taskPrompt=goTrim(String(row?.task_timeout_wrapup_prompt??''))?String(row.task_timeout_wrapup_prompt):defaults.task_timeout;
