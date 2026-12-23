@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026.12.3 — 2026-12-23
+
+- **LLM 端点级并发闸门**：`endpoint-budget.ts` 新增按端点/账号共享的并发信号量（planner、worker、chat、reporter 共用，默认上限 4，可通过 `GATYUSHA_LLM_MAX_CONCURRENCY` 或 profile `retry.endpoint_concurrency` 调整），`profile-wire.ts` 在请求期间占用槽位；收到 HTTP 429/503 或网关文本型并发错误（如 `Concurrency limit exceeded for user`）时按 AIMD 降低并发并进入退避冷却，成功后逐步恢复；未产生任何已发送事件前在调用内自动重试并发错误。
+- **瞬时错误分类与退避**：新增 `llm/error-classification.ts` 区分容量/网络类瞬时错误与语义类终态错误。报告作业 `finding_report_jobs` 遇到限流、并发超限、超时或连接类错误时不再消耗 attempts、不再在 3 次后落 `failed`，而是记录 `transient_failures` 并指数退避重新排队；任务意图重试对瞬时错误不消耗 attempts、写入 `not_before` 延迟领取，顶层 `seed` 意图永不自动 `exhausted`。新增迁移 `0138_transient_retry_backoff.sql`（`exploration_nodes.not_before/transient_failures`、`finding_report_jobs.transient_failures`）。
+- **surface 主机别名匹配**：新增 `tasks/surface.ts`，将回环地址（`127.0.0.1`、`localhost`、`::1`）、`host.docker.internal`、Linux 默认网关及 `GATYUSHA_HOST_ALIASES` 配置的别名组视为同一目标主机；`evidence-receipts.ts` 与 `hypotheses.ts` 统一复用同一匹配实现，修复假设/资产验收因容器内外主机名不同而永久无法匹配的问题。
+- **checkpoint 工具结果持久化**：工具执行结束时将结果写入 `context_documents`（`SessionContextIndex.rememberToolResult`）；`pinTools` 在当前上下文窗口缺失（已被 compaction 移出）时按 `source_key` 回退查询持久化结果，避免跨 compaction 保存检查点反复失败。
+- **测试**：新增 `llm-endpoint-concurrency`、`surface-aliases` 用例，扩充 `task-host`、`finding-report-jobs`、`context-worksets` 用例；后端类型检查通过。
+
 ## 2026.12.2 — 2026-12-22
 
 - **类型化推理与证据链收敛**：新增 `reasoning` 领域（`pihost/src/domains/reasoning/`）。封闭谓词词典与宿主规则目录支持严格规则和带 `absent` 缺省否定的 defeasible 规则（缺省前件仅以严格闭包为判定依据，闭包分两阶段计算）；提供 grounded 论证（支持 `a-to-b` / `both` 攻击方向）、证明树、证明义务与主张异议；`certify_convergence` 生成可离线复验的证书摘要（含证明树、规则与前提快照）。
