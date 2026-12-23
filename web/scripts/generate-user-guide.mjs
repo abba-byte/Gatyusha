@@ -10,7 +10,10 @@ export function generateUserGuide() {
   const articles = index.map((topic) => {
     if (!/^[a-z][a-z-]*$/.test(topic.id) || seen.has(topic.id)) throw new Error("Invalid guide topic: " + topic.id);
     seen.add(topic.id);
-    const content = fs.readFileSync(path.join(source, topic.id + ".md"), "utf8").trim();
+    const content = fs
+      .readFileSync(path.join(source, topic.id + ".md"), "utf8")
+      .replace(/\r\n/g, "\n")
+      .trim();
     if (!content.startsWith("# " + topic.title + "\n")) throw new Error("Guide title mismatch: " + topic.id);
     return { ...topic, content };
   });
