@@ -92,12 +92,21 @@ export async function completeWorkerIntent(pool:Pool,taskId:number,intentId:numb
  }catch(error){await c.query('ROLLBACK');throw error;}finally{c.release();}
 }
 
-export async function markWorkerIncomplete(pool:Pool,taskId:number,intentId:number,result?:WorkerResult,reason?:string){
+export async function markWorkerIncomplete(pool:Pool,taskId:number,intentId:number,result?:WorkerResult,reason?:string,context?:{stopReason?:string;lastTool?:string;nudged?:boolean}){
  const outcome=result?.outcome==='blocked'?'blocked':'partial',why=reason??(result?.outcome==='blocked'?'worker_conditions_missing':result?'worker_partial':'worker_result_missing');
- const message=result?.summary??'Worker会话已结束，但未提交当前意图的显式验收结果；需规划复审或续作';
+ // Keep the real stop reason instead of a generic sentence: the planner needs
+ // to know whether the model crashed, stalled on a tool, or simply forgot the
+ // handoff (and whether a nudge was already spent on it).
+ const detail=[context?.stopReason?`stopReason=${context.stopReason}`:'',context?.lastTool?`last_tool=${context.lastTool}`:'',context?.nudged?'after_finish_nudge':''].filter(Boolean).join('; ');
+ const base=result?.summary??'Worker会话已结束，但未提交当前意图的显式验收结果；需规划复审或续作';
+ const message=detail?`${base}（${detail}）`:base;
+ // A result-less block still owes the planner a resume pointer; an empty
+ // next_step leaves nothing to act on.
+ const nextStep=result?.next_step||(result?'':'核对已有检查点与已产生的观察，决定继续该方向或改用其他方法后重新派发');
+ const completion={...(result??{}),outcome,summary:message,next_step:nextStep,blockers:result?.blockers??'',evidence_ids:result?.evidence_ids??[],review_required:true,...(detail?{diagnostic:detail}:{})};
  const row=await pool.query(`UPDATE exploration_nodes SET state='blocked',blocked_reason=$3,last_error=$4,claimed_by=NULL,claimed_at=NULL,completed_at=now(),updated_at=now(),
   payload=jsonb_set(payload,'{worker_completion}',$5::jsonb) WHERE id=$1 AND task_id=$2 AND state='running'
-  AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=task_id AND t.status='running' AND NOT t.paused AND t.deleted_at IS NULL) RETURNING id`,[intentId,taskId,why,message,JSON.stringify({...result,outcome,summary:message,review_required:true})]);
+  AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=task_id AND t.status='running' AND NOT t.paused AND t.deleted_at IS NULL) RETURNING id`,[intentId,taskId,why,message,JSON.stringify(completion)]);
  return {changed:!!row.rowCount,reason:why,message};
 }
 export async function markWorkerBudgetBlocked(pool:Pool,taskId:number,intentId:number,budget:BudgetExit){

@@ -95,7 +95,14 @@ test('worker receipts bind to the current claim, preserve continuation, and reva
   assert.equal((await markWorkerBudgetBlocked(pool,taskId,other,budget)).changed,true);
   const limited=(await pool.query('SELECT state,attempts,payload FROM exploration_nodes WHERE id=$1',[other])).rows[0];
   assert.equal(limited.state,'blocked');assert.equal(limited.attempts,1);assert.equal(limited.payload.worker_completion.outcome,'budget_limited');assert.equal(limited.payload.worker_completion.settled,true);
-  const missing=await intent('no result');assert.equal((await markWorkerIncomplete(pool,taskId,missing)).reason,'worker_result_missing');
+  const missing=await intent('no result');
+  const missingBlocked=await markWorkerIncomplete(pool,taskId,missing,undefined,undefined,{stopReason:'stop',lastTool:'Bash',nudged:true});
+  assert.equal(missingBlocked.reason,'worker_result_missing');assert.match(missingBlocked.message,/stopReason=stop/);
+  const missingRow=(await pool.query('SELECT blocked_reason,last_error,payload FROM exploration_nodes WHERE id=$1',[missing])).rows[0];
+  assert.equal(missingRow.blocked_reason,'worker_result_missing');assert.equal(missingRow.last_error,missingBlocked.message);
+  assert.equal(missingRow.payload.worker_completion.outcome,'partial');assert.equal(missingRow.payload.worker_completion.review_required,true);
+  assert.ok(missingRow.payload.worker_completion.next_step,'a result-less block still gives the planner a resume pointer');
+  assert.equal(missingRow.payload.worker_completion.diagnostic,'stopReason=stop; last_tool=Bash; after_finish_nudge');
   const late=await intent('late result');await pool.query("UPDATE tasks SET status='failed' WHERE id=$1",[taskId]);
   assert.equal((await markWorkerIncomplete(pool,taskId,late)).changed,false);assert.equal((await markWorkerBudgetBlocked(pool,taskId,late,budget)).changed,false);
  }finally{await pool?.end();await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');await admin.end();}

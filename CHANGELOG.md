@@ -1,5 +1,11 @@
 # 更新日志
 
+## 2026.12.11 — 2026-12-23
+
+- **Worker 未提交结果时保留真实原因**：`markWorkerIncomplete` 新增 `stopReason`、`lastTool`、`nudged` 诊断上下文，把实际停止原因写入 `last_error` 与 `payload.worker_completion.diagnostic`；无结果的阻塞补默认 `next_step`，规划者不再只看到笼统的“未提交显式验收结果”。
+- **收尾前有界提醒**：Worker 回合结束却未调用 `finish_intent` 时，宿主追加一次收尾提示，要求其立即提交 `complete` / `partial` / `blocked`；仍未提交则按 `worker_result_missing` 阻塞，并记录是否已提醒（`after_finish_nudge`）。
+- **测试**：`worker-completion.test.ts` 增加诊断字段与兜底 `next_step` 断言；后端类型检查、`worker-completion` 与 `worker-integrity` 测试通过。
+
 ## 2026.12.10 — 2026-12-23
 
 - **旧 `deepseek` 搜索配置彻底归一**：后端在读取、测试与保存设置时均把历史 `deepseek` 值（含大小写差异）归一为内置免费搜索 `ddgs`；设置页加载与“测试当前配置”也会先归一，旧浏览器缓存页面提交 `deepseek` 时不再提示“搜索后端暂不支持”。

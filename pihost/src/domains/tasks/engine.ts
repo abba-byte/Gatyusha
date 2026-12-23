@@ -1244,7 +1244,7 @@ export class TaskEngine {
   private async runIntent(run: RunContext, intentId: number, generation: number,workerName:string,leaseOwner:string): Promise<void> {
     let h: HostedSession | null = null;
     let ok = false,dbInterrupted=false,incomplete=false,transientFailure=false;
-    let result:WorkerResult|undefined;
+    let result:WorkerResult|undefined,finishNudged=false;
     let budgetLimited:import('../../pi/budget.ts').BudgetExit|undefined;
     let routedFailure:import('../llm/task-stream.ts').RouterFailure|undefined;
     const work={taskId:run.taskId,abort:new AbortController(),session:undefined as HostedSession|undefined,steering:[] as string[],skipTools:0,finishing:false,knowledge:new KnowledgeInbox(),fingerprintRevision:-1,pocRevision:-1,modelingRevision:''};this.work.set(intentId,work);
@@ -1285,7 +1285,16 @@ export class TaskEngine {
       const completion=workerCompletion(last,h.budgetExit,result);
       if(completion==='budget_limited'){budgetLimited=h.budgetExit;return;}
       if(completion==='incomplete')throw new Error(last?.errorMessage || 'worker did not complete its response');
-      if(completion!=='complete'){incomplete=true;return;}
+      if(completion!=='complete'){
+        // A worker that stopped without finish_intent leaves no next_step for
+        // the planner to resume from. Give it one bounded turn to submit the
+        // handoff itself before the host records a result-less block.
+        const nudged=await this.nudgeFinishIntent(h,run,intentId,generation,signal,result);
+        finishNudged=!!nudged;
+        if(!nudged){incomplete=true;return;}
+        result=nudged;
+        if(nudged.outcome!=='complete'){incomplete=true;return;}
+      }
       await this.pool.query("UPDATE finding_verifications SET state='needs_evidence',summary='独立复核会话结束但未提交完整验证结论；原始发现保留',finished_at=now() WHERE review_intent_id=$1 AND state IN('pending','running')",[intentId]);
       await this.pool.query("UPDATE findings f SET verification_status='needs_evidence' FROM finding_verifications v WHERE v.finding_id=f.id AND v.review_intent_id=$1 AND v.state='needs_evidence' AND f.evidence_version=v.evidence_version",[intentId]);
       ok = true;
@@ -1322,7 +1331,11 @@ export class TaskEngine {
         const blocked=await markWorkerBudgetBlocked(this.pool,run.taskId,intentId,budgetLimited);
         if(blocked.changed)await this.emit(run.taskId,'intent_blocked',{intentId,reason:blocked.reason,message:blocked.message});
       } else if (incomplete) {
-        const blocked=await markWorkerIncomplete(this.pool,run.taskId,intentId,result);
+        // These are the last messages before dispose; keep the real stop reason
+        // so the blocked intent explains itself instead of a generic sentence.
+        const tail=h?.session.messages.filter(m=>m.role==='assistant').at(-1) as {stopReason?:string}|undefined;
+        const lastTool=(h?.session.messages??[]).filter(m=>m.role==='toolResult').at(-1) as {toolName?:string}|undefined;
+        const blocked=await markWorkerIncomplete(this.pool,run.taskId,intentId,result,undefined,{stopReason:tail?.stopReason,lastTool:lastTool?.toolName,nudged:finishNudged});
         if(blocked.changed)await this.emit(run.taskId,'intent_blocked',{intentId,reason:blocked.reason,message:blocked.message});
       } else if (ok&&result) {
         const done=await recoverControl(()=>completeWorkerIntent(this.pool,run.taskId,intentId,result!),run.abort.signal);
@@ -1337,6 +1350,22 @@ export class TaskEngine {
         if(result!=='unchanged')await this.emit(run.taskId,result==='requeued'?'intent_retry':'intent_exhausted',{intentId,transient:transientFailure});
       }
     }
+  }
+  /** One bounded turn asking a worker that stopped without finish_intent to
+   * submit its own handoff. Returns the result it wrote, or undefined when the
+   * nudge cannot run or the worker still writes nothing. */
+  private async nudgeFinishIntent(h:HostedSession,run:RunContext,intentId:number,generation:number,signal:AbortSignal,existing?:WorkerResult):Promise<WorkerResult|undefined>{
+    if(existing||signal.aborted||run.abort.signal.aborted||run.paused||h.budgetExit)return undefined;
+    if(!(await this.admitted(run,generation)))return undefined;
+    try{
+      // steer() only queues for a live run; after the turn has ended the worker
+      // needs a new prompt to actually respond.
+      await h.session.prompt('【收尾要求】本轮已结束但当前意图仍没有结构化结果，规划者无从接手。请立即调用 finish_intent 提交：已完成用 complete（需 acceptance 与当前 attempt 证据），仍有下一步用 partial 并写明 next_step，条件不足用 blocked 并写明 blockers。不要再发起新的探测或工具调用。');
+      await h.flushEvents();
+      if(h.modelFailure){console.warn('[worker] finish_intent nudge failed',h.modelFailure);return undefined;}
+      // The nudge may register observations but still forget the handoff.
+      return await recoverControl(()=>readWorkerResult(this.pool,run.taskId,intentId),signal).catch(()=>undefined);
+    }catch(error){console.warn('[worker] finish_intent nudge deferred',String(error));return undefined;}
   }
   private async runModeling(run:RunContext,task:TaskSnapshot):Promise<void>{
     while(!run.abort.signal.aborted){
