@@ -5,22 +5,25 @@ import { uiI18n, loadLanguage, getUILocale, tr, uiDate, uiNumber } from "./core"
 import { getGuideTopics, guideSections, guideTopic, searchGuide } from "../user-guide";
 import { workbenchItems as sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
-test("locale resolution maps supported regions and safely falls back to English", () => {
+test("locale resolution keeps only Simplified Chinese and English and falls back to English", () => {
+  assert.deepEqual([...LOCALES], ["zh-CN", "en"]);
   for (const [input, expected] of [
     ["zh-TW", "zh-CN"],
-    ["ja_JP", "ja"],
-    ["ko-KR", "ko"],
-    ["ar-SA", "ar"],
-    ["es-MX", "es"],
-    ["el-GR", "el"],
-    ["hi-IN", "hi"],
+    ["zh-CN", "zh-CN"],
+    ["zh", "zh-CN"],
     ["en-GB", "en"],
+    ["en", "en"],
+    ["ja_JP", "en"],
+    ["ko-KR", "en"],
+    ["ar-SA", "en"],
+    ["es-MX", "en"],
+    ["el-GR", "en"],
+    ["hi-IN", "en"],
     ["de-DE", "en"],
     ["", "en"],
   ])
     assert.equal(resolveLocale(input), expected);
-  assert.equal(directionFor("ar"), "rtl");
-  for (const lang of LOCALES.filter((v) => v !== "ar")) assert.equal(directionFor(lang), "ltr");
+  for (const lang of LOCALES) assert.equal(directionFor(lang), "ltr");
 });
 test("all bundled locales translate and interpolate without changing source values or guide anchors", async () => {
   await uiI18n.changeLanguage("zh-CN");
@@ -55,8 +58,6 @@ test("all bundled locales translate and interpolate without changing source valu
   assert.notEqual(JSON.stringify(sidebarItems), navChinese);
   // Missing translated keys fall back to the bundled English resource.
   uiI18n.addResource("en", "ui", "__fallback_fixture", "English fallback");
-  assert.equal(tr("__fallback_fixture"), "English fallback");
-  await uiI18n.changeLanguage("ar");
   assert.equal(tr("__fallback_fixture"), "English fallback");
   await uiI18n.changeLanguage("zh-CN");
 });

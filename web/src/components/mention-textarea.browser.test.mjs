@@ -299,11 +299,11 @@ test("real mention component isolates failures, retries, preserves input and kee
       },
     );
     await t.test(
-      "all eight UI languages keep the stable Chinese wire token and translated selection badge",
+      "both UI languages keep the stable Chinese wire token and translated selection badge",
       async () => {
         const { page, errors } = await mount(() => ({ page: { items: [record()] } }));
         try {
-          for (const locale of ["zh-CN", "en", "ja", "ko", "ar", "es", "el", "hi"]) {
+          for (const locale of ["zh-CN", "en"]) {
             await page.evaluate((locale) => window.setLanguage(locale), locale);
             const finding = await page.evaluate(() => window.kinds()[0]);
             await page.locator("textarea").fill("@");

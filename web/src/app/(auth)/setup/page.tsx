@@ -12,7 +12,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PasswordField } from "../_components/password-field";
 import { useAuthEntry, authErrorMessage } from "../_components/use-auth-entry";
-import { confirmSignInReporting, type SignInReportingChoice } from "@/lib/telemetry";
 
 export default function SetupPage() {
   "use no memo"; // Locale lookups depend on the active external language store.
@@ -26,7 +25,6 @@ export default function SetupPage() {
     [loading, setLoading] = useState(false);
   const [disclaimerVersion, setDisclaimerVersion] = useState<string | null>(null);
   const [disclaimerLocale,setDisclaimerLocale]=useState("zh-CN");
-  const [reportingChoice, setReportingChoice] = useState<SignInReportingChoice>(null);
   const busy = useRef(false);
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -48,9 +46,8 @@ export default function SetupPage() {
     setError("");
     try {
       const { token } = await api.initPassword(password, undefined, username.trim(), disclaimerVersion, disclaimerLocale);
-      const destination = await confirmSignInReporting(token, reportingChoice);
       auth.setToken(token);
-      window.location.replace(destination);
+      window.location.replace("/function/tasks");
     } catch (error) {
       setError(authErrorMessage(error));
     } finally {
@@ -130,7 +127,6 @@ export default function SetupPage() {
             disabled={loading}
             onChange={setDisclaimerVersion}
             onLocaleChange={setDisclaimerLocale}
-            onReportingChange={setReportingChoice}
           />
           {error && (
             <p className="gatyusha-entry-error" role="alert">

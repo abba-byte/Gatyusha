@@ -6,7 +6,7 @@ import path from "node:path";
 import ts from "typescript";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const locales = ["zh-CN", "en", "ja", "ko", "ar", "es", "el", "hi"];
+const locales = ["zh-CN", "en"];
 const read = (p) => readFileSync(path.join(root, p), "utf8").replace(/\r\n/g, "\n");
 const source = JSON.parse(read("src/locales/zh-CN.json"));
 const articles = JSON.parse(read("src/content/user-guide.json"));

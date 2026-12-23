@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { Pool } from "pg";
-export const DISCLAIMER_LOCALES = ["zh-CN", "en", "ja", "ko", "ar", "es", "el", "hi"] as const;
+export const DISCLAIMER_LOCALES = ["zh-CN", "en"] as const;
 const content = readFileSync(new URL("../../resources/legal/disclaimer.md", import.meta.url), "utf8").replace(
   /\r\n/g,
   "\n",

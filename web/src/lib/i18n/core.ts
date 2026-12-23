@@ -28,27 +28,8 @@ export function tr(source: unknown, values?: Record<string, unknown>) {
   if (typeof source !== "string") return source;
   return String(uiI18n.t(source, { ...values, defaultValue: source }));
 }
-const loaders = {
-  ja: () => import("@/locales/ja.json"),
-  ko: () => import("@/locales/ko.json"),
-  ar: () => import("@/locales/ar.json"),
-  es: () => import("@/locales/es.json"),
-  el: () => import("@/locales/el.json"),
-  hi: () => import("@/locales/hi.json"),
-};
-const pending = new Map<UILocale, Promise<void>>();
-export async function loadLanguage(locale: UILocale) {
-  if (uiI18n.hasResourceBundle(locale, "ui")) return;
-  let operation = pending.get(locale);
-  if (!operation) {
-    operation = (async () => {
-      const data = (await loaders[locale as keyof typeof loaders]()).default;
-      uiI18n.addResourceBundle(locale, "ui", data.messages, true, true);
-      uiI18n.addResourceBundle(locale, "guide", data.guides, true, true);
-    })().finally(() => pending.delete(locale));
-    pending.set(locale, operation);
-  }
-  await operation;
+export async function loadLanguage(_locale: UILocale) {
+  // Simplified Chinese and English are bundled in the initial chunk.
 }
 export function uiDate(value: string | number | Date, options?: Intl.DateTimeFormatOptions) {
   return new Date(value).toLocaleString(getUILocale(), options);

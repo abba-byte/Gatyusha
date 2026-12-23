@@ -95,12 +95,11 @@ ENV GATYUSHA_FINGERPRINT_ENGINE=/opt/gatyusha/test-tools/fingerprint-engine
 COPY --from=fingerprint-build /fingerprint-engine /opt/gatyusha/test-tools/fingerprint-engine
 COPY --from=network-build /usr/local/go/ /usr/local/go/
 COPY pihost/tests/ ./tests/
-COPY collector/server.mjs collector/schema.sql /opt/gatyusha/collector/
 COPY web/src/ /opt/gatyusha/web/src/
 COPY pihost/tsconfig.json ./
 
 FROM runtime-base AS core
-ARG GATYUSHA_VERSION=2026.12.5
+ARG GATYUSHA_VERSION=2026.12.6
 ARG GATYUSHA_COMMIT=local
 LABEL org.opencontainers.image.version=$GATYUSHA_VERSION org.opencontainers.image.revision=$GATYUSHA_COMMIT io.gatyusha.managed-updates="1" io.gatyusha.variant="core"
 COPY --from=frontend-build /build/web/out/ /opt/gatyusha/web/

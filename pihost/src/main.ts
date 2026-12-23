@@ -21,7 +21,6 @@ import path from "node:path";
 import { loadConfig } from "./config.ts";
 import { createPool,backgroundPool } from "./db/pool.ts";
 import { runMigrations } from "./db/migrate.ts";
-import {TelemetryService} from './domains/telemetry/service.ts';
 import { appendEvent,backfillDeadLetters, startBackfillLoop } from "./events/ledger.ts";
 import {bindToolReceiptJournal} from './domains/tools/gate.ts';
 import { AuthService, authKeyPath } from "./auth/service.ts";
@@ -363,10 +362,6 @@ appCtx.taskArchives = taskArchives;
 const stopArchives = startArchiveWorker(taskArchives);
 const stopStorage=startStorageLifecycle(config);
 const stopExperience=(await import('./domains/tasks/experience.ts')).startExperienceConsolidation(pool);
-const telemetry=new TelemetryService(pool);
-await telemetry.initialize();
-appCtx.telemetry=telemetry;
-const stopTelemetry=telemetry.start();
 void stopArchives;
 // 批次 1b：任务归档/删除 drain 与意图停止取消接入旁路运行时
 if (typeof (taskEngine as { attachSideRuntime?: unknown }).attachSideRuntime === "function") {
@@ -409,7 +404,7 @@ function shutdown(signal: string) {
   const schedulerDrain=scheduler.stop();
   server.close();
   server.closeAllConnections();
-  void Promise.all([activityDrain,stopTelemetry(),stallReviewFlight,fingerprints.close(),stopExperience(),stopStorage(),stopArchives(),notifier.stop(),findingRetests.shutdown(),findingReports.shutdown(),schedulerDrain,taskEngine.shutdown(), appCtx.conversations.shutdown(), appCtx.taskChat.shutdown()])
+  void Promise.all([activityDrain,stallReviewFlight,fingerprints.close(),stopExperience(),stopStorage(),stopArchives(),notifier.stop(),findingRetests.shutdown(),findingReports.shutdown(),schedulerDrain,taskEngine.shutdown(), appCtx.conversations.shutdown(), appCtx.taskChat.shutdown()])
     .then(() => taskBrowsers.shutdown()).then(() => networkChannels.close()).then(() => traffic.close()).then(async () => {bindTargetRoute(null);bindTrafficRuntime(null);await trafficFlow.drain();await logSink.stop();return pool.end();}).then(() => process.exit(0))
     .catch((e) => { console.error("[shutdown] drain failed", e); process.exit(1); });
   setTimeout(() => process.exit(1), 15_000).unref();

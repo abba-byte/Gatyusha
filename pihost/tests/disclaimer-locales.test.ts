@@ -32,7 +32,7 @@ test("notice acceptance is bound to the exact language and source revision read"
       false,
     );
   }
-  assert.equal(versions.size, 8);
+  assert.equal(versions.size, 2);
   assert.equal(acceptedDisclaimer({ disclaimer_accepted: true, disclaimer_version: disclaimer.version }), true);
   assert.equal(
     acceptedDisclaimer({
@@ -51,16 +51,16 @@ test("stale or changed legal translations fail closed to a verifiable source ver
     await mkdir(path.join(dir, "resources/legal"), { recursive: true });
     const moduleFile = path.join(dir, "src/auth/disclaimer.ts");
     await cp(new URL("../src/auth/disclaimer.ts", import.meta.url), moduleFile);
-    for (const name of ["disclaimer.md", "disclaimer.en.md", "disclaimer.ar.md", "translations.json"])
+    for (const name of ["disclaimer.md", "disclaimer.en.md", "translations.json"])
       await cp(new URL("../resources/legal/" + name, import.meta.url), path.join(dir, "resources/legal", name));
     const manifestFile = path.join(dir, "resources/legal/translations.json");
     const manifest = JSON.parse(await readFile(manifestFile, "utf8"));
-    await writeFile(path.join(dir, "resources/legal/disclaimer.ar.md"), "changed translation");
+    await writeFile(path.join(dir, "resources/legal/disclaimer.en.md"), "changed translation");
     const corrupted = await import(pathToFileURL(moduleFile).href + "?case=corrupt");
-    assert.equal(corrupted.getDisclaimer("ar").locale, "en");
+    assert.equal(corrupted.getDisclaimer("en").locale, "zh-CN");
     await writeFile(manifestFile, JSON.stringify({ ...manifest, source_version: "stale" }));
     const stale = await import(pathToFileURL(moduleFile).href + "?case=stale");
-    assert.equal(stale.getDisclaimer("ar").locale, "zh-CN");
+    assert.equal(stale.getDisclaimer("en").locale, "zh-CN");
     const source = await readFile(new URL("../resources/legal/disclaimer.md", import.meta.url), "utf8");
     assert.equal(
       disclaimer.version,

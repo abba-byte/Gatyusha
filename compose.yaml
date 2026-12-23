@@ -1,7 +1,7 @@
 name: gatyusha
 services:
   gatyusha:
-    image: ${GATYUSHA_IMAGE:-gatyusha:2026.12.5}
+    image: ${GATYUSHA_IMAGE:-gatyusha:2026.12.6}
     build:
       context: .
       target: core
@@ -25,7 +25,6 @@ services:
       GATYUSHA_DB_NAME: gatyusha
       GATYUSHA_DB_USER: gatyusha
       GATYUSHA_DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-      GATYUSHA_TELEMETRY_DISABLED: ${GATYUSHA_TELEMETRY_DISABLED:-1}
       GATYUSHA_UPDATE_SOCKET: /var/run/gatyusha-updater/control.sock
     volumes:
       - runtime:/var/lib/gatyusha

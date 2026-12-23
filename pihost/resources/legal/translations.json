@@ -1,32 +1,8 @@
 {
-  "source_version": "2026-11-20.5028ba67a5afa2b7cff8321e18af98a8800a1db844b1ad27e75829249bb63831",
+  "source_version": "2026-11-20.7caa415aa21082f7f6cf92e1af20b22b0a6e3cbb3697b1579d161f95ac6ef0b7",
   "translations": {
     "en": {
-      "content_hash": "db14414a4a040c6e33a226f7accdebe3b64e3757d31f183b95970df61e53576a",
-      "status": "machine-translated"
-    },
-    "ja": {
-      "content_hash": "21ccc02315a2a5f00f83ca763fc863acd52ff3c4e6d71082dde84c027baf29c2",
-      "status": "machine-translated"
-    },
-    "ko": {
-      "content_hash": "bb467fe6e689bded18424c8a8840195a664042005137a0f29e7283810f57d191",
-      "status": "machine-translated"
-    },
-    "ar": {
-      "content_hash": "eccbaa651c0316b97a4205c66249c94d7594029595997623c2547e26e2c3a66f",
-      "status": "machine-translated"
-    },
-    "es": {
-      "content_hash": "c4daf25af9f4d1809808eb7020cae80454c0fa2be0c6f323c3d1d2c0efab4762",
-      "status": "machine-translated"
-    },
-    "el": {
-      "content_hash": "5765186e8f7bc4b152323b286bd003e8991354d0fec5876038d4f45018a3bd0e",
-      "status": "machine-translated"
-    },
-    "hi": {
-      "content_hash": "91f8619b866bffe105b920e265510a3dcbefc53f134cd694511d84c250a9fab1",
+      "content_hash": "aaca357d0335384d82b7d96fba7e64248e94dd5ca5237602fa9f4b99718c03b2",
       "status": "machine-translated"
     }
   }

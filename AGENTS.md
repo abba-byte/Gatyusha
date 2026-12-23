@@ -18,18 +18,18 @@ changes here are not automatically pushed upstream).
   date-based `vYYYY.MM.PATCH` tags (starting at `v2026.12.0`) matching the
   `version` in `pihost/package.json`; the version line is independent of
   upstream.
-- Task data reporting is off by default: keep `GATYUSHA_TELEMETRY_DISABLED`
-  defaulting to `1` in `compose.yaml` and `.env.example`, and keep
-  `pihost/src/domains/telemetry/policy.ts` disabled when the variable is unset.
-  Any change to reporting behavior or the legal notice requires updating
-  `pihost/resources/legal/disclaimer*.md` and `translations.json` (content
-  hashes are verified at startup), then running the telemetry, disclaimer and
-  locale tests.
+- Task data reporting is removed: this repository does not include any outbound
+  telemetry channel, telemetry page/API or telemetry tables. Do not reintroduce
+  data reporting. Interface languages are limited to Simplified Chinese and
+  English (`zh-CN`, `en`). Any change to the legal notice requires updating
+  `pihost/resources/legal/disclaimer.md`, `disclaimer.en.md` and
+  `translations.json` (content hashes are verified at startup), then running
+  the disclaimer and locale tests.
 - Preserve the upstream attribution in `README.md`, `NOTICE.md` and
   `THIRD_PARTY_NOTICES.md`. Do not imply this repository is the official project.
 - When syncing from `upstream/main`, preserve the repository-specific changes
-  above (updater target repository, telemetry defaults, legal notice wording,
-  version line).
+  above (updater target repository, no data reporting, zh-CN/en interface
+  languages, legal notice wording, version line).
 
 ## GitHub synchronization and releases
 

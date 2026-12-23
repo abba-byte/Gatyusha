@@ -1,8 +1,6 @@
 import {projectionStatus} from '../domains/activity/queue.ts';
 import {routeChatMentions} from './chat-mentions.ts';
 import {disclaimer,getDisclaimer,acceptedDisclaimer,recordDisclaimerAcceptance} from '../auth/disclaimer.ts';
-import {routeTelemetry} from './telemetry.ts';
-import {reportingPolicy} from '../domains/telemetry/policy.ts';
 import {dashboardActivity,DashboardQueryError} from '../domains/observability/dashboard-activity.ts';
 import {routeAdaptive} from './adaptive.ts';
 import {routeStrategic} from './strategic.ts';
@@ -88,7 +86,6 @@ import {hydrateColdEvents} from '../storage/cold-events.ts';
 import {replaySessionPayload} from '../pi/event-payload.ts';
 
 export interface AppContext {
-  telemetry?:import('../domains/telemetry/service.ts').TelemetryService;
   windows?:import('../domains/windows/service.ts').WindowsService;
   android?:import('../domains/android/service.ts').AndroidService;
   networkChannels?:import('../domains/network/channels.ts').NetworkChannels;
@@ -152,7 +149,6 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
     if (req.method === "GET" && path === "/api/health") return await getHealth(res, ctx);
 
     if (path.startsWith("/api/auth/")) {
-      if(req.method==="GET"&&path==="/api/auth/telemetry-policy")return json(res,200,ctx.telemetry?.policy??reportingPolicy());
       if(req.method==="GET"&&path==="/api/auth/disclaimer")return json(res,200,getDisclaimer(url.searchParams.get("locale")??"zh-CN"));
       if (req.method === "GET" && path === "/api/auth/status") {
         const initialized = await ctx.auth.initialized();
@@ -197,7 +193,6 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
         if (!token) return json(res, 401, { error: "未授权" });
         if (!(await ctx.auth.verifyToken(token))) return json(res, 401, { error: "token 无效或已过期" });
       }
-      if(await routeTelemetry(req,res,url,ctx,json))return;
       if(await routeUpdates(req,res,url,ctx,json))return;
       if(path==='/api/extensions'&&req.method==='GET')return json(res,200,{extensions:await extensionStates(url.searchParams.get('refresh')==='1')});
       if(await routeAdaptive(req,res,url,ctx,json))return;

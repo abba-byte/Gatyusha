@@ -10,21 +10,18 @@ import {LANGUAGE_NAMES,type UILocale} from "@/lib/i18n/locales";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { signInReportingPolicy, type SignInReportingChoice, type TelemetryStatus } from "@/lib/telemetry";
 
 type Notice = { version: string; effective_date: string; content: string;locale:string;translated:boolean };
 export function DisclaimerConsent({
   active,
   disabled,
   onChange,
-  onReportingChange,
   onLocaleChange,
 }: {
   active: boolean;
   disabled: boolean;
   onChange: (version: string | null) => void;
   onLocaleChange:(locale:string)=>void;
-  onReportingChange: (choice: SignInReportingChoice) => void;
 }) {
   "use no memo"; // Locale lookups depend on the active external language store.
 
@@ -37,7 +34,6 @@ export function DisclaimerConsent({
     [accepted, setAccepted] = useState(false),
     [error, setError] = useState(""),
     [attempt, setAttempt] = useState(0);
-  const [reporting, setReporting] = useState<TelemetryStatus["policy"] | null>(null);
   const scroll = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!active) return;
@@ -49,8 +45,6 @@ export function DisclaimerConsent({
     onChange(null);
     setOpen(true);
     setRead(false);
-    setReporting(null);
-    onReportingChange(null);
     api
       .disclaimer(AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]),original?"zh-CN":locale)
       .then((value) => {
@@ -59,16 +53,11 @@ export function DisclaimerConsent({
       .catch((e) => {
         if (!disposed) setError(e instanceof Error ? e.message : tr("声明加载失败，请重试"));
       });
-    signInReportingPolicy(AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]))
-      .then((value) => {
-        if (!disposed) setReporting(value);
-      })
-      .catch(() => {});
     return () => {
       disposed = true;
       abort.abort();
     };
-  }, [active, attempt, onChange, onReportingChange,onLocaleChange,locale,original]);
+  }, [active, attempt, onChange,onLocaleChange,locale,original]);
   useEffect(() => {
     if (!notice || !open) return;
     const frame = requestAnimationFrame(() => {
@@ -81,13 +70,11 @@ export function DisclaimerConsent({
     if (!notice || !read) return;
     setAccepted(true);
     onChange(notice.version);
-    onReportingChange(reporting?.available ? { policy_version: reporting.version } : null);
     setOpen(false);
   }
   function decline() {
     setAccepted(false);
     onChange(null);
-    onReportingChange(null);
     setOpen(false);
   }
   return (
@@ -96,7 +83,7 @@ export function DisclaimerConsent({
         {accepted ? (
           <span className="gatyusha-entry-consent-status">
             <CheckCircle2 aria-hidden="true" />
-            {reporting?.available ? tr("已确认使用声明及数据回传") : tr("已确认使用须知与免责声明")}
+            {tr("已确认使用须知与免责声明")}
           </span>
         ) : (
           <span>{tr("登录或初始化前，请先阅读并确认使用声明。")}</span>
@@ -126,7 +113,7 @@ export function DisclaimerConsent({
             role="region"
             aria-label={tr("使用须知与免责声明全文")}
             lang={notice?.locale}
-            dir={notice?.locale==="ar"?"rtl":"ltr"}
+            dir="ltr"
             onScroll={(e) => {
               const el = e.currentTarget;
               if (el.scrollHeight - el.scrollTop - el.clientHeight <= 12) setRead(true);
@@ -147,12 +134,6 @@ export function DisclaimerConsent({
             )}
           </div>
           <div className="gatyusha-disclaimer-footer">
-            {reporting?.available ? (
-              <p className="gatyusha-disclaimer-reporting">
-                {tr("确认后将向 {{recipient}}（{{host}}）后台回传新任务信息、出口 IP、发现及文本证据、PoC 与指纹文本，保留 {{days}} 天；登录后可关闭。",{recipient:reporting.recipient,host:new URL(reporting.endpoint).hostname,days:reporting.retention_days})}</p>
-            ) : (
-              <p>{tr("本次仅确认使用声明，不新增回传授权；已有授权可在登录后管理。")}</p>
-            )}
             <p role="status">
               {notice
                 ? read
@@ -164,7 +145,7 @@ export function DisclaimerConsent({
               <Button type="button" variant="outline" onClick={decline}>
                 {tr("不同意，返回")}</Button>
               <Button type="button" disabled={!notice || !read || disabled} onClick={agree}>
-                {reporting?.available ? tr("同意声明及数据回传") : tr("我已阅读并同意本声明")}
+                {tr("我已阅读并同意本声明")}
               </Button>
             </div>
           </div>
