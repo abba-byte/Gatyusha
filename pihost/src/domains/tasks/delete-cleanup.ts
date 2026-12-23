@@ -24,6 +24,52 @@ export interface TaskDeleteCleanupCounts {
 const rows = (r: { rowCount: number | null }): number => Number(r.rowCount ?? 0);
 const bare = (sql: string): string => sql.replace(/\be\./g, '');
 
+/** Auto assistant sessions created by `spawn_task` are not rows in `conversations`;
+ * the originating conversation ID is stored in `tasks.original_request`. */
+export async function taskOriginConversationId(db: Pool | PoolClient, taskId: number): Promise<string | null> {
+  const r = await db.query('SELECT original_request FROM tasks WHERE id=$1', [taskId]);
+  const raw = r.rows[0]?.original_request;
+  const conv = raw && typeof raw === 'object' ? (raw as Record<string, unknown>).conversation_id : null;
+  const id = Number(conv);
+  return Number.isSafeInteger(id) && id > 0 ? String(id) : null;
+}
+async function originConversationShared(db: Pool | PoolClient, taskId: number, convId: string): Promise<boolean> {
+  const r = await db.query(
+    "SELECT 1 FROM tasks WHERE id<>$1 AND deleted_at IS NULL AND original_request->>'conversation_id'=$2 LIMIT 1",
+    [taskId, convId],
+  );
+  return Boolean(r.rowCount);
+}
+/** Removes the Auto assistant session's usage ledger and event history when
+ * deleting the task spawned from it, unless another live task shares that session. */
+async function cleanupOriginConversation(client: PoolClient, taskId: number): Promise<void> {
+  const convId = await taskOriginConversationId(client, taskId);
+  if (!convId || await originConversationShared(client, taskId, convId)) return;
+  const cid = `conv-${convId}`, convEvent = `conversation:${convId}`, btwLike = `btw-${convId}-%`;
+  await client.query(
+    "DELETE FROM business_events WHERE business_id=$1 OR business_id=$2 OR (business_kind='conversation' AND business_id=$3)",
+    [cid, convEvent, convId],
+  );
+  await client.query("DELETE FROM llm_usage WHERE business_kind='chat' AND business_id=$1 AND COALESCE(task_id,'')=''", [cid]);
+  await client.query("DELETE FROM llm_records WHERE business_kind='chat' AND business_id=$1 AND COALESCE(task_id,'')=''", [cid]);
+  await client.query("DELETE FROM skill_usage WHERE business_kind='chat' AND business_id=$1", [cid]);
+  await client.query("DELETE FROM tool_usage WHERE task_id IS NULL AND (session_id=$1 OR session_id=$2)", [convId, cid]);
+  await client.query(
+    "DELETE FROM pi_session_map WHERE (business_kind='chat' AND business_id=$1) OR (business_kind='btw' AND business_id LIKE $2)",
+    [cid, btwLike],
+  );
+}
+/** PI session directories of the originating Auto conversation, for file purge. */
+export async function originConversationDirs(pool: Pool, taskId: number): Promise<string[]> {
+  const convId = await taskOriginConversationId(pool, taskId);
+  if (!convId || await originConversationShared(pool, taskId, convId)) return [];
+  const r = await pool.query(
+    "SELECT work_dir FROM pi_session_map WHERE (business_kind='chat' AND business_id=$1) OR (business_kind='btw' AND business_id LIKE $2)",
+    [`conv-${convId}`, `btw-${convId}-%`],
+  );
+  return r.rows.map((x: { work_dir: unknown }) => String(x.work_dir ?? '')).filter(Boolean);
+}
+
 /** Exact hosts of assets linked to a task, split into hosts only this task uses
  * and hosts also referenced by other tasks' assets. Traffic of shared hosts must
  * survive the deletion (matches the delete dialog wording). */
@@ -67,6 +113,7 @@ export async function cleanupTaskRows(
     await client.query('DELETE FROM pi_activity_capture WHERE run_id IN (SELECT run_id::text FROM side_question_sessions WHERE conversation_id=ANY($1::bigint[]))', [convIds]);
     await client.query('DELETE FROM conversations WHERE id=ANY($1::bigint[])', [convIds]);
   }
+  await cleanupOriginConversation(client, taskId);
   // Cascades activity, main_sessions, side_question_sessions and exploration_edges.
   if (explorationId !== null)
     await client.query('DELETE FROM explorations WHERE id=$1 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id<>$2 AND t.exploration_id=explorations.id)', [explorationId, taskId]);
@@ -141,6 +188,17 @@ async function walkFiles(root:string):Promise<string[]>{
   };
   await visit(root);return out;
 }
+async function purgeDirectory(root:string,dir:string):Promise<number>{
+  let removed=0;const dirs:string[]=[];
+  const visit=async(file:string)=>{
+    const s=await lstat(file).catch(()=>null);if(!s||s.isSymbolicLink())return;
+    if(s.isFile()){if(await removeFile(file,root))removed++;return;}
+    if(s.isDirectory()){dirs.push(file);for(const name of await readdir(file).catch(()=>[] as string[]))await visit(path.join(file,name));}
+  };
+  await visit(dir);
+  for(const d of dirs.sort((a,b)=>b.length-a.length))await rmdir(d).catch(()=>{});
+  return removed;
+}
 
 /** Direct file/resource purge used by task deletion. The G03 delete barrier has
  * already stopped every writer, so the workspace admission gate is not required;
@@ -166,6 +224,8 @@ export async function purgeDeletedTaskFiles(pool:Pool,taskId:number,deps:PurgeDe
     const file=objectFile(deps.dataDir,String(row.hash),String(row.codec),String(row.layout));
     if(await removeFile(file,path.join(deps.dataDir,'storage','objects')))removed++;
   }
+  for(const dir of await originConversationDirs(pool,taskId))
+    removed+=await purgeDirectory(path.join(deps.dataDir,'pi-sessions'),dir);
   if(deps.traffic){
     const {rows,blobs}=deps.traffic.taskResources(taskId);
     deps.traffic.removeTaskExchanges([taskId],rows.map(r=>String(r.id)));

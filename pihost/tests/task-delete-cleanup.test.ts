@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {mkdir,writeFile,access} from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
 import {Pool} from 'pg';
 import {loadConfig} from '../src/config.ts';
 import {runMigrations} from '../src/db/migrate.ts';
-import {taskAssetHosts,cleanupTaskRows,cleanupOrphanModelingData} from '../src/domains/tasks/delete-cleanup.ts';
+import {taskAssetHosts,cleanupTaskRows,cleanupOrphanModelingData,originConversationDirs,purgeDeletedTaskFiles} from '../src/domains/tasks/delete-cleanup.ts';
 
 const dsn=loadConfig().database.dsn;
 test('task deletion cleanup removes orphan ledger/usage/session rows and detaches shared assets',{timeout:60000},async()=>{
@@ -89,6 +92,64 @@ test('task deletion cleanup removes orphan ledger/usage/session rows and detache
   assert.equal(await n('SELECT count(*) FROM pi_activity_capture'),0);
   assert.equal(await n('SELECT count(*) FROM business_events'),2,'modeling events of deleted and reclaimed tasks are gone');
   assert.equal(await n('SELECT count(*) FROM tasks'),1,'surviving task is untouched');
+ }finally{
+  if(pool)await pool.end();
+  await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');
+  await admin.end();
+ }
+});
+
+test('task deletion cleans the originating Auto assistant conversation ledger and session files',{timeout:60000},async()=>{
+ const dsn=loadConfig().database.dsn;
+ assert.match(new URL(dsn).pathname,/test/i,'requires an isolated test database');
+ const schema=`task_delete_conv_${process.pid}_${Date.now()}`,admin=new Pool({connectionString:dsn});let pool:Pool|undefined;
+ const dataDir=path.join(os.tmpdir(),`gatyusha-del-${process.pid}-${Date.now()}`);
+ await mkdir(dataDir,{recursive:true});
+ try{
+  await admin.query('CREATE SCHEMA '+schema);
+  pool=new Pool({connectionString:dsn,options:'-c search_path='+schema});
+  await runMigrations(pool);
+  const q=(sql:string,args:unknown[]=[])=>pool!.query(sql,args);
+  const n=async(sql:string,args:unknown[]=[])=>Number((await q(sql,args)).rows[0].count);
+  const chatDir=path.join(dataDir,'pi-sessions','chat-conv-21'),btwDir=path.join(dataDir,'pi-sessions','btw-btw-21-99');
+  await mkdir(path.join(chatDir),{recursive:true});
+  await mkdir(path.join(btwDir,'.playwright'),{recursive:true});
+  await writeFile(path.join(chatDir,'turn.jsonl'),'{"type":"message"}');
+  await writeFile(path.join(btwDir,'.playwright','cli.config.json'),'{}');
+  const seed=async(name:string,conv:number,withSessionMap=true)=>{
+   const task=Number((await q("INSERT INTO tasks(name,goal,status,original_request) VALUES($1,'fixture','timeout',$2::jsonb) RETURNING id",[name,JSON.stringify({kind:'conversation',conversation_id:conv,activity_id:1,text:'create'})])).rows[0].id);
+   const cid=`conv-${conv}`;
+   await q("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('chat',$1,'message_end','{}'::jsonb),('conversation',$2,'turn_finished','{}'::jsonb)",[cid,String(conv)]);
+   await q("INSERT INTO llm_usage(business_kind,business_id,model) VALUES('chat',$1,'fixture')",[cid]);
+   await q("INSERT INTO llm_records(business_kind,business_id,model,request_text,response_text) VALUES('chat',$1,'fixture','q','a')",[cid]);
+   await q("INSERT INTO skill_usage(skill,agent_key,business_kind,business_id) VALUES('gatyusha-task-intake','auto','chat',$1)",[cid]);
+   await q("INSERT INTO tool_usage(tool_key,session_id) VALUES('spawn_task',$1),('spawn_task',$2)",[String(conv),cid]);
+   if(withSessionMap)await q("INSERT INTO pi_session_map(pi_session_id,business_kind,business_id,work_dir) VALUES($4,'chat',$1,$2),($5,'btw',$3,$6)",[cid,chatDir,`btw-${conv}-99`,`s-chat-${task}`,`s-btw-${task}`,btwDir]);
+   return task;
+  };
+  const first=await seed('first',21);
+  assert.deepEqual((await originConversationDirs(pool,first)).sort(),[btwDir,chatDir].sort());
+  const second=await seed('second',21,false);
+  // Shared origin conversation: deleting one task must keep the assistant ledger.
+  const c1=await pool.connect();
+  try{await c1.query('BEGIN');await cleanupTaskRows(c1,first,null,{},[]);await c1.query('COMMIT');}catch(e){await c1.query('ROLLBACK');throw e;}finally{c1.release();}
+  assert.equal(await n('SELECT count(*) FROM llm_usage'),2,'shared assistant conversation usage retained');
+  assert.equal(await n('SELECT count(*) FROM business_events'),4,'shared assistant conversation events retained');
+  assert.equal(await n('SELECT count(*) FROM pi_session_map'),2,'shared session map retained');
+  await q('DELETE FROM tasks WHERE id=$1',[first]);
+  // Once the last task from this conversation is deleted, all assistant residue is reclaimed.
+  const removed=await purgeDeletedTaskFiles(pool,second,{maintenance:{resourceFiles:async()=>[]} as never,workspaceRoot:dataDir,dataDir});
+  assert.ok(removed>=2,'originating assistant session files deleted');
+  await access(chatDir).then(()=>assert.fail('chat session dir should be removed'),(e:NodeJS.ErrnoException)=>assert.equal(e.code,'ENOENT'));
+  await access(btwDir).then(()=>assert.fail('btw session dir should be removed'),(e:NodeJS.ErrnoException)=>assert.equal(e.code,'ENOENT'));
+  const c2=await pool.connect();
+  try{await c2.query('BEGIN');await cleanupTaskRows(c2,second,null,{},[]);await c2.query('COMMIT');}catch(e){await c2.query('ROLLBACK');throw e;}finally{c2.release();}
+  assert.equal(await n('SELECT count(*) FROM llm_usage'),0);
+  assert.equal(await n('SELECT count(*) FROM llm_records'),0);
+  assert.equal(await n('SELECT count(*) FROM skill_usage'),0);
+  assert.equal(await n('SELECT count(*) FROM tool_usage'),0);
+  assert.equal(await n('SELECT count(*) FROM business_events'),0);
+  assert.equal(await n('SELECT count(*) FROM pi_session_map'),0);
  }finally{
   if(pool)await pool.end();
   await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');

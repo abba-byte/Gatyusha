@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2026.12.18 — 2026-12-23
+
+- **删除任务时同步清理发起它的 Auto 助手会话用量**：Auto 操作助手通过 `spawn_task` 创建任务时，会话 ID 记录在 `tasks.original_request.conversation_id`，但 Auto 会话不在 `conversations` 表内，因此删除任务只清了任务账本，`llm_usage`/`llm_records`/`skill_usage`/`tool_usage`/`business_events` 中 `chat:conv-N` 的历史调用仍留在仪表盘「模型用量」页。
+  - `cleanupTaskRows` 按 `original_request.conversation_id` 联动清理发起会话的账本与事件，并回收对应的 `pi_session_map` 记录；仅当该会话不再被其他存活任务引用时执行，避免误删共享会话。
+  - `purgeDeletedTaskFiles` 在 `delete_files` 开启时同步回收 `pi-sessions/chat-conv-N` 与关联的 `btw-N-*` 会话目录。
+- **测试**：`tests/task-delete-cleanup.test.ts` 新增共享会话保留、独占会话账本与会话文件清理断言。
+
 ## 2026.12.17 — 2026-12-23
 
 - **资产与发现入库链解冻**：此前任务创建只写入 `web_targets`/`target_aliases` 而不登记 `assets`/`task_scope`，`list_assets` 空返回又提示“执行回执本身即可作为覆盖证据”，与 `record_fact` 强制要求 `asset_ids` 的校验矛盾，导致 Worker 跳过 `insert_assets`、实测覆盖和漏洞上报长期为 0。
