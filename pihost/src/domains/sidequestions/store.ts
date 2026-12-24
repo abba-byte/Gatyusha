@@ -131,8 +131,11 @@ const nullable = (v?: number) => (v ? v : null);
  * persisting instead of discarding the whole checkpoint snapshot. */
 export const cleanJsonbText = (value: string) =>
   value.replace(/\u0000/g, "").replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
+/** `toJSON` runs before a replacer and can inject its own escapes, so encode the
+ * escaped text too: any remaining `\u0000` / lone-surrogate escape becomes `�`. */
+const jsonSafe = (value: string) => cleanJsonbText(value).replace(/\\(?:u0000|u[dD][89a-fA-F][0-9a-fA-F]{2})/g, "\\ufffd");
 export const stringifySnapshot = (s: SideSnapshot) =>
-  JSON.stringify(s, (_key, value) => (typeof value === "string" ? cleanJsonbText(value) : value));
+  jsonSafe(JSON.stringify(s, (_key, value) => (typeof value === "string" ? cleanJsonbText(value) : value)));
 
 export class SideStore {
   constructor(readonly pool: Pool) {}
@@ -203,7 +206,7 @@ export class SideStore {
       if (busy.rows[0].b) throw new Error(ERR_SIDE_BUSY);
       const ins = await c.query(
         `INSERT INTO side_question_requests(id,session_key,generation,client_id,question,status,model,snapshot_at) VALUES ($1,$2,$3,$4,$5,'running',$6,$7) RETURNING ${COLS}`,
-        [randomUUID(), key, generation, clientId, question, JSON.stringify(s.model), s.captured_at],
+        [randomUUID(), key, generation, clientId, question, jsonSafe(JSON.stringify(s.model)), s.captured_at],
       );
       const e = dto(ins.rows[0]);
       await c.query("COMMIT");
@@ -217,7 +220,7 @@ export class SideStore {
       `UPDATE side_question_requests r SET answer=$2,status=$3,error=$4,sequence=$5,usage=$6,context_info=$7
        WHERE r.id=$1 AND r.status='running' AND r.sequence<$5
          AND EXISTS(SELECT 1 FROM side_question_sessions s WHERE s.session_key=r.session_key AND s.generation=r.generation)`,
-      [e.id, e.answer, e.status, e.error ?? "", e.sequence, JSON.stringify(e.usage), JSON.stringify(e.context)],
+      [e.id, jsonSafe(e.answer), e.status, jsonSafe(e.error ?? ""), e.sequence, jsonSafe(JSON.stringify(e.usage)), jsonSafe(JSON.stringify(e.context))],
     );
     return (r.rowCount ?? 0) === 1;
   }
@@ -255,7 +258,7 @@ export class SideStore {
     const r = await this.pool.query(
       `UPDATE side_question_sessions s SET memory=$3 WHERE s.session_key=$1 AND s.generation=$2
        AND EXISTS(SELECT 1 FROM side_question_requests r WHERE r.id=$4 AND r.session_key=s.session_key AND r.generation=s.generation AND r.status='running')`,
-      [e.sessionKey, e.generation, JSON.stringify(memory), e.id],
+      [e.sessionKey, e.generation, jsonSafe(JSON.stringify(memory)), e.id],
     );
     if ((r.rowCount ?? 0) === 0) throw new Error(ERR_SIDE_PARENT_GONE);
   }
