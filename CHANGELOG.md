@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026.12.21 — 2026-12-24
+
+- **修复旁问快照写入失败导致 jsonb 报错**：工具结果里混入了 Java 堆转储（`r_heapdump.out`，文件头为 `JAVA PROFILE 1.0.2\0`）的二进制字节，旁问会话保存快照时 PostgreSQL 报 `unsupported Unicode escape sequence: \u0000 cannot be converted to text`，整条 `side_question_sessions` 快照更新回滚。
+  - 快照序列化在字符串清洗之外再对序列化结果做一次转义级清洗（`toJSON` 在 replacer 之前执行，可能自行注入 `\u0000` 转义）；`model`、`answer`、`error`、`usage`、`context`、`memory` 等此前直接 `JSON.stringify` 的写入一并走同一安全路径。
+  - `Read` 工具遇到二进制文件（前 8 KiB 含 NUL 或命中 `.hprof`/`.jar`/`.zip`/媒体/可执行文件等扩展名）不再返回内容，只返回文件大小摘要，堆转储提示改用 MAT/VisualVM 分析。
+  - `Bash` 输出中的 NUL 字节替换为 `�` 并提示模型可能读到了二进制；`Grep` 输出行同样把 NUL 替换为 `�`。
+- **测试**：`tests/snapshot-sanitize.test.ts` 新增工具结果携带堆转储头与预转义 `\u0000` 的用例。
+
 ## 2026.12.20 — 2026-12-23
 
 - **避免业务建模子任务耗尽预算后超时**：任务 17 的前置建模任务 #18 在 900s 内调用 42 次慢速模型（平均 21.2s、最长 74s、4 次失败），上下文膨胀至 263KB，进入 60s 收尾窗口后仍继续核对 `/actuator/mappings` 94 条路由并补交差异，未能在截止前调用 `api_model_done`，最终按 `timeout` 保留草稿、未发布模型版本。

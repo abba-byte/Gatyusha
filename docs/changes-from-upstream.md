@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | 在线更新仓库 | `moyunseclab/Gatyusha` | `abba-byte/Gatyusha` |
 | 在线更新范围 | 跟随上游正式 Release | 只检查并安装本仓库的正式 Release，不跟随上游 |
-| 版本号 | 上游 `0.3.x` | 日期版本 `YYYY.MM.PATCH`，当前 `2026.12.20` |
+| 版本号 | 上游 `0.3.x` | 日期版本 `YYYY.MM.PATCH`，当前 `2026.12.21` |
 | 任务数据回传 | 部署方确认后向原接收端发送 | 已删除：不包含回传服务、接口、页面、接收端与本地队列 |
 | 使用须知与免责声明 | 上游文本 | 中英文同步更新，明确不提供数据回传 |
 | 界面语言 | 八种语言 | 仅保留简体中文与 English，其他语言回退 English |
@@ -53,9 +53,9 @@
 
 ### 4. 版本与打包
 
-- `pihost/package.json`、`pihost/package-lock.json`、`web/package.json`、`web/package-lock.json` 版本为 `2026.12.20`。
-- `Dockerfile` 的 `GATYUSHA_VERSION` 默认值为 `2026.12.20`。
-- `compose.yaml` 与 `.env.example` 的默认镜像标签为 `gatyusha:2026.12.20`。
+- `pihost/package.json`、`pihost/package-lock.json`、`web/package.json`、`web/package-lock.json` 版本为 `2026.12.21`。
+- `Dockerfile` 的 `GATYUSHA_VERSION` 默认值为 `2026.12.21`。
+- `compose.yaml` 与 `.env.example` 的默认镜像标签为 `gatyusha:2026.12.21`。
 
 ## 四、未改动范围
 
