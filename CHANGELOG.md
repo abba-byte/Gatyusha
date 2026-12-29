@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2026.12.23 — 2026-12-29
+
+- **优化 Docker 构建缓存，避免每次发版都重装 Chromium 与搜索 venv**：此前同步版本号会修改 `pihost/package.json` 与 `package-lock.json`，使 `npm ci` 与 `node_modules` 层失效，连带排在其后的 `runtime-base` 中 Playwright Chromium（约 991 MB）、nmap、Python 搜索 venv 与 network runtime 层每次发版都重建。
+  - `Dockerfile` 调整 `runtime-base` 层顺序：先完成基础 apt（合并 nmap）、按固定 `PLAYWRIGHT_CORE_VERSION` 安装 Chromium、创建搜索 venv、复制 network runtime，再复制 `node_modules` 与业务源码；`node_modules` 直接从 `backend-deps` 复制，不再依赖 `backend-check`。
+  - 新增构建期版本校验：`playwright-core` 的版本必须与 `Dockerfile` 的 `PLAYWRIGHT_CORE_VERSION` 一致，否则构建失败并提示具体版本；`tests/dockerfile-runtime.test.ts` 在单测阶段同步校验两处版本。
+  - `docs/docker-build.md` 补充运行镜像层缓存行为说明。
+
 ## 2026.12.22 — 2026-12-29
 
 - **修复业务建模 `api_model_submit` 校验失败重试循环**：前置业务建模子任务的 `modeler` 反复把 `paths` 传成转义字符串、完整 URL、空字符串键、占位键（如 `paths_placeholder`）或再嵌套一层 `paths`，每次都被工具 schema / 文档校验拒绝；多次重试全部失败且不保存任何草稿，直到 900s 超时，主任务 `modeling_pending` 长期为 2，业务模型始终为空。
