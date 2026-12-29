@@ -34,10 +34,12 @@ export function createContextTools(index:SessionContextIndex,worksets?:ContextWo
     tool('read_context_checkpoint','Read this role/business identity checkpoint, including its host watermark. It never proves execution or completion.',{},[],()=>index.checkpoint()),
   ];
   if(options.checkpointHost&&!['snapshot','none'].includes(index.scope.sourcePolicy)){
-    const list={type:'array',maxItems:128,items:{type:'string',minLength:1,maxLength:8000}};
-    tools.push(tool('save_context_checkpoint','Save stage, remaining steps, unknown outcomes, evidence, executed action receipt IDs and hypothesis IDs with revisions. Only stage is required; omitted lists default to empty, unknown extra fields are ignored, and analyzed_refs are merged into evidence_refs. Use context:<ref> in evidence_refs, or tool:<call ID> copied verbatim from the [tool_call_id: ...] line at the top of a tool receipt; never invent an ID, and omit the tool: entry if you cannot confirm it. Unavailable context refs are dropped with a warning. Optional analyzed_refs lists the subset actually considered. Recovery only, never completes or accepts work.',{stage:{type:'string',minLength:1,maxLength:200},next_steps:list,unknown_actions:list,evidence_refs:list,analyzed_refs:list,executed_receipts:list,hypothesis_versions:list},['stage'],async p=>{
-      const arr=(v:unknown)=>Array.isArray(v)?v:v===undefined||v===null?[]:typeof v==='string'&&v.trim()?[v]:[];
-      const state={stage:p.stage,next_steps:arr(p.next_steps),unknown_actions:arr(p.unknown_actions),evidence_refs:arr(p.evidence_refs),analyzed_refs:arr(p.analyzed_refs),executed_receipts:arr(p.executed_receipts),hypothesis_versions:arr(p.hypothesis_versions)} as ContextCheckpointState;
+    const list={type:'array',items:{type:'string'}};
+    tools.push(tool('save_context_checkpoint','Save stage, remaining steps, unknown outcomes, evidence, executed action receipt IDs and hypothesis IDs with revisions. Only stage is required; omitted lists default to empty, unknown extra fields are ignored, and analyzed_refs are merged into evidence_refs. Use context:<ref> in evidence_refs, or tool:<call ID> copied verbatim from the [tool_call_id: ...] line at the top of a tool receipt; never invent an ID, and omit the tool: entry if you cannot confirm it. Unavailable context refs are dropped with a warning. Optional analyzed_refs lists the subset actually considered. Recovery only, never completes or accepts work.',{stage:{type:'string',minLength:1},next_steps:list,unknown_actions:list,evidence_refs:list,analyzed_refs:list,executed_receipts:list,hypothesis_versions:list},['stage'],async p=>{
+      const str=(v:unknown)=>typeof v==='string'?v.trim():typeof v==='number'||typeof v==='boolean'?String(v):'';
+      const arr=(v:unknown)=>{const values=Array.isArray(v)?v:v===undefined||v===null?[]:[v];return values.map(str).filter(Boolean).slice(0,128).map(value=>value.length>8000?value.slice(0,8000):value);};
+      const stage=str(p.stage);
+      const state={stage,next_steps:arr(p.next_steps),unknown_actions:arr(p.unknown_actions),evidence_refs:arr(p.evidence_refs),analyzed_refs:arr(p.analyzed_refs),executed_receipts:arr(p.executed_receipts),hypothesis_versions:arr(p.hypothesis_versions)} as ContextCheckpointState;
       return index.saveCheckpoint(state,await options.checkpointHost!(state));
     }));
   }

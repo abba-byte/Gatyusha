@@ -5,7 +5,7 @@ import {contextHash,contextScopeKey,type ContextScope,type ContextDocumentInput,
 
 export function validateCheckpoint(state:ContextCheckpointState,host:ContextCheckpointHost){
   const fields=Object.keys(state);
-  if(fields.some(key=>!['stage','next_steps','unknown_actions','evidence_refs','executed_receipts','hypothesis_versions','analyzed_refs'].includes(key))||typeof state.stage!=='string'||!state.stage.trim()||state.stage.length>200)throw new Error('Checkpoint may describe a stage, never change task/attempt/completion state');
+  if(fields.some(key=>!['stage','next_steps','unknown_actions','evidence_refs','executed_receipts','hypothesis_versions','analyzed_refs'].includes(key))||typeof state.stage!=='string'||!state.stage.trim())throw new Error('Checkpoint may describe a stage, never change task/attempt/completion state');
   for(const key of ['next_steps','unknown_actions','evidence_refs','executed_receipts','hypothesis_versions','analyzed_refs'] as const){
     const values=state[key];
     if(values===undefined&&(key==='executed_receipts'||key==='hypothesis_versions'||key==='analyzed_refs'))continue;
@@ -155,7 +155,9 @@ export class SessionContextIndex {
   }
   async saveCheckpoint(state:ContextCheckpointState,host:ContextCheckpointHost){
     if(this.scope.sourcePolicy==='snapshot'||this.scope.sourcePolicy==='none')throw new Error('This context scope cannot write checkpoints');
-    let normalized:ContextCheckpointState={stage:state.stage,next_steps:state.next_steps??[],unknown_actions:state.unknown_actions??[],evidence_refs:state.evidence_refs??[],analyzed_refs:state.analyzed_refs,executed_receipts:state.executed_receipts,hypothesis_versions:state.hypothesis_versions};
+    const str=(v:unknown)=>typeof v==='string'?v.trim():typeof v==='number'||typeof v==='boolean'?String(v):'';
+    const arr=(v:unknown):string[]|undefined=>{if(v===undefined)return undefined;const values=Array.isArray(v)?v:v===null?[]:[v];return values.map(str).filter(Boolean).slice(0,128).map(value=>value.length>8000?value.slice(0,8000):value);};
+    let normalized:ContextCheckpointState={...state,stage:str(state.stage),next_steps:arr(state.next_steps)??[],unknown_actions:arr(state.unknown_actions)??[],evidence_refs:arr(state.evidence_refs)??[],analyzed_refs:arr(state.analyzed_refs),executed_receipts:arr(state.executed_receipts),hypothesis_versions:arr(state.hypothesis_versions)};
     if(normalized.analyzed_refs?.length)normalized={...normalized,evidence_refs:[...new Set([...normalized.evidence_refs,...normalized.analyzed_refs])]};
     validateCheckpoint(normalized,host);
     const authority=await this.authorization();

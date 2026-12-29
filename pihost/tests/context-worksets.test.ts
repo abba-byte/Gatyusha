@@ -18,6 +18,17 @@ test('checkpoint describes unresolved work, never edits completion or covered-me
   assert.throws(()=>validateCheckpoint({...state,completed:true} as any,host),/never change/);
   assert.throws(()=>validateCheckpoint(state,{...host,coveredMessages:9}),/watermark/);
   assert.throws(()=>validateCheckpoint(state,{...host,messageFingerprint:''}),/host message/);
+  validateCheckpoint({...state,stage:'阶段描述'.repeat(120)},host);
+});
+test('checkpoint tool accepts long stage text and normalizes oversized list values instead of rejecting the call',async()=>{
+  let saved:any;
+  const index={scope:{sourcePolicy:'task'},saveCheckpoint:async(state:any)=>{saved=state;return {saved:true};}} as any;
+  const tool=createContextTools(index,undefined,{checkpointHost:()=>({messageWatermark:1,messageFingerprint:'host'})}).find(t=>t.name==='save_context_checkpoint')!;
+  const longStage='阶'.repeat(450);
+  await tool.execute('call',{stage:longStage,next_steps:Array.from({length:140},(_,i)=>`step-${i}`),evidence_refs:['  ref-a  ','',123 as any]},new AbortController().signal,()=>{},{} as any);
+  assert.equal(saved.stage,longStage);
+  assert.equal(saved.next_steps.length,128);
+  assert.deepEqual(saved.evidence_refs,['ref-a','123']);
 });
 test('context tools do not grant task facts without existing host-authorized fact reads',async()=>{
   const index=new SessionContextIndex({} as Pool,scope),worksets=new ContextWorksets({} as Pool);
