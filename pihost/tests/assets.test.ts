@@ -100,6 +100,28 @@ test("F08 企业 + counts + 任务关联", async () => {
   assert.equal(comps.json[0].asset_count, list.json.total, "企业资产计数");
 });
 
+test("子域名按域名唯一：补充 DNS 记录不产生重复行", async () => {
+  const a = await assets.upsertSource({ type: "subdomain", domain: "dup.example.com" });
+  assert.equal(a.ok, true);
+  const b = await assets.upsertSource({ type: "subdomain", domain: "dup.example.com", record_type: "CNAME", record_value: ["dup.example.com"] });
+  assert.equal(b.ok, true);
+  assert.equal(b.insertedNew, false);
+  assert.equal(b.asset?.record_type, "CNAME", "空记录类型行被补齐而非新建");
+  const c = await assets.upsertSource({ type: "subdomain", domain: "dup.example.com", record_type: "A", record_value: ["1.2.3.4"] });
+  assert.equal(c.ok, true);
+  assert.equal(c.insertedNew, false);
+  const rows = await pool.query("SELECT * FROM assets WHERE type='subdomain' AND domain='dup.example.com'");
+  assert.equal(rows.rowCount, 1);
+  assert.equal(rows.rows[0].id, a.asset?.id);
+  assert.equal(rows.rows[0].record_type, "CNAME", "首个非空记录类型保留");
+  assert.deepEqual([...rows.rows[0].record_value].sort(), ["1.2.3.4", "dup.example.com"].sort());
+  const s = await assets.upsertSource({ type: "service", url: "https://dup.example.com/", service_name: "http" });
+  assert.equal(s.ok, true);
+  const after = await pool.query("SELECT id,record_type FROM assets WHERE type='subdomain' AND domain='dup.example.com'");
+  assert.equal(after.rowCount, 1, "服务派生宿主不另起一行");
+  assert.equal(after.rows[0].record_type, "CNAME");
+});
+
 after(async()=>{
  server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));
  await pool.end();await admin.query('DROP SCHEMA '+schema+' CASCADE');await admin.end();await rm(TMP,{recursive:true,force:true});

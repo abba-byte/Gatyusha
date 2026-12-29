@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **修复子域名资产重复**：子域名资产此前以 `(domain, record_type)` 为唯一键，任务初始化或服务派生会先写入一条 `record_type` 为空的子域名，Agent 再通过 `insert_assets`（或资产同步）补充 CNAME/A 记录时又插入一行，导致「业务资产 → 域名与主机 → 子域名」出现两条完全相同的子域名（`www.examcoo.com` 同时存在空记录与 CNAME 两行）。现在子域名按域名唯一：DNS 记录类型与记录值作为该主机的属性合并到同一行（空记录类型会被首个非空类型补齐，记录值取并集），迁移 `0143_subdomain_unique_domain.sql` 会合并既有重复行并把任务关联、黑板锚点、测试证据、发现等引用迁移到保留行；补充回归测试，容器内 4/4 通过。线上 `www.examcoo.com` 重复行已先行合并。
 - **修复 `task_browser(publish_auth)` 因身份切换校验被误拦**：`execute` 中「切换已发布身份需要独立的新环境，请先关闭当前 Worker 标签页」的校验对任何带 `identity` 参数且已定位到环境的调用都生效，而 `publish_auth` 恰恰需要在目标环境上携带 `identity`（保存登录态的名称），导致 Worker 保存教师/学生登录态时必然失败（意图 #723 实测报错）。现在该校验仅作用于 `open` 等切换身份的操作，`publish_auth` 可正常在指定环境/标签页上保存登录态；补充回归断言，容器内 2/2 通过。
 - **明确 `task_browser(new_environment)` 的参数校验与换账号指引**：`new_environment` 缺少 `url` 时此前只抛出晦涩的 `TypeError: Invalid URL`，工具 schema 也未标注 `url` 必填，导致 Worker 误以为 `open` 可以新建环境，进而在他人账号的共享环境里调用 `request_login` 尝试切换账号（会锁定并可能覆盖该环境登录态）。现在缺少 `url` 或地址格式非法时返回明确错误（`new_environment 必须提供 url…切换账号必须新建环境`），工具说明与 `BROWSER_GUIDANCE` 同步强调同一环境所有标签页共享 Cookie、不同账号必须各自新建独立环境；补充回归断言，非法请求不会创建环境。
 - **修复仅通过 `http_request(browser_environment=...)` 复用浏览器会话时环境被空闲回收**：共享浏览器环境有 15 分钟空闲回收定时器，但只有 `task_browser` 操作和人工接管会刷新它；Worker 用 `http_request` 的 `browser_environment` 读取环境 Cookie 与认证头时不会刷新，导致持续用该会话做 HTTP 测试超过 15 分钟后环境连同登录态被销毁（教师环境 `84e2a63b` 即因此消失，Worker 被迫重新请求人工登录）。现在 `authHeaders` 读取认证与 `acceptResponse` 写回 Set-Cookie 都会刷新空闲计时器，持续使用中的环境不会被误回收。
