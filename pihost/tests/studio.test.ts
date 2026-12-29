@@ -8,6 +8,7 @@ import {runMigrations} from '../src/db/migrate.ts';
 import {TaskService} from '../src/domains/tasks/service.ts';
 import {ExplorationService} from '../src/domains/exploration/service.ts';
 import {StudioService,studioIdentity} from '../src/domains/studio/service.ts';
+import {strategicDefaults} from '../src/domains/strategic/settings.ts';
 import {observeStudioSession,studioLiveActors,type StudioLiveActor} from '../src/domains/studio/runtime.ts';
 
 test('studio identities preserve worker slot across intents and isolate owners',()=>{
@@ -62,6 +63,12 @@ test('task scene is a read-only projection of owned sessions, durable evidence a
   const degraded=(await new StudioService(pool).read(aid))!.actors.find(a=>a.source_worker==='business_logic')!;
   assert.equal(degraded.state,'stopped','降级的专项岗位不能显示为待命');
   assert.match(degraded.current_work,/^执行异常：专项规划本轮时间已用完$/);
+  const offConfig={...strategicDefaults,enabled:false};
+  await pool.query("INSERT INTO strategic_settings(id,config) VALUES(true,$1::jsonb) ON CONFLICT(id) DO UPDATE SET config=EXCLUDED.config",[JSON.stringify(offConfig)]);
+  const offSpecialist=(await new StudioService(pool).read(aid))!.actors.find(a=>a.source_worker==='business_logic')!;
+  assert.equal(offSpecialist.state,'paused','专项研判停用时不应显示执行异常');
+  assert.equal(offSpecialist.current_work,'专项研判已停用');
+  await pool.query("UPDATE strategic_settings SET config=$1::jsonb WHERE id=true",[JSON.stringify(strategicDefaults)]);
   await pool.query("UPDATE tasks SET status='done' WHERE id=$1",[aid]);
   assert.ok((await new StudioService(pool).read(aid))!.actors.every(a=>a.state==='done'));
   assert.equal((await new StudioService(pool).read(bid))!.stats.working,1);
