@@ -30,6 +30,18 @@ api_model_submit 的 paths 必须是 JSON 对象（不要传转义后的字符�
 
 export const MODELING_SETTLEMENT_PROMPT='收尾最后一步：立即调用 api_model_done，summary 简述已覆盖模块、未覆盖缺口和推断内容。禁止再次提交草稿、读取或扩展建模范围；这是唯一允许的收尾动作。';
 
+export const MODELING_NUDGE_PROMPT='【收尾要求】本轮已结束但尚未调用 api_model_done，建模任务无法发布。请立即通过工具接口调用 api_model_done，summary 简述已覆盖模块、未覆盖缺口和推断内容。若你刚才把工具调用写成了普通文本（例如 <｜DSML｜> 标记、<tool_use> 或裸 JSON 参数），该调用并未执行；不要输出工具调用文本，必须真正调用 api_model_done，也不要再提交新草稿或扩展建模范围。';
+
+/** Models occasionally emit tool-call syntax as plain text (DSML markup or raw JSON arguments) instead of a real tool call. */
+export function malformedToolCallText(text:string){
+  const value=String(text??'');
+  if(/<[｜|]\s*DSML\s*[｜|]/i.test(value))return 'dsml_markup';
+  if (/<tool_(?:use|calls?)\b|<function[=\s]/i.test(value))return 'tool_markup';
+  const trimmed=value.trim();
+  if(/^\{[\s\S]*"(?:note|entities|paths|summary|openapi)"\s*:/.test(trimmed))return 'raw_tool_arguments';
+  return '';
+}
+
 export function modelingRunBudget(deadlineMs:number,ownSeconds:number,now=Date.now()){
   const total=Math.max(2,Math.min(ownSeconds>0?ownSeconds:900,deadlineMs>0?(deadlineMs-now)/1000:900));
   // Slow LLM providers can take 20-70s per call, so a 60s wrap-up window on a

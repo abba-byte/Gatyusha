@@ -1,5 +1,11 @@
 # 更新日志
 
+## 未发布
+
+- **修复业务建模角色执行异常直接失败**：业务分析师（modeler）在深度思考或长上下文下有时把工具调用写成普通文本（DeepSeek 的 DSML 标记或裸 JSON 参数），模型以正常 stop 结束却从未真正调用 api_model_done，任务随即被标记失败「Agent 未调用 api_model_done，草稿已保留，任务未完成」（任务 #6、#7 连续复现）。
+  - 建模会话结束但尚未提交 api_model_done 时，宿主追加一次有界收尾提醒，要求立即通过工具接口调用 api_model_done；检测到 DSML 标记、tool_use 标签或裸 JSON 参数等文本化工具调用时在提醒中明确指出该调用未执行，并记录 modeling_tool_call_text 事件。
+  - 工作台成员列表中，业务建模子任务失败或超时的角色不再显示为「待命」，改为「已停止」并展示「执行异常/执行超时」及具体原因。
+
 ## 2026.12.24 — 2026-12-29
 
 - **修复业务建模增量提交带 `openapi` 元数据时覆盖已有草稿**：`api_model_submit` 同时传入 `openapi`（例如只更新 `info.version`）与新增 `paths` 时，服务把 `openapi` 当作完整基础文档替换现有草稿，导致此前提交的 `paths`、`components`、`servers` 等全部丢失；真实建模任务 #4 第二次提交后，首批 3 条 getuid 接口被覆盖为仅剩 `/admin/passport/login/` 1 条，但 summary 仍声称 4 路径 / 5 操作。

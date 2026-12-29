@@ -94,7 +94,7 @@ import {WINDOWS_TOOLS,WINDOWS_GUIDANCE,WINDOWS_PLANNER_GUIDANCE} from '../window
 import {ANDROID_TOOLS,ANDROID_GUIDANCE,ANDROID_PLANNER_GUIDANCE} from '../android/tools.ts';
 import {ModelingService} from '../modeling/service.ts';
 import {MODELER_TOOLS,MODELING_REQUEST_TOOLS,MODELING_GUIDANCE,registerModelingTools} from '../modeling/tools.ts';
-import {probeModelingEntrance,MODELING_EXECUTION_GUIDANCE,type ModelingEntrance} from '../modeling/execution.ts';
+import {probeModelingEntrance,MODELING_EXECUTION_GUIDANCE,MODELING_NUDGE_PROMPT,malformedToolCallText,type ModelingEntrance} from '../modeling/execution.ts';
 
 export interface EngineDeps {
   trafficFlow?:TrafficFlow;
@@ -1424,13 +1424,23 @@ export class TaskEngine {
           await h.flushEvents();
         }finally{executionSignal.removeEventListener('abort',cancel);}
         if(!await this.admitted(run,generation))continue;
-        const staged=await this.modeling.get(run.taskId);
-        if(h.budgetExit&&!staged.finish_requested){
-          const timed=h.budgetExit.reason==='timeout';
+        const host=h!;
+        const settleExhausted=async()=>{
+          if(!(host.budgetExit&&!(await this.modeling.get(run.taskId)).finish_requested))return false;
+          const timed=host.budgetExit.reason==='timeout';
           await this.modeling.fail(run.taskId,timed?'timeout':'failed',timed?'业务建模达到执行或收尾时间上限；已提交草稿保留，主测试继续':'业务建模达到轮次上限；已提交草稿保留，主测试继续');
-          await this.emit(run.taskId,timed?'modeling_timeout':'modeling_failed',{reason:h.budgetExit.reason,draft_preserved:true});return;
-        }
+          await this.emit(run.taskId,timed?'modeling_timeout':'modeling_failed',{reason:host.budgetExit!.reason,draft_preserved:true});return true;
+        };
+        if(await settleExhausted())return;
         if(h.modelFailure)throw new Error(h.modelFailure);
+        let staged=await this.modeling.get(run.taskId);
+        if(!staged.finish_requested&&!(run.abort.signal.aborted||run.execution.signal.aborted||run.paused)){
+          await this.nudgeModelingDone(host,run,generation);
+          if(!await this.admitted(run,generation))continue;
+          if(await settleExhausted())return;
+          if(host.modelFailure)throw new Error(host.modelFailure);
+          staged=await this.modeling.get(run.taskId);
+        }
         await this.modeling.publish(run.taskId);
         await this.emit(run.taskId,'task_done',{kind:'modeling'});
         return;
@@ -1442,6 +1452,21 @@ export class TaskEngine {
         }
       }finally{if(h){await h.dispose();run.sessions.delete(h);this.releaseIdleSlot(run);}}
     }
+  }
+  /** A modeler that ends without api_model_done is usually a malformed tool call
+   * written as plain text (DSML markup or raw JSON). Give it one bounded reminder
+   * to call the real tool before publishing fails. */
+  private async nudgeModelingDone(h:HostedSession,run:RunContext,generation:number):Promise<void>{
+    try{
+      const last=(h.session.messages as {role:string;content?:{type:string;text?:string}[]}[]).filter(m=>m.role==='assistant').at(-1);
+      const text=(last?.content??[]).filter(block=>block?.type==='text').map(block=>block.text??'').join('\n');
+      const malformed=malformedToolCallText(text);
+      if(malformed)await this.emit(run.taskId,'modeling_tool_call_text',{kind:malformed,excerpt:text.slice(0,400)}).catch(()=>{});
+      if(!await this.admitted(run,generation))return;
+      await h.session.prompt(MODELING_NUDGE_PROMPT+(malformed?'\n系统检测：上一条回复中的工具调用写成了普通文本（'+malformed+'），并未执行；这次必须真正调用 api_model_done 工具，不要再次只输出文本或工具调用标记。':''));
+      await h.flushEvents();
+      if(h.modelFailure)console.warn('[modeling] api_model_done nudge failed',h.modelFailure);
+    }catch(error){console.warn('[modeling] api_model_done nudge deferred',String(error));}
   }
   private async emit(taskId: number, event: string, payload: Record<string,unknown>): Promise<void> {
     const {appendEvent} = await import('../../events/ledger.ts');

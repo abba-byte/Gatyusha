@@ -27,7 +27,7 @@ import {TaskChatService} from '../src/domains/tasks/chat.ts';
 import {SkillsService} from '../src/domains/skills/service.ts';
 import {McpService} from '../src/domains/mcp/service.ts';
 import {chatToolsFor,registerPlatformTools} from '../src/domains/tools/platform.ts';
-import {probeModelingEntrance,modelingRunBudget,MODELING_EXECUTION_GUIDANCE,MODELING_SETTLEMENT_PROMPT} from '../src/domains/modeling/execution.ts';
+import {probeModelingEntrance,modelingRunBudget,MODELING_EXECUTION_GUIDANCE,MODELING_SETTLEMENT_PROMPT,MODELING_NUDGE_PROMPT,malformedToolCallText} from '../src/domains/modeling/execution.ts';
 import type {AppContext} from '../src/api/server.ts';
 import type {PihostConfig} from '../src/config.ts';
 
@@ -315,6 +315,10 @@ test('queued modeling keeps its full execution budget and reserves time for a bo
   assert.match(MODELING_EXECUTION_GUIDANCE,/actuator\/mappings/);
   assert.match(MODELING_SETTLEMENT_PROMPT,/立即调用 api_model_done/);
   assert.match(MODELING_SETTLEMENT_PROMPT,/禁止再次提交草稿/);
+  assert.match(MODELING_NUDGE_PROMPT,/立即通过工具接口调用 api_model_done/);
+  assert.equal(malformedToolCallText('证据已经足够了。\n<｜DSML｜ calls>'),'dsml_markup');
+  assert.equal(malformedToolCallText('{"note":"实体","entities":[]}'),'raw_tool_arguments');
+  assert.equal(malformedToolCallText('已完成建模并提交。'),'');
 });
 
 test('an unreachable entrance fails before any model call, records the cause and preserves a retry draft',async()=>{

@@ -35,7 +35,7 @@ export class StudioService {
   const task=(await db.query("SELECT id,name,goal,status,paused,queued,kind,exploration_id,updated_at FROM tasks WHERE id=$1 AND deleted_at IS NULL",[taskId])).rows[0];
   if(!task||task.kind==='modeling'){await db.query('COMMIT');return null;}
   // Only directly attached modeling runs are included, never related/inherited test tasks.
-  const children=(await db.query("SELECT DISTINCT t.id,t.status,t.paused FROM task_business_models m JOIN tasks t ON t.id=m.modeling_task_id WHERE m.task_id=$1 AND t.deleted_at IS NULL ORDER BY t.id",[taskId])).rows;
+  const children=(await db.query("SELECT DISTINCT t.id,t.status,t.paused,t.stopped_reason FROM task_business_models m JOIN tasks t ON t.id=m.modeling_task_id WHERE m.task_id=$1 AND t.deleted_at IS NULL ORDER BY t.id",[taskId])).rows;
   const owners=[taskId,...children.map(r=>Number(r.id))];
   const ownerStates=new Map(children.map(r=>[Number(r.id),r]));
   const latest=await db.query("SELECT DISTINCT ON(a.exploration_id,a.worker) a.id,a.node_id,a.worker,a.kind,a.tool,a.is_error,left(a.summary,220) summary,a.created_at,t.id owner FROM activity a JOIN tasks t ON t.exploration_id=a.exploration_id WHERE t.id=ANY($1::bigint[]) AND a.worker IS NOT NULL AND a.worker<>'' AND a.worker NOT IN('system','user','human','fingerprint-bootstrap') AND a.kind NOT IN('thinking','usage') ORDER BY a.exploration_id,a.worker,a.id DESC LIMIT 160",[owners]);
@@ -50,7 +50,8 @@ export class StudioService {
    const id=studioIdentity(owner,worker,nodeId);if(actors.has(id))return actors.get(id)!;
    const r=role(worker,kind),slot=worker.match(/(?:work#|worker-task\d+-)(\d+)$/)?.[1];
    const profile=employeePersonas.roles[worker]||employeePersonas.roles[kind];const name=slot?employeePersonas.roles.worker!.role+' · '+Number(slot):profile?.role||clean(worker,24);
-   const a:Row={id,owner_task_id:owner,source_worker:worker,kind,role:r,name,state:ended?(task.status==='done'?'done':'stopped'):paused||ownerStates.get(owner)?.paused?'paused':'idle',current_work:ended?'本轮工作已结束':'等待工作',intent_id:null,last_activity_at:null,live:false,sessions:[],activity:[],capability:'',preferred_seat:worker==='mainagent'?0:worker==='planner'?1:slot?Number(slot)+1:null,phase:null};
+   const ownerState=ownerStates.get(owner),ownerFailed=!!ownerState&&['failed','timeout'].includes(String(ownerState.status));
+   const a:Row={id,owner_task_id:owner,source_worker:worker,kind,role:r,name,state:ended?(task.status==='done'?'done':'stopped'):ownerFailed?'stopped':paused||ownerState?.paused?'paused':'idle',current_work:ended?'本轮工作已结束':ownerFailed?(ownerState.status==='timeout'?'执行超时：':'执行异常：')+clean(ownerState.stopped_reason,140):'等待工作',intent_id:null,last_activity_at:null,live:false,sessions:[],activity:[],capability:'',preferred_seat:worker==='mainagent'?0:worker==='planner'?1:slot?Number(slot)+1:null,phase:null};
    actors.set(id,a);return a;
   };
   for(const employee of (await db.query("SELECT key FROM agents WHERE key IN('business_logic','counter_planner') AND enabled ORDER BY key")).rows){const actor=add(taskId,employee.key,'planner');actor.current_work=ended?'本轮工作已结束':paused?'任务已暂停':employee.key==='business_logic'?'等待业务模型与证据':'等待独立研判线索';}
@@ -59,7 +60,7 @@ export class StudioService {
    if(a.last_activity_at&&new Date(a.last_activity_at)>=new Date(row.created_at))continue;
    a.last_activity_at=row.created_at;a.last_summary=clean(row.summary);a.last_tool=row.tool||'';
    a.intent_id=node?String(node.id):null;
-   a.current_work=node?clean(node.title):row.is_error?'上轮执行已结束':a.last_summary||a.current_work;
+   const failedOwner=ownerStates.get(Number(row.owner));if(!failedOwner||!['failed','timeout'].includes(String(failedOwner.status)))a.current_work=node?clean(node.title):row.is_error?'上轮执行已结束':a.last_summary||a.current_work;
    if(ownerStates.get(Number(row.owner))?.paused&&!ended)a.state='paused';
    a.capability=capability(a.current_work);
   }
