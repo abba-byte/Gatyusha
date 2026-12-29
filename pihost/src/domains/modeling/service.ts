@@ -5,6 +5,9 @@ import type {Pool,PoolClient} from 'pg';
 import {createHash} from 'node:crypto';
 import {endpointIndex,mergeDocument,normalizeSubmissionPaths,normalizeTarget,object,skeleton,validateDocument,validateEntities,type JsonObject} from './document.ts';
 
+/** Default wall-clock budget for one modeling run (seconds). */
+export const MODELING_DEFAULT_TIMEOUT_SECONDS=1800;
+
 export class ModelingError extends Error {
   constructor(message:string,readonly status=400){super(message);}
 }
@@ -30,7 +33,9 @@ export interface ModelingSubmission {
 export class ModelingService {
   private launch:(id:number)=>void=()=>{};
   private wake:(id:number)=>void=()=>{};
-  constructor(readonly pool:Pool){}
+  constructor(readonly pool:Pool,readonly options:{timeoutSeconds?:number}={}){}
+  /** Configurable wall clock; the old hardcoded 900s cut off slow LLM providers. */
+  private get timeoutSeconds(){const value=Number(this.options.timeoutSeconds);return Number.isFinite(value)&&value>0?Math.max(60,Math.floor(value)):MODELING_DEFAULT_TIMEOUT_SECONDS;}
   bind(launch:(id:number)=>void,wake:(id:number)=>void){this.launch=launch;this.wake=wake;}
   private async event(c:PoolClient,id:number,type:string,payload:unknown){
     await c.query("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('modeling',$1,$2,$3::jsonb)",[String(id),type,JSON.stringify(payload)]);
@@ -82,7 +87,7 @@ export class ModelingService {
         const entities=seed?seed.entities:base?.entities??[];
         const exploration=(await c.query('INSERT INTO explorations(goal,description) VALUES($1,$2) RETURNING id',[`业务建模：${target}`,input.reason??''])).rows[0];
         const task=(await c.query(`INSERT INTO tasks(kind,name,goal,description,agent_key,exploration_id,queued,queued_at,queue_mode,timeout_seconds,deadline_at,modeling_initialized,network_mode,network_channel_id,network_version,freescope,freescope_options)
-          VALUES('modeling',$1,$2,$3,'modeler',$4,TRUE,now(),'bootstrap',900,NULL,TRUE,$5,$6,$7,$8,$9::jsonb) RETURNING id`,[`业务建模 · ${name}`,`还原 ${target} 的业务接口、实体与关系`,[input.reason??'',...(source?[`原测试任务目标：${source.goal}`,`原测试任务说明：${source.description}`]:[])].join('\n'),exploration.id,binding.mode,binding.channelId,binding.version,policy.freescope===true,JSON.stringify(policy.freescope_options??{})])).rows[0];
+          VALUES('modeling',$1,$2,$3,'modeler',$4,TRUE,now(),'bootstrap',$10,NULL,TRUE,$5,$6,$7,$8,$9::jsonb) RETURNING id`,[`业务建模 · ${name}`,`还原 ${target} 的业务接口、实体与关系`,[input.reason??'',...(source?[`原测试任务目标：${source.goal}`,`原测试任务说明：${source.description}`]:[])].join('\n'),exploration.id,binding.mode,binding.channelId,binding.version,policy.freescope===true,JSON.stringify(policy.freescope_options??{}),this.timeoutSeconds])).rows[0];
         id=Number(task.id);created=true;
         await c.query(`INSERT INTO business_model_runs(task_id,system_id,trigger_kind,source_task_id,source_intent_id,source_conversation_id,base_version_id,document,entities,scope_key,execution_key)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11)`,[id,systemId,input.trigger??'manual',input.task_id??null,input.intent_id??null,input.conversation_id??null,base?.id??null,JSON.stringify(document),JSON.stringify(entities),scopeKey,executionKey]);
@@ -163,6 +168,7 @@ export class ModelingService {
   async submit(id:number,input:ModelingSubmission){
     const c=await this.pool.connect();try{
       await c.query('BEGIN');const run=await this.lockRun(c,id);
+      if(run.finish_requested)throw new ModelingError('本轮已调用 api_model_done 提交交付，不再接受草稿修改');
       if(input.openapi!==undefined&&!object(input.openapi))throw new ModelingError('openapi 必须是文档对象');
       if(input.components!==undefined&&!object(input.components))throw new ModelingError('components 必须是对象');
       let paths:JsonObject|undefined,adjustments:string[]=[];
@@ -178,7 +184,7 @@ export class ModelingService {
       const doc=mergeDocument(base,{...(paths!==undefined?{paths}:{}),...(input.components!==undefined?{components:input.components}:{})});
       const errors=validateDocument(doc);if(errors.length)throw new ModelingError(errors.join('；')+'。提交格式：paths 必须是对象，键只用 / 开头的路径（如 "/admin/login"），不能是字符串、空字符串、完整 URL 或占位名；responses 只放状态码；文档头放 openapi，实体放最外层 entities。只修正本批错误，不必重发全部已保存内容。');
       const entities=input.entities===undefined?run.entities:validateEntities(input.entities);
-      await c.query('UPDATE business_model_runs SET document=$2::jsonb,entities=$3::jsonb,submissions=submissions+1,finish_requested=FALSE,updated_at=now() WHERE task_id=$1',[id,JSON.stringify(doc),JSON.stringify(entities)]);
+      await c.query('UPDATE business_model_runs SET document=$2::jsonb,entities=$3::jsonb,submissions=submissions+1,updated_at=now() WHERE task_id=$1',[id,JSON.stringify(doc),JSON.stringify(entities)]);
       const counters={path_count:Object.keys(doc.paths as JsonObject).length,operation_count:endpointIndex(doc).length,entity_count:entities.length,...(adjustments.length?{adjusted_paths:adjustments}:{})};
       await this.event(c,id,'modeling_submitted',{...counters,note:input.note??''});await c.query('COMMIT');return counters;
     }catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}

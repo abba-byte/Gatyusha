@@ -47,7 +47,7 @@ export async function assembleTools(pool:Pool, keys:string[], ctx:ToolContext, g
         // can bind observed evidence to a fact. Details alone are UI metadata.
         const executionReceipt=!!(ctx.taskId&&result.toolCallId&&isExecutionEvidenceTool(key));
         if(executionReceipt)content.push({type:'text',text:executionReceiptText(result.toolCallId!)});
-        return {content,details:{toolCallId:result.toolCallId,...(executionReceipt?{executionReceipt:true}:{}),...(rich?.structuredContent!==undefined?{structuredContent:rich.structuredContent}:{})}};
+        return {content,details:{toolCallId:result.toolCallId,...(executionReceipt?{executionReceipt:true}:{}),...(rich?.structuredContent!==undefined?{structuredContent:rich.structuredContent}:{})},...(tool.stopAfterTool?{terminate:true}:{})};
       }
     } as unknown as ToolDefinition];
   });

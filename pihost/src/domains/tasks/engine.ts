@@ -191,7 +191,7 @@ export class TaskEngine {
     this.efficiency=new EfficiencySupervisor(pool,config.efficiency);
     this.handoffs=new WorkerHandoffs(pool,config.dataDir,deps.fingerprints,deps.pocs);this.handoffs.register();
     if(deps.pocs){registerPocTools(deps.pocs);deps.pocs.bindNotify(id=>this.notifyPocs(id));}
-    this.modeling=new ModelingService(pool);
+    this.modeling=new ModelingService(pool,{timeoutSeconds:config.modeling?.timeoutSeconds});
     this.modeling.bind(id=>{void this.launch(id).catch(e=>console.error('[modeling] launch',e));},id=>{void this.wakeModelConsumer(id);});
     registerModelingTools(this.modeling);
     this.proxies=new ReverseProxies(pool,config.dataDir);
@@ -574,7 +574,7 @@ export class TaskEngine {
       for(const child of orphaned.rows)this.abort(Number(child.id));
       for(const row of (await this.pool.query("SELECT id FROM tasks WHERE execution_mode='continuous' AND status IN('created','running','paused') AND deadline_at<=now() AND deleted_at IS NULL AND NOT archived")).rows)void this.settleTask(Number(row.id)).catch(e=>console.error('[batch] cutoff',e));
       const expired=await this.pool.query("SELECT id,kind FROM tasks WHERE status IN ('created','running') AND paused=FALSE AND deadline_at<=now() AND (kind='modeling' OR EXISTS(SELECT 1 FROM task_business_models m WHERE m.task_id=tasks.id AND m.version_id IS NULL))");
-      for(const row of expired.rows){const id=Number(row.id);if(row.kind==='modeling'){await this.modeling.fail(id,'timeout','业务建模执行超过时间上限；已提交草稿保留，主测试继续');this.abort(id);await this.emit(id,'modeling_timeout',{draft_preserved:true});continue;}await withTaskReport(this.pool,id,'达到任务截止时间',c=>c.query("UPDATE tasks SET status='timeout',stopped_reason=CASE WHEN kind='modeling' THEN '业务建模执行超过时间上限；草稿已保留，请检查网络、覆盖缺口或提交错误后重试' ELSE stopped_reason END,completed_at=now(),updated_at=now() WHERE id=$1 AND status IN('created','running') AND NOT paused AND deadline_at<=now()",[id]));this.abort(id);if(row.kind==='modeling')await this.emit(id,'modeling_timeout',{draft_preserved:true});}
+      for(const row of expired.rows){const id=Number(row.id);if(row.kind==='modeling'){await this.settleModelingExpired(id);continue;}await withTaskReport(this.pool,id,'达到任务截止时间',c=>c.query("UPDATE tasks SET status='timeout',stopped_reason=CASE WHEN kind='modeling' THEN '业务建模执行超过时间上限；草稿已保留，请检查网络、覆盖缺口或提交错误后重试' ELSE stopped_reason END,completed_at=now(),updated_at=now() WHERE id=$1 AND status IN('created','running') AND NOT paused AND deadline_at<=now()",[id]));this.abort(id);if(row.kind==='modeling')await this.emit(id,'modeling_timeout',{draft_preserved:true});}
       const settings = this.deps.settingsConsumers?.get();
       const limit = this.taskLimit();
       const rows = await this.pool.query("SELECT t.id,t.kind FROM tasks t LEFT JOIN task_batches b ON b.id=t.batch_id WHERE t.queued=TRUE AND t.paused=FALSE AND t.status IN ('created','running') AND t.queue_mode<>'pentest_chat' AND t.deleted_at IS NULL AND t.archived=FALSE AND NOT COALESCE(b.paused,false) ORDER BY t.queued_at NULLS FIRST,t.id");
@@ -664,6 +664,23 @@ export class TaskEngine {
       }
     })().catch(error=>console.error('[deadline] coordinator failed',error));
   }
+  /** Modeling deadline: publish an already-submitted delivery (finish_requested)
+   * instead of discarding it as timeout, since api_model_done may have landed
+   * just before the wall clock expired. */
+  private async settleModelingExpired(taskId:number):Promise<boolean>{
+    let published=false;
+    try{
+      const run=(await this.pool.query('SELECT finish_requested,submissions FROM business_model_runs WHERE task_id=$1',[taskId])).rows[0];
+      if(run?.finish_requested&&Number(run.submissions)>0){await this.modeling.publish(taskId);published=true;}
+    }catch(error){
+      const status=(await this.pool.query('SELECT status FROM tasks WHERE id=$1',[taskId]).catch(()=>null))?.rows[0]?.status;
+      if(status==='done')published=true;
+      else await this.emit(taskId,'modeling_settle_publish_error',{error:String(error).slice(0,300)}).catch(()=>{});
+    }
+    if(published){this.abort(taskId);await this.emit(taskId,'task_done',{kind:'modeling',settled_at_deadline:true});return true;}
+    await this.modeling.fail(taskId,'timeout','业务建模执行超过时间上限；已提交草稿保留，主测试继续');
+    this.abort(taskId);await this.emit(taskId,'modeling_timeout',{draft_preserved:true});return false;
+  }
   /** Source engine_timeout.go: single coordinator, 90s drain, terminal planner, guarded state. */
   private settleTask(taskId:number):Promise<void>{
     const existing=this.settling.get(taskId);if(existing)return existing;
@@ -675,8 +692,7 @@ export class TaskEngine {
       if(!initial)return;
       if((initial.deadline_at&&new Date(initial.deadline_at).getTime()>Date.now())||(await this.pool.query(`SELECT 1 WHERE ${loginPausedTaskSQL('$1::bigint')}`,[taskId])).rowCount)return;
       if(initial.kind==='modeling'){
-        await this.modeling.fail(taskId,'timeout','业务建模执行超过时间上限；已提交草稿保留，主测试继续');
-        this.abort(taskId);await this.emit(taskId,'modeling_timeout',{draft_preserved:true});return;
+        await this.settleModelingExpired(taskId);return;
       }
       releaseSlot=await this.slots.acquire(taskId,AbortSignal.any([settlement.signal,this.slotAbort.signal]));
       if(settlement.signal.aborted)return;
@@ -1440,14 +1456,16 @@ export class TaskEngine {
           await this.emit(run.taskId,timed?'modeling_timeout':'modeling_failed',{reason:host.budgetExit!.reason,draft_preserved:true});return true;
         };
         if(await settleExhausted())return;
-        if(h.modelFailure)throw new Error(h.modelFailure);
         let staged=await this.modeling.get(run.taskId);
+        // api_model_done may already be accepted before a provider error or
+        // deadline abort; publish that delivery instead of failing it.
+        if(!staged.finish_requested&&h.modelFailure)throw new Error(h.modelFailure);
         if(!staged.finish_requested&&!(run.abort.signal.aborted||run.execution.signal.aborted||run.paused)){
           await this.nudgeModelingDone(host,run,generation);
           if(!await this.admitted(run,generation))continue;
           if(await settleExhausted())return;
-          if(host.modelFailure)throw new Error(host.modelFailure);
           staged=await this.modeling.get(run.taskId);
+          if(!staged.finish_requested&&host.modelFailure)throw new Error(host.modelFailure);
         }
         await this.modeling.publish(run.taskId);
         await this.emit(run.taskId,'task_done',{kind:'modeling'});

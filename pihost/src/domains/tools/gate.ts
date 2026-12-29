@@ -25,6 +25,8 @@ export interface ToolSchema {
   required: string[];
   /** Complete schema for arrays, objects, enums and combinations. */
   schema?: Record<string, unknown>;
+  /** Successful execution tells the agent loop to stop after the current tool batch. */
+  stopAfterTool?: boolean;
   execute(params: Record<string, unknown>, ctx: ToolContext): Promise<unknown>;
 }
 

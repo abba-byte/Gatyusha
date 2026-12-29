@@ -412,7 +412,7 @@ async function createHostedSessionInternal(
       :Math.max(0,Number(row?.run_seconds)||0);
     const clock=args.kind!=='mainagent'&&policy.ctx.taskId&&['worker','planner','modeler','business_logic','counter_planner'].includes(key)?(await pool.query('SELECT deadline_at FROM tasks WHERE id=$1',[policy.ctx.taskId])).rows[0]?.deadline_at:undefined;
     if(key==='modeler'){
-      const modeled=modelingRunBudget(clock?new Date(clock).getTime():0,ownSeconds);
+      const modeled=modelingRunBudget(clock?new Date(clock).getTime():0,ownSeconds,Date.now(),config.modeling?.timeoutSeconds);
       return {maxTurns:Math.max(0,Number(row?.max_turns)||0),runSeconds:modeled.seconds,
         settlement:{prompt:MODELING_SETTLEMENT_PROMPT,maxTurns:Number(row?.wrapup_max_turns)>0?Number(row.wrapup_max_turns):2,runSeconds:modeled.settlementSeconds,
           // Settlement must only publish the already-submitted draft. Letting the

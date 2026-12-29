@@ -18,6 +18,8 @@ export interface PihostConfig {
   context?:import('./domains/llm/call-policy.ts').ContextRuntimePolicy;
   storage?:Partial<StoragePolicy>;
   efficiency?:Partial<EfficiencyOptions>;
+  /** 业务建模运行参数；timeoutSeconds 决定新建建模任务的墙钟上限（默认 1800 秒）。 */
+  modeling?: { timeoutSeconds?: number };
   /** 目标代码索引与静态审计（白盒产品）接入参数 */
   codeIntel?:Partial<CodeIntelOptions>;
   hunting?:Partial<HuntingOptions>;
@@ -62,6 +64,7 @@ export function loadConfig(): PihostConfig {
     ...(obj.hunting&&typeof obj.hunting==='object'?{hunting:obj.hunting as Partial<HuntingOptions>}:{}),
     ...(obj.android&&typeof obj.android==='object'?{android:obj.android as Partial<AndroidOptions>}:{}),
     efficiency:typeof obj.efficiency==='object'&&obj.efficiency!==null?obj.efficiency as Partial<EfficiencyOptions>:undefined,
+    ...(typeof obj.modeling==='object'&&obj.modeling!==null&&typeof (obj.modeling as Record<string,unknown>).timeoutSeconds==='number'?{modeling:{timeoutSeconds:Number((obj.modeling as Record<string,unknown>).timeoutSeconds)}}:{}),
     listen: {
       host: typeof listen.host === "string" ? listen.host : defaults.listen.host,
       port: typeof listen.port === "number" ? listen.port : defaults.listen.port,

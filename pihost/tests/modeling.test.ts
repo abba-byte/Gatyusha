@@ -17,7 +17,7 @@ import {AssetsService} from '../src/domains/assets/service.ts';
 import {FindingsService} from '../src/domains/findings/service.ts';
 import {InterceptService} from '../src/domains/intercept/service.ts';
 import {registerModelingTools} from '../src/domains/modeling/tools.ts';
-import {runTool} from '../src/domains/tools/gate.ts';
+import {runTool,getTool} from '../src/domains/tools/gate.ts';
 import {LlmService} from '../src/domains/llm/service.ts';
 import {resetPiRuntime} from '../src/pi/session-host.ts';
 import {startMockAnthropic} from './fixtures/mock-anthropic.ts';
@@ -307,10 +307,13 @@ test('entrance checks retry transport failures twice, accept HTTP errors as reac
 test('queued modeling keeps its full execution budget and reserves time for a bounded final submission',async()=>{
   const job=await service.request({target:'https://queued-budget.test',queued:true});
   const queued=(await pool.query('SELECT first_run_at,deadline_at,timeout_seconds FROM tasks WHERE id=$1',[job.task_id])).rows[0];
-  assert.equal(queued.first_run_at,null);assert.equal(queued.deadline_at,null);assert.equal(queued.timeout_seconds,900);
-  const budget=modelingRunBudget(900000,900,0);assert.ok(budget.seconds+budget.settlementSeconds<900);assert.equal(budget.settlementSeconds,120);
+  assert.equal(queued.first_run_at,null);assert.equal(queued.deadline_at,null);assert.equal(queued.timeout_seconds,1800);
+  const budget=modelingRunBudget(900000,900,0);assert.ok(budget.seconds+budget.settlementSeconds<900);assert.equal(budget.settlementSeconds,180);
+  const long=modelingRunBudget(1800000,1800,0);assert.ok(long.seconds+long.settlementSeconds<1800);assert.equal(long.settlementSeconds,180);
+  const custom=modelingRunBudget(2400000,0,0,2400);assert.ok(custom.seconds+custom.settlementSeconds<2400);
   const short=modelingRunBudget(30000,900,0);assert.ok(short.seconds+short.settlementSeconds<=30);assert.equal(short.settlementSeconds,7);
   const tiny=modelingRunBudget(20000,900,0);assert.ok(tiny.settlementSeconds<tiny.seconds);
+  assert.match(MODELING_EXECUTION_GUIDANCE,/每核验完 2～3 个接口/);
   assert.match(MODELING_EXECUTION_GUIDANCE,/20 个以上路径/);
   assert.match(MODELING_EXECUTION_GUIDANCE,/actuator\/mappings/);
   assert.match(MODELING_SETTLEMENT_PROMPT,/立即调用 api_model_done/);
@@ -319,6 +322,23 @@ test('queued modeling keeps its full execution budget and reserves time for a bo
   assert.equal(malformedToolCallText('证据已经足够了。\n<｜DSML｜ calls>'),'dsml_markup');
   assert.equal(malformedToolCallText('{"note":"实体","entities":[]}'),'raw_tool_arguments');
   assert.equal(malformedToolCallText('已完成建模并提交。'),'');
+});
+
+test('api_model_done ends the modeler batch and deadline settlement publishes a submitted delivery',async()=>{
+  registerModelingTools(service);
+  const job=await service.request({target:'https://terminal-tool.test',queued:true});await running(job.task_id);
+  assert.equal(getTool('api_model_done')?.stopAfterTool,true);
+  await service.submit(job.task_id,{paths:{'/orders':{get:operation}}});
+  const done=await runTool(pool,'api_model_done',{summary:'已覆盖订单读取；无其他模块。合成测试数据，无真实目标验证。'},{businessKind:'worker',businessId:`task-${job.task_id}-modeling`,agentKey:'modeler',taskId:job.task_id});
+  assert.equal(done.status,'executed');
+  await assert.rejects(service.submit(job.task_id,{paths:{'/late':{get:operation}}}),/不再接受草稿修改/);
+  const engine=new TaskEngine(pool,config,{modelingProbe:syntheticEntrance,agents:new AgentsService(pool,dlq),assets:new AssetsService(pool,dlq),findings:new FindingsService(pool,dlq),intercept:new InterceptService(pool,dlq),settingsConsumers:null});engines.push(engine);
+  try{
+    await pool.query("UPDATE tasks SET deadline_at=now()-interval '1 second' WHERE id=$1",[job.task_id]);
+    const published=await (engine as unknown as {settleModelingExpired(id:number):Promise<boolean>}).settleModelingExpired(job.task_id);
+    assert.equal(published,true);
+    const detail=await engine.modeling.get(job.task_id);assert.equal(detail.status,'done');assert.equal(detail.versions.length,1);assert.ok((await pool.query("SELECT 1 FROM business_events WHERE business_kind='task' AND business_id=$1 AND event_type='task_done'",[String(job.task_id)])).rowCount);
+  }finally{await engine.shutdown();}
 });
 
 test('an unreachable entrance fails before any model call, records the cause and preserves a retry draft',async()=>{
