@@ -3,7 +3,6 @@ import { tr } from "@/lib/i18n/core";
 import { useUILanguage } from "@/lib/i18n/provider";
 
 import * as React from "react";
-import {StrategicSettings} from "@/components/strategic-settings";
 import Link from "next/link";
 import { toast } from "sonner";
 import { NetworkSettingsSection } from "@/components/network-mode";
@@ -245,7 +244,6 @@ export default function SystemSettingsPage() {
               </SettingsRow>
             </SettingsSection>
             {bar("execution", "并发限制与单任务成员数量分别生效")}
-            <div className="my-5"><StrategicSettings/></div>
             <TaskBudgetSettings
               value={base.task_efficiency}
               onSaved={(value) => {

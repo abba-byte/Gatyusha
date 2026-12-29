@@ -12,7 +12,7 @@ export interface SwarmOptions {
 
 export const SWARM_DEFAULTS: SwarmOptions = {
   totalScouts: 6,
-  maxScouts: 16,
+  maxScouts: 128,
   minScouts: 1,
   evaporationSeconds: 900,
   ucbExploration: 1.2,

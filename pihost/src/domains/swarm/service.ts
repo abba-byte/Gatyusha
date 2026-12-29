@@ -7,6 +7,7 @@ import {
   type SwarmOptions,
 } from "./pheromone.ts";
 import { PopulationManager } from "./population.ts";
+import { MAX_AUTO_WORKERS } from "../tasks/worker-scale.ts";
 
 type DB = Pick<Pool, "query">;
 type Row = Record<string, any>;
@@ -34,7 +35,8 @@ async function readConfig(db: DB, taskId: number): Promise<SwarmOptions | null> 
   if (!row) return null;
   return {
     totalScouts: Number(row.total_scouts) || SWARM_DEFAULTS.totalScouts,
-    maxScouts: Number(row.max_scouts) || SWARM_DEFAULTS.maxScouts,
+    // Auto-swarm ignores the legacy per-lineage 16 cap so high queue demand is never throttled.
+    maxScouts: Math.max(MAX_AUTO_WORKERS, Number(row.max_scouts) || SWARM_DEFAULTS.maxScouts),
     minScouts: 1,
     evaporationSeconds: Number(row.evaporation_seconds) || SWARM_DEFAULTS.evaporationSeconds,
     ucbExploration: Number.isFinite(Number(row.ucb_exploration))
@@ -52,8 +54,8 @@ export async function enableSwarm(
 ): Promise<SwarmOptions> {
   const base = (await readConfig(pool, taskId)) ?? SWARM_DEFAULTS;
   const next: SwarmOptions = { ...base, ...patch };
-  const totalScouts = Math.max(1, Math.min(32, Math.floor(next.totalScouts)));
-  const maxScouts = Math.max(1, Math.min(32, Math.floor(next.maxScouts)));
+  const totalScouts = Math.max(1, Math.min(MAX_AUTO_WORKERS, Math.floor(next.totalScouts)));
+  const maxScouts = Math.max(1, Math.min(MAX_AUTO_WORKERS, Math.floor(next.maxScouts)));
   const evaporationSeconds = Math.max(30, Math.min(86400, Math.floor(next.evaporationSeconds)));
   const ucbExploration = Math.max(0, Math.min(10, next.ucbExploration));
   await pool.query(
@@ -64,6 +66,21 @@ export async function enableSwarm(
   );
   await syncLineageRows(pool, taskId);
   return { ...next, totalScouts, maxScouts, evaporationSeconds, ucbExploration };
+}
+
+/**
+ * Default-on swarm for a task that has never been configured. An existing row
+ * (including an explicit enabled=false opt-out) is left untouched.
+ */
+export async function ensureSwarm(pool: Pool, taskId: number, baseWorkers?: number): Promise<boolean> {
+  const totalScouts = Math.max(1, Math.min(MAX_AUTO_WORKERS, Math.floor(Number(baseWorkers) || SWARM_DEFAULTS.totalScouts)));
+  const inserted = await pool.query(
+    `INSERT INTO task_swarm_state(task_id,enabled,total_scouts,max_scouts,evaporation_seconds,ucb_exploration,updated_at)
+     VALUES($1,true,$2,GREATEST($3::int,$4),$5,$6,now()) ON CONFLICT(task_id) DO NOTHING RETURNING task_id`,
+    [taskId, totalScouts, SWARM_DEFAULTS.maxScouts, totalScouts, SWARM_DEFAULTS.evaporationSeconds, SWARM_DEFAULTS.ucbExploration],
+  );
+  if (inserted.rowCount) await syncLineageRows(pool, taskId);
+  return !!inserted.rowCount;
 }
 
 /** Create lineage rows for lineages present on exploration work; never resets counters. */
@@ -117,10 +134,14 @@ export async function rebalanceSwarm(
   pool: Pool,
   taskId: number,
   now = Date.now(),
+  totalScouts?: number,
 ): Promise<{ totalScouts: number; allocation: Record<string, number>; spawn: { lineageId: string; from: number; to: number }[]; retire: { lineageId: string; from: number; to: number }[]; ranked: string[] } | null> {
   const loaded = await loadSwarmState(pool, taskId);
   if (!loaded) return null;
-  const plan = loaded.manager.plan(loaded.options.totalScouts, now);
+  // Effective pool size may float above the configured total_scouts when queue
+  // demand exceeds capacity; the configured value stays the floor.
+  const effectiveTotal = Math.max(1, Math.min(MAX_AUTO_WORKERS, Math.floor(totalScouts ?? loaded.options.totalScouts)));
+  const plan = loaded.manager.plan(effectiveTotal, now);
   for (const state of plan.evaporated) {
     await pool.query(
       `UPDATE swarm_lineages SET pheromone=$3,scouts=$4,last_active_at=to_timestamp($5::double precision / 1000.0),updated_at=now()

@@ -26,7 +26,7 @@ export function validateFreescopeOptions(input:unknown):string|null {
   for(const [key,value] of Object.entries(input)){
     if(!Object.hasOwn(FREESCOPE_DEFAULTS,key))return `未知 Freescope 预算项 ${key}`;
     if(typeof value!=='number'||!Number.isSafeInteger(value)||value<0)return `${key} 必须是非负安全整数`;
-    if(key==='workers'&&(value<1||value>32))return 'Freescope 并发须为 1–32';
+    if(key==='workers'&&(value<1||value>128))return 'Freescope 并发须为 1–128';
   }
   return null;
 }
@@ -78,8 +78,8 @@ export function parseFreescopeInput(input:Record<string,unknown>):FreescopeInput
 }
 export const FREESCOPE_INPUT_SCHEMA={
   freescope:{type:'boolean',description:'显式开启/关闭新任务的 Freescope。用户要求开启时必须传 true；不设置则继承本次对话的任务模式或 parent_ref 父任务，否则默认关闭。'},
-  freescope_options:{type:'object',description:'任务独立预算；0 表示不限，workers 为 1–32。',additionalProperties:false,
-    properties:Object.fromEntries(Object.keys(FREESCOPE_DEFAULTS).map(key=>[key,{type:'integer',minimum:key==='workers'?1:0,...(key==='workers'?{maximum:32}:{})}]))},
+  freescope_options:{type:'object',description:'任务独立预算；0 表示不限，workers 为 1–128。',additionalProperties:false,
+    properties:Object.fromEntries(Object.keys(FREESCOPE_DEFAULTS).map(key=>[key,{type:'integer',minimum:key==='workers'?1:0,...(key==='workers'?{maximum:128}:{})}]))},
 };
 export const TASK_CREATION_GUIDANCE=`
 ## 对话下发任务的运行模式

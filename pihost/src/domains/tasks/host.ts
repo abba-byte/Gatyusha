@@ -23,7 +23,10 @@ async function claimIntentOnce(
   worker: string,
   intentId?:number,
 ): Promise<ClaimResult> {
-  return withStrategyClaim(pool,taskId,async(db,strategyOrder)=>{
+  return withStrategyClaim(pool,taskId,async(db,strategic)=>{
+  const scoreBonus=strategic?"COALESCE((SELECT LEAST(2,GREATEST(score,COALESCE((details->>'branch_score')::numeric,score))/50.0) FROM exploration_scores WHERE node_id=n.id),0)":'0';
+  const ageBonus=strategic?strategic.ageBonus:"LEAST(3,EXTRACT(EPOCH FROM(now()-n.created_at))/300)";
+  const laneBonus=strategic?strategic.scoreBonus:"";
   const lockSettings=await readResourceLockSettings(db);
   const blocked=await busyResourceKeys(db,taskId,lockSettings.maxPerHost);
   const res = await db.query(
@@ -54,8 +57,9 @@ async function claimIntentOnce(
          ) needed WHERE needed.resource_key = ANY($4::text[])
        ))
        ORDER BY CASE n.payload->>'scheduling_class' WHEN 'calibration' THEN 3 WHEN 'unlock' THEN 2 ELSE 0 END DESC,
-        ${strategyOrder}(priority+${strategyOrder?"COALESCE((SELECT LEAST(2,GREATEST(score,COALESCE((details->>'branch_score')::numeric,score))/50.0) FROM exploration_scores WHERE node_id=n.id),0)":'0'}+LEAST(3,EXTRACT(EPOCH FROM(now()-n.created_at))/300)
-          +CASE WHEN n.payload->>'decision_bonus' ~ '^[0-9]+([.][0-9]+)?$' THEN LEAST(2,(n.payload->>'decision_bonus')::numeric) ELSE 0 END) DESC,n.id ASC
+        (priority+${scoreBonus}+${ageBonus}
+          +CASE WHEN n.payload->>'decision_bonus' ~ '^[0-9]+([.][0-9]+)?$' THEN LEAST(2,(n.payload->>'decision_bonus')::numeric) ELSE 0 END
+          +CASE WHEN n.payload->>'scheduling_class'='verification' THEN 1.5 ELSE 0 END${laneBonus}) DESC,n.id ASC
        LIMIT 1
        FOR UPDATE SKIP LOCKED
      )

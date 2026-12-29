@@ -13,7 +13,7 @@ export interface ResourceLockSettings {
   ttlSeconds:number;
 }
 
-export const DEFAULT_RESOURCE_LOCK_SETTINGS:ResourceLockSettings={maxPerHost:2,waitMs:30_000,ttlSeconds:60};
+export const DEFAULT_RESOURCE_LOCK_SETTINGS:ResourceLockSettings={maxPerHost:32,waitMs:30_000,ttlSeconds:60};
 
 const KEYS={
   maxPerHost:'settings.resource_lock_max_per_host',
@@ -31,7 +31,7 @@ export async function readResourceLockSettings(db:LockDB):Promise<ResourceLockSe
   const rows=(await db.query('SELECT key,value FROM app_settings WHERE key=ANY($1::text[])',[Object.values(KEYS)])).rows;
   const values=new Map(rows.map(r=>[String(r.key),String(r.value)]));
   return {
-    maxPerHost:settingInt(values.get(KEYS.maxPerHost),DEFAULT_RESOURCE_LOCK_SETTINGS.maxPerHost,1,64),
+    maxPerHost:settingInt(values.get(KEYS.maxPerHost),DEFAULT_RESOURCE_LOCK_SETTINGS.maxPerHost,1,128),
     waitMs:settingInt(values.get(KEYS.waitSeconds),DEFAULT_RESOURCE_LOCK_SETTINGS.waitMs/1000,0,3600)*1000,
     ttlSeconds:settingInt(values.get(KEYS.ttlSeconds),DEFAULT_RESOURCE_LOCK_SETTINGS.ttlSeconds,1,3600),
   };

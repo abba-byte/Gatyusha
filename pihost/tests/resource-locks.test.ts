@@ -41,10 +41,10 @@ async function cleanupLocks() {
 test("setup: task, intent and settings defaults", async () => {
   await setupTask();
   const settings = await readResourceLockSettings(pool);
-  assert.deepEqual(settings, DEFAULT_RESOURCE_LOCK_SETTINGS, "默认每 host 并发 2、等待 30s、TTL 60s");
+  assert.deepEqual(settings, DEFAULT_RESOURCE_LOCK_SETTINGS, "默认每 host 并发 32、等待 30s、TTL 60s");
   const svc = new SettingsService(pool, "/tmp/resource-lock-dlq.jsonl");
   const payload = await svc.payload();
-  assert.equal(payload.resource_lock_max_per_host, 2);
+  assert.equal(payload.resource_lock_max_per_host, 32);
   assert.equal(payload.resource_lock_wait_seconds, 30);
   assert.equal(payload.resource_lock_ttl_seconds, 60);
 });
@@ -54,12 +54,12 @@ test("settings: per-host limit and timeouts are configurable and validated", asy
   const bad = await svc.apply({ resource_lock_max_per_host: 0 });
   assert.equal(bad.ok, false);
   assert.equal(bad.status, 400);
-  const tooHigh = await svc.apply({ resource_lock_max_per_host: 65 });
+  const tooHigh = await svc.apply({ resource_lock_max_per_host: 129 });
   assert.equal(tooHigh.ok, false);
   const good = await svc.apply({ resource_lock_max_per_host: 3, resource_lock_wait_seconds: 5, resource_lock_ttl_seconds: 20 });
   assert.equal(good.ok, true);
   assert.deepEqual(await readResourceLockSettings(pool), { maxPerHost: 3, waitMs: 5000, ttlSeconds: 20 });
-  await svc.apply({ resource_lock_max_per_host: 2, resource_lock_wait_seconds: 30, resource_lock_ttl_seconds: 60 });
+  await svc.apply({ resource_lock_max_per_host: 32, resource_lock_wait_seconds: 30, resource_lock_ttl_seconds: 60 });
 });
 
 test("key resolution: URL origin, asset id and unrelated tools", () => {
@@ -71,13 +71,13 @@ test("key resolution: URL origin, asset id and unrelated tools", () => {
   assert.equal(resolveToolResourceKey("web_search", { query: "example" }), null);
 });
 
-test("semaphore: default limit 2, third caller waits and times out, different hosts/tasks are independent", async () => {
+test("semaphore: explicit limit 2, third caller waits and times out, different hosts/tasks are independent", async () => {
   await cleanupLocks();
   const key = "host:https://semaphore.test";
-  const a = await acquireResourceLock(pool, { taskId, resourceKey: key, intentId }, { waitMs: 200, ttlSeconds: 5 });
-  const b = await acquireResourceLock(pool, { taskId, resourceKey: key, intentId }, { waitMs: 200, ttlSeconds: 5 });
+  const a = await acquireResourceLock(pool, { taskId, resourceKey: key, intentId }, { maxPerHost: 2, waitMs: 200, ttlSeconds: 5 });
+  const b = await acquireResourceLock(pool, { taskId, resourceKey: key, intentId }, { maxPerHost: 2, waitMs: 200, ttlSeconds: 5 });
   await assert.rejects(
-    acquireResourceLock(pool, { taskId, resourceKey: key, intentId }, { waitMs: 120, ttlSeconds: 5 }),
+    acquireResourceLock(pool, { taskId, resourceKey: key, intentId }, { maxPerHost: 2, waitMs: 120, ttlSeconds: 5 }),
     (error: unknown) => error instanceof ResourceLockBusyError && error.retryable === true && error.maxPerHost === 2,
   );
   const otherHost = await acquireResourceLock(pool, { taskId, resourceKey: "host:https://other.test", intentId }, { waitMs: 0, ttlSeconds: 5 });

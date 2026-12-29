@@ -1,3 +1,4 @@
+import { MAX_AUTO_WORKERS } from "../tasks/worker-scale.ts";
 import {
   SWARM_DEFAULTS,
   allocateScouts,
@@ -24,7 +25,7 @@ export function rosterFromPlan(
   totalScouts: number,
   allocation: Readonly<Record<string, number>>,
 ): (string | null)[] {
-  const total = Math.max(0, Math.min(32, Math.floor(Number(totalScouts) || 0)));
+  const total = Math.max(0, Math.min(MAX_AUTO_WORKERS, Math.floor(Number(totalScouts) || 0)));
   const roster: (string | null)[] = [];
   for (const lineageId of Object.keys(allocation).sort()) {
     const count = Math.max(0, Math.floor(Number(allocation[lineageId]) || 0));

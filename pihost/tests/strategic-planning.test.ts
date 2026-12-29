@@ -185,10 +185,20 @@ test("three concurrent claims share one queue, preserve dependencies and charge 
   const low = await graph.addIntent(id, { summary: "low", priority: 1, test_key: "old-low" }),
     high = await graph.addIntent(id, { summary: "high", priority: 10, test_key: "new-high" });
   await pool.query("UPDATE exploration_nodes SET created_at=now()-interval '20 minutes' WHERE id=$1", [low]);
-  assert.equal((await claimNextIntent(pool, id, "worker-compensation")).intentId, low);
+  // Priority dominates aging: an aged priority-1 intent must not starve a fresh priority-10 intent.
+  assert.equal((await claimNextIntent(pool, id, "worker-priority")).intentId, high);
+  // Aging compensation is bounded but still lets a long-waiting near-priority intent overtake a fresh one.
+  const agedMid = await graph.addIntent(id, { summary: "aged-mid", priority: 6, test_key: "aged-mid" }),
+    freshHigher = await graph.addIntent(id, { summary: "fresh-higher", priority: 7, test_key: "fresh-higher" });
+  await pool.query("UPDATE exploration_nodes SET created_at=now()-interval '20 minutes' WHERE id=$1", [agedMid]);
+  assert.equal((await claimNextIntent(pool, id, "worker-compensation")).intentId, agedMid);
+  // Independent verification gets a bounded scheduling bonus so pending findings are not starved.
+  const verify = await graph.addIntent(id, { summary: "verify-finding", priority: 6, test_key: "verify-finding" });
+  await pool.query("UPDATE exploration_nodes SET payload=payload||'{\"scheduling_class\":\"verification\"}'::jsonb WHERE id=$1", [verify]);
+  assert.equal((await claimNextIntent(pool, id, "worker-verification")).intentId, verify);
   await pool.query("UPDATE tasks SET paused=true WHERE id=$1", [id]);
   assert.equal((await claimNextIntent(pool, id, "paused")).claimed, false);
-  assert.equal((await pool.query("SELECT state FROM exploration_nodes WHERE id=$1", [high])).rows[0].state, "open");
+  assert.equal((await pool.query("SELECT state FROM exploration_nodes WHERE id=$1", [freshHigher])).rows[0].state, "open");
 });
 test("ordinary completion waits for roles, but errors, disabled roles and deadline reserve stay bounded", async () => {
   const id = await task();

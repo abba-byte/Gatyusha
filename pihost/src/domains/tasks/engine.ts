@@ -7,7 +7,7 @@ import {specialistRoles,strategicWrapupGraceMs,type SpecialistRole} from '../str
 import {finishStrategyDispatch} from '../strategic/scheduling.ts';
 import {AdaptiveOrchestration,ADAPTIVE_TOOLS,ADAPTIVE_WORKER_GUIDANCE,ADAPTIVE_PLANNER_GUIDANCE} from './adaptive.ts';
 import {ReasoningOrchestration,REASONING_TOOLS,REASONING_PLANNER_TOOLS,REASONING_WORKER_GUIDANCE,REASONING_PLANNER_GUIDANCE} from '../reasoning/tools.ts';
-import {rebalanceSwarm} from '../swarm/service.ts';
+import {ensureSwarm, rebalanceSwarm} from '../swarm/service.ts';
 import {ScoutPool} from '../swarm/scout-pool.ts';
 import {rosterFromPlan} from '../swarm/population.ts';
 import {ExperienceService,EXPERIENCE_TOOLS,EXPERIENCE_WORKER_GUIDANCE,EXPERIENCE_PLANNER_GUIDANCE} from './experience.ts';
@@ -36,7 +36,8 @@ import {registerFindingReadTools} from '../findings/tools.ts';
 import {checkpointTaskReport,withTaskReport,reportLeadSeconds} from './report.ts';
 import {TaskSlots,DEFAULT_TASK_CONCURRENCY,taskConcurrencyLimit} from './slots.ts';
 import {continuousGuidance,finishDiscoveryIfReady} from './continuous.ts';
-import {reopenExploration,completeAchievedTask} from './completion.ts';
+import {reopenExploration,completeAchievedTask,autoFinishAchievedTask} from './completion.ts';
+import {syncDeliveryFindings} from './delivery-findings.ts';
 import {getCompletionReview} from './completion-review.ts';
 import {TaskHypotheses} from './hypotheses.ts';
 import {PlannerContextStore} from './planner-context.ts';
@@ -55,6 +56,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createHostedSession, getPiRuntime, type HostedSession } from "../../pi/session-host.ts";
 import {plannerCatalogueSummary} from '../context/index.ts';
 import { claimNextIntent, retryIntent,releaseModelingIntent,recoverModelingIntents } from "./host.ts";
+import { claimableIntentDemand, desiredWorkers, effectiveSwarmScouts, SHRINK_HOLD_MS } from "./worker-scale.ts";
 import {isTransientModelError} from '../llm/error-classification.ts';
 import {runTool,type ToolContext,type GateOptions} from "../tools/gate.ts";
 import { registerBusinessTools } from "../tools/business.ts";
@@ -810,6 +812,8 @@ export class TaskEngine {
       if(!await this.admitted(run,run.generation))return;
       await control(()=>Promise.resolve(this.deps.pocs?.refresh(run.taskId)));
       await this.strategy.initialize(run.taskId);
+      // Swarm scheduling is on by default; explicit opt-outs (existing rows) are preserved.
+      await ensureSwarm(this.pool,run.taskId,workers).catch(error=>console.warn('[swarm] auto-enable deferred',String(error)));
       await taskProgress(this.pool,run.taskId,'testing','正在调度和执行测试检查');
       // 索引/审计可能比任务活得久，所以它不进入这组等待，收尾不会被它拖住
       this.startCodeIntel(run.taskId);
@@ -818,7 +822,7 @@ export class TaskEngine {
         await taskProgress(controlPool(this.pool),run.taskId,waiting?'database_wait':'database_recovered',waiting?'数据库暂时不可用，任务保留，正在等待恢复':'数据库已恢复，正在重新核对任务状态').catch(()=>{});
         await this.emit(run.taskId,waiting?'task_database_wait':'task_database_recovered',{loop:label,message:waiting?'数据库暂时不可用，保留任务并等待恢复':'数据库已恢复，重新核对任务状态'}).catch(()=>{});
       });
-      const loops = [...specialistRoles.map(role=>this.strategicLoop(run,task,role)),this.valueLoop(run),recovering(()=>this.efficiencyLoop(run),'efficiency'),recovering(()=>this.swarmLoop(run),'swarm'),recovering(()=>this.plannerLoop(run, task),'planner'), recovering(()=>this.scoutLoop(run, workers, recovering),'scouts')];
+      const loops = [...specialistRoles.map(role=>this.strategicLoop(run,task,role)),this.valueLoop(run),recovering(()=>this.efficiencyLoop(run),'efficiency'),recovering(()=>this.swarmLoop(run),'swarm'),recovering(()=>this.completionLoop(run),'completion'),recovering(()=>this.plannerLoop(run, task),'planner'), recovering(()=>this.scoutLoop(run, workers, recovering),'scouts')];
       // First loop failure cancels siblings; always drain them before releasing the slot.
       try { await Promise.all(loops); }
       catch (err) { console.error('[task-loop]',run.taskId,String(err));this.abort(run.taskId); await Promise.allSettled(loops); throw err; }
@@ -839,24 +843,57 @@ export class TaskEngine {
       await this.proxies.stopTaskIfTerminal(run.taskId).catch((error) => console.error('[reverse-proxy] 任务结束清理失败', String(error)));
     }
   }
+  /** Generic watcher: sync accepted delivery submissions into findings, and close immediately once all goals are met. */
+  private async completionLoop(run:RunContext):Promise<void>{
+    let nextDeliverySync=0;
+    while(!run.abort.signal.aborted&&!this.settling.has(run.taskId)){
+      if(!run.paused){
+        try{
+          const task=(await this.pool.query('SELECT * FROM tasks WHERE id=$1 AND deleted_at IS NULL',[run.taskId])).rows[0] as Record<string,any>|undefined;
+          if(task&&task.status==='running'&&task.execution_mode!=='continuous'){
+            if(Date.now()>=nextDeliverySync){
+              nextDeliverySync=Date.now()+10000;
+              await syncDeliveryFindings(this.pool,run.taskId,task).catch(error=>console.warn('[delivery-findings] sync deferred',run.taskId,String(error)));
+            }
+            const goals=(await this.pool.query("SELECT count(*)::int AS total,count(*) FILTER(WHERE state<>'met')::int AS remaining FROM exploration_nodes WHERE task_id=$1 AND kind='goal'",[run.taskId])).rows[0];
+            if(Number(goals?.total)>0&&Number(goals?.remaining)===0){
+              const done=await autoFinishAchievedTask(this.pool,run.taskId);
+              if(done){
+                await this.emit(run.taskId,'task_done',{reason:'goals_achieved',detail:'所有目标已达成，宿主自动收尾'}).catch(()=>{});
+                this.abort(run.taskId);
+                return;
+              }
+            }
+          }
+        }catch(error){console.warn('[completion] check deferred',run.taskId,String(error));}
+      }
+      await this.wait(run,5000);
+    }
+  }
   private async swarmLoop(run:RunContext):Promise<void>{
     let next=0;
     while(!run.abort.signal.aborted&&!this.settling.has(run.taskId)){
       if(!run.paused&&Date.now()>=next){
         next=Date.now()+15000;
         try{
-          const plan=await rebalanceSwarm(this.pool,run.taskId);
-          if(plan&&(plan.spawn.length||plan.retire.length))await this.emit(run.taskId,'swarm_rebalance',{total_scouts:plan.totalScouts,allocation:plan.allocation,spawn:plan.spawn,retire:plan.retire,ranked:plan.ranked}).catch(()=>{});
+          const state=(await this.pool.query("SELECT total_scouts FROM task_swarm_state WHERE task_id=$1 AND enabled",[run.taskId])).rows[0];
+          if(state){
+            const total=effectiveSwarmScouts(Number(state.total_scouts)||6,await claimableIntentDemand(this.pool,run.taskId));
+            const plan=await rebalanceSwarm(this.pool,run.taskId,Date.now(),total);
+            if(plan&&(plan.spawn.length||plan.retire.length))await this.emit(run.taskId,'swarm_rebalance',{total_scouts:plan.totalScouts,configured_scouts:Number(state.total_scouts)||6,allocation:plan.allocation,spawn:plan.spawn,retire:plan.retire,ranked:plan.ranked}).catch(()=>{});
+          }
         }catch(error){console.warn('[swarm] rebalance deferred',String(error));}
       }
       await this.wait(run,5000);
     }
   }
-  /** Desired scout roster: swarm totalScouts split by persisted lineage allocation, else the fixed policy workers. */
-  private async scoutRoster(taskId:number,baseWorkers:number):Promise<(string|null)[]>{
+  /** Swarm roster when swarm mode is enabled; null means elastic auto-workers from queue demand. */
+  private async scoutRoster(taskId:number,baseWorkers:number):Promise<(string|null)[]|null>{
     const state=(await this.pool.query("SELECT enabled,total_scouts FROM task_swarm_state WHERE task_id=$1",[taskId])).rows[0];
-    if(!state||!state.enabled)return Array.from({length:Math.max(1,baseWorkers)},()=>null);
-    const total=Math.max(1,Math.min(32,Math.floor(Number(state.total_scouts)||baseWorkers)));
+    if(!state||!state.enabled)return null;
+    // Queue demand floats the swarm total above its configured floor, then
+    // lineage UCB allocation decides how the extra scouts are distributed.
+    const total=effectiveSwarmScouts(Number(state.total_scouts)||baseWorkers,await claimableIntentDemand(this.pool,taskId));
     const rows=(await this.pool.query("SELECT lineage_id,scouts FROM swarm_lineages WHERE task_id=$1 ORDER BY lineage_id",[taskId])).rows;
     const allocation:Record<string,number>={};
     for(const row of rows)allocation[String(row.lineage_id)]=Math.max(0,Math.floor(Number(row.scouts)||0));
@@ -864,21 +901,37 @@ export class TaskEngine {
   }
   /**
    * Dynamic scout supervisor: reconciles live Worker loops against the swarm
-   * roster so pheromone-funded lineages gain scouts and starved lineages retire
-   * them. Retiring a scout lets its current intent finish before the loop exits.
+   * roster (pheromone-funded lineages) or, when swarm mode is off, against an
+   * elastic worker count derived from eligible queue demand. Extra workers
+   * absorb supply-demand imbalance up to the ceiling; once demand drops below
+   * capacity for SHRINK_HOLD_MS they retire gracefully after finishing their
+   * current intent.
    */
   private async scoutLoop(run:RunContext,baseWorkers:number,recovering:(operation:()=>Promise<void>,label:string)=>Promise<void>):Promise<void>{
     const pool=new ScoutPool((id,retire,hint)=>recovering(()=>this.workerLoop(run,id,retire,hint),'worker-'+id));
-    let lastKey='';
+    let lastKey='',shrinkSince=0;
     try{
       while(!run.abort.signal.aborted&&!this.settling.has(run.taskId)){
         try{
-          const roster=await this.scoutRoster(run.taskId,baseWorkers);
+          let roster=await this.scoutRoster(run.taskId,baseWorkers);
+          let auto=false;
+          if(!roster){
+            auto=true;
+            const demand=await claimableIntentDemand(this.pool,run.taskId);
+            const target=desiredWorkers({base:baseWorkers,demand});
+            const active=pool.active;
+            let desired=target;
+            if(target<active){
+              if(!shrinkSince)shrinkSince=Date.now();
+              if(Date.now()-shrinkSince<SHRINK_HOLD_MS)desired=active;
+            }else shrinkSince=0;
+            roster=Array.from({length:desired},()=>null);
+          }else shrinkSince=0;
           const change=pool.reconcile(roster);
           const key=roster.map(hint=>hint??'').join('|');
           if(change.spawned||change.retired||key!==lastKey){
             lastKey=key;
-            await this.emit(run.taskId,'swarm_scouts',{active:pool.active,desired:roster.length,spawned:change.spawned,retired:change.retired,roster:pool.roster()}).catch(()=>{});
+            await this.emit(run.taskId,'swarm_scouts',{active:pool.active,desired:roster.length,spawned:change.spawned,retired:change.retired,roster:pool.roster(),...(auto?{auto:true}:{})}).catch(()=>{});
           }
         }catch(error){console.warn('[swarm] scout reconcile deferred',String(error));}
         await this.wait(run,2000);

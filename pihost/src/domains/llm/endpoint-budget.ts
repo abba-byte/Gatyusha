@@ -19,14 +19,18 @@ export function retryAfterMilliseconds(value:string|null,now=Date.now()){
 /** Endpoint-wide concurrency budget shared by chat, planner, worker and reporter
  * sessions. One upstream account (for example a gateway with limit=5) sees all
  * roles together, so a per-role limit is not enough. */
+export const MAX_ENDPOINT_CONCURRENCY=128;
+export const INITIAL_ENDPOINT_CONCURRENCY=4;
+/** Explicit profile/env limits win; otherwise concurrency has no low static cap and
+ *  follows AIMD from INITIAL up to the process-safety ceiling. */
 export function endpointConcurrencyLimit(p:Pick<RuntimeProfile,'retry'>){
   const raw=Number((p.retry as Record<string,any>|undefined)?.endpoint_concurrency??process.env.GATYUSHA_LLM_MAX_CONCURRENCY??0);
-  return Number.isFinite(raw)&&raw>0?Math.min(32,Math.max(1,Math.floor(raw))):4;
+  return Number.isFinite(raw)&&raw>0?Math.min(MAX_ENDPOINT_CONCURRENCY,Math.max(1,Math.floor(raw))):MAX_ENDPOINT_CONCURRENCY;
 }
 function syncConfigured(value:EndpointState,p:Pick<RuntimeProfile,'retry'>){
   const configured=endpointConcurrencyLimit(p);
-  if(value.configured!==configured){value.configured=configured;value.concurrency=Math.max(1,Math.min(configured,value.concurrency||configured));}
-  if(value.concurrency<=0)value.concurrency=configured;
+  if(value.configured!==configured){value.configured=configured;value.concurrency=Math.max(1,Math.min(configured,value.concurrency||Math.min(INITIAL_ENDPOINT_CONCURRENCY,configured)));}
+  if(value.concurrency<=0)value.concurrency=Math.min(configured,INITIAL_ENDPOINT_CONCURRENCY);
 }
 export function endpointConcurrencySnapshot(pool:object,p:Pick<RuntimeProfile,'retry'>){
   const value=state(pool,p as RuntimeProfile);syncConfigured(value,p);
@@ -59,8 +63,8 @@ export async function acquireEndpointSlot(pool:object,p:RuntimeProfile,signal?:A
 function noteCapacityFailure(value:EndpointState,cooldownMs=0){
   value.capacityFailures=Math.min(value.capacityFailures+1,12);
   value.successStreak=0;
-  // AIMD: back off one slot on every observed capacity failure.
-  value.concurrency=Math.max(1,value.concurrency-1);
+  // AIMD: fractional decrease on capacity pressure (at least one slot), never below one.
+  value.concurrency=Math.max(1,value.concurrency-Math.max(1,Math.floor(value.concurrency*0.25)));
   const backoff=cooldownMs||Math.min(60_000,1000*2**Math.min(value.capacityFailures-1,5));
   value.cooldown=Math.max(value.cooldown,Date.now()+backoff);
 }
@@ -80,7 +84,8 @@ export function observeEndpointMessage(pool:object,p:RuntimeProfile,message:unkn
 export function observeEndpointSuccess(pool:object,p:RuntimeProfile){
   const value=state(pool,p);syncConfigured(value,p);
   value.capacityFailures=0;value.successStreak+=1;
-  if(value.concurrency<value.configured&&value.successStreak>=Math.max(2,value.concurrency)){
+  // AIMD additive increase: faster at low concurrency, steady as the pipe widens.
+  if(value.concurrency<value.configured&&value.successStreak>=Math.max(2,Math.ceil(value.concurrency/4))){
     value.concurrency+=1;value.successStreak=0;
   }
 }
