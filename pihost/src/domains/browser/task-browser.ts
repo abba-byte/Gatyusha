@@ -451,7 +451,7 @@ export class TaskBrowsers {
     let ref=previousRef,s=params.environment_id?this.find(ctx.taskId,String(params.environment_id)):ref?this.sessions.get(ref.environment):undefined;
     let createdEnvironment=false,createdTab=false;
     if(action==='new_environment')s=undefined;
-    if(s&&params.identity)throw new Error('切换已发布身份需要独立的新环境，请先关闭当前 Worker 标签页');
+    if(s&&params.identity&&action!=='publish_auth')throw new Error('切换已发布身份需要独立的新环境，请先关闭当前 Worker 标签页');
     if(!s&&(action==='open'||action==='crawl'||action==='new_environment')){
       const rawUrl=params.url===undefined||params.url===null?'':String(params.url).trim();
       if(!rawUrl)throw new Error(action==='new_environment'

@@ -100,6 +100,11 @@ test('real Chromium workspace: human login, isolated environments, tabs, Worker/
   assert.match(authA.headers.cookie,/sid=alice/);assert.match(authB.headers.cookie,/sid=bob/);
   assert.equal(authA.headers.authorization,'Bearer-alice');assert.equal(authB.headers.authorization,'Bearer-bob');
   {
+   const published=await browsers.execute(ctx,{action:'publish_auth',environment_id:a.environment_id,tab_id:a.tab_id,identity:'alice-pub',path:'/'}) as any;
+   assert.equal(published.identity,'alice-pub','publish_auth accepts identity while targeting an existing environment');
+   assert.equal(published.origin,origin);
+  }
+  {
    const sessionA=(browsers as any).sessions.get(a.environment_id),idleBefore=sessionA.idle;
    await browsers.authHeaders(ctx,a.environment_id,origin+'/who');
    assert.notEqual(sessionA.idle,idleBefore,'HTTP auth reuse refreshes the environment idle timer');

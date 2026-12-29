@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **修复 `task_browser(publish_auth)` 因身份切换校验被误拦**：`execute` 中「切换已发布身份需要独立的新环境，请先关闭当前 Worker 标签页」的校验对任何带 `identity` 参数且已定位到环境的调用都生效，而 `publish_auth` 恰恰需要在目标环境上携带 `identity`（保存登录态的名称），导致 Worker 保存教师/学生登录态时必然失败（意图 #723 实测报错）。现在该校验仅作用于 `open` 等切换身份的操作，`publish_auth` 可正常在指定环境/标签页上保存登录态；补充回归断言，容器内 2/2 通过。
 - **明确 `task_browser(new_environment)` 的参数校验与换账号指引**：`new_environment` 缺少 `url` 时此前只抛出晦涩的 `TypeError: Invalid URL`，工具 schema 也未标注 `url` 必填，导致 Worker 误以为 `open` 可以新建环境，进而在他人账号的共享环境里调用 `request_login` 尝试切换账号（会锁定并可能覆盖该环境登录态）。现在缺少 `url` 或地址格式非法时返回明确错误（`new_environment 必须提供 url…切换账号必须新建环境`），工具说明与 `BROWSER_GUIDANCE` 同步强调同一环境所有标签页共享 Cookie、不同账号必须各自新建独立环境；补充回归断言，非法请求不会创建环境。
 - **修复仅通过 `http_request(browser_environment=...)` 复用浏览器会话时环境被空闲回收**：共享浏览器环境有 15 分钟空闲回收定时器，但只有 `task_browser` 操作和人工接管会刷新它；Worker 用 `http_request` 的 `browser_environment` 读取环境 Cookie 与认证头时不会刷新，导致持续用该会话做 HTTP 测试超过 15 分钟后环境连同登录态被销毁（教师环境 `84e2a63b` 即因此消失，Worker 被迫重新请求人工登录）。现在 `authHeaders` 读取认证与 `acceptResponse` 写回 Set-Cookie 都会刷新空闲计时器，持续使用中的环境不会被误回收。
 - **修复浏览器页面同站静态资源被拦截导致登录报「脚本文件异常」**：任务浏览器代理与请求拦截层只放行 `web_targets` 声明 origin 的精确匹配，考试酷登录页依赖 `img.examcoo.com` 的 `require.js` 与 `main.login.js`（jQuery MD5 插件），这些同站子域脚本被 403 拦截后页面提交时 `$.md5` 未定义，触发「脚本文件异常，请检查网络/清除浏览器缓存后再重试」。现在顶层导航仍只允许任务声明的目标 origin，同站（同一注册域）子域的子资源请求可正常加载并继续受资产拦截规则约束。
