@@ -43,6 +43,7 @@ export class FindingsService {
       if(this.evidenceStore)await this.evidenceStore.lockTask(c,input.task_id);
       let allRefs=refs;
       if(hint){const n=(await c.query("SELECT payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='hint'",[hint,eid])).rows[0];if(!n)throw new Error(`evidence_hint_id=${hint} 必须是本任务的提示节点（继承提示不可直接用于绑定）`);allRefs=normalizeRefs([...refs,...normalizeRefs(n.payload.traffic_refs)]);}
+      if(!allRefs.length&&enabled&&this.evidenceStore&&input.intent_id)allRefs=this.evidenceStore.autoRefs(input.task_id,input.intent_id,input.evidence??"");
       const prepared=this.evidenceStore?.prepare(allRefs)??[];
       if(input.intent_id){const own=await c.query("SELECT 1 FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent'",[input.intent_id,eid]);if(!own.rowCount)throw new Error('intent_id 必须是本任务的意图（关联任务意图只读）');}
       const payload={vulnclass:input.vulnclass,name:input.name??'',severity:input.severity,summary:input.summary,evidence:{by:input.worker??'',poc:input.evidence??''}};

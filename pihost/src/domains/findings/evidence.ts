@@ -65,6 +65,18 @@ export class EvidenceStore {
   const rows=(await c.query(`SELECT b.*,b.created_at::text AS binding_time,s.*,s.created_at::text AS snapshot_time,b.id AS binding_id FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id WHERE b.finding_id=$1 ORDER BY b.position,b.id`,[id])).rows;
   const ts=(v:string)=>v.replace(' ','T').replace(/([+-]\d{2})$/,'$1:00').replace(/\+00:00$/,'Z').replace(/(\.\d*?[1-9])0+(?=Z|[+-])/,'$1').replace(/\.0+(?=Z|[+-])/,'');return{finding_id:String(id),version:Number(f.evidence_version),report_version:Number(f.report_evidence_version),bindings:rows.map(r=>({id:String(r.binding_id),finding_id:String(id),snapshot_id:r.snapshot_id,role:r.role,note:r.note,position:r.position,created_at:ts(r.binding_time),snapshot:{id:r.snapshot_id,source_traffic_id:r.source_traffic_id,captured_at:Number(r.captured_at),url:r.url,method:r.method,status:r.status,content_type:r.content_type,...(r.req_head?{req_head:r.req_head}:{}),...(r.resp_head?{resp_head:r.resp_head}:{}),req_hash:r.req_hash,resp_hash:r.resp_hash,req_len:Number(r.req_len),resp_len:Number(r.resp_len),created_at:ts(r.snapshot_time)}}))};
  }
+ /** Fallback for reports that omitted traffic_refs: bind captured HTTP exchanges
+  * of the reporting intent whose path keywords are all cited in the evidence text.
+  * Explicit refs always win; unrelated captures stay unbound. */
+ autoRefs(taskId:number,intentId:number,evidence:string):TrafficRef[]{
+  const text=String(evidence??"").toLowerCase();if(!taskId||!intentId||!text.trim())return [];
+  const stop=new Set(["index","view","edit","do","api","id","list","detail","php","html","json","main","com","www","img","static","js","css","asset","assets","fromaction","tokenpid","tokenleid"]);
+  const keywords=(url:string)=>{try{return new URL(url).pathname.split("/").map(s=>s.toLowerCase()).filter(s=>s.length>=3&&!stop.has(s)&&!/^\d+$/.test(s)&&!/^[0-9a-f]{8,}$/.test(s));}catch{return[];}};
+  const rows=this.traffic.db.prepare("SELECT id,url FROM exchanges WHERE json_extract(context,'$.taskId')=? AND json_extract(context,'$.intentId')=? AND (COALESCE(json_extract(context,'$.reverse'),0)=0 OR json_extract(context,'$.view')='plaintext') ORDER BY ts,rowid").all(taskId,intentId) as {id:string;url:string}[];
+  const out:TrafficRef[]=[],seen=new Set<string>();
+  for(const row of rows){const words=keywords(row.url);if(!words.length||!words.every(word=>text.includes(word))||seen.has(row.id))continue;seen.add(row.id);out.push({traffic_id:row.id,role:"supporting",note:"来源意图已采集的 HTTP 流量（自动关联）"});if(out.length>=50)break;}
+  return out;
+ }
  list(id:number){return this.transaction(c=>this.listTx(c,id));}
  bind(id:number,refs:unknown){return this.transaction(async c=>{await this.lockFinding(c,id);await this.add(c,id,this.prepare(refs));return this.listTx(c,id);});}
  edit(id:number,bid:number,version:number,opts:{role?:string;note?:string;remove?:boolean;order?:string[]}){if(opts.role!==undefined&&!roles.includes(opts.role))throw new Error('无效的流量用途');return this.transaction(async c=>{await this.lockFinding(c,id,version);

@@ -106,7 +106,7 @@ export function registerBusinessTools(deps: BusinessToolDeps): void {
       // through a proxy that cannot reach the target; report reachable aliases.
       const gatewayFailure=[502,503,504,520,521,522,523,524].includes(resp.status);
       const reachability=gatewayFailure?await aliasReachabilityHint(url).catch(()=>null):null;
-      return { ...(browserIdentity?{browser_auth:browserIdentity}:{}),request_id: resp.request_id, capture_id: resp.capture_id, wire_capture_id: resp.wire_capture_id,
+      return { ...(browserIdentity?{browser_auth:browserIdentity}:{}),request_id: resp.request_id, traffic_id: resp.capture_id, capture_id: resp.capture_id, wire_capture_id: resp.wire_capture_id,
         status: resp.status, headers: resp.headers, body: bodyText,
         ...(resp.truncated ? {truncated: true, received_bytes: resp.bytes.length} : {}),
         ...(resp.decode_error ? {decode_error: resp.decode_error} : {}),

@@ -41,7 +41,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { statusMeta } from "@/lib/status";
@@ -347,14 +347,16 @@ export function FindingsTable({
                   {f.finding_id && !f.inherited ? (
                     <Select value={f.status} onValueChange={(value) => onStatusChange(f, value as FindingStatus)}>
                       <SelectTrigger size="sm" className="h-7 border-none px-1 shadow-none" aria-label={tr("发现处置状态")}>
-                        <span className="text-xs">{statusMeta("finding", f.status).label}</span>
+                        <SelectValue />
                       </SelectTrigger>
-                      <SelectContent>
-                        {FINDING_STATUSES.map((value) => (
-                          <SelectItem key={value} value={value}>
-                            {statusMeta("finding", value).label}
-                          </SelectItem>
-                        ))}
+                      <SelectContent position="popper" align="end">
+                        <SelectGroup>
+                          {FINDING_STATUSES.map((value) => (
+                            <SelectItem key={value} value={value}>
+                              {statusMeta("finding", value).label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
                       </SelectContent>
                     </Select>
                   ) : (

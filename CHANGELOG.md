@@ -2,6 +2,11 @@
 
 ## 未发布
 
+- **修复发现列表「处置」下拉无法展开**：发现列表行的处置状态选择框使用 Radix `Select` 默认的 `item-aligned` 定位且未渲染 `SelectValue`，点击后菜单不显示；任务详情发现页同样受影响。改为 `position="popper"` + `SelectValue`，与发现详情页的处理状态下拉保持一致。
+- **修复部分发现证据未绑定流量**：根因是 `http_request` 返回 `capture_id`/`wire_capture_id`，而 `report_finding.traffic_refs` 要求 `traffic_id`，Worker 误以为没有可引用的流量 ID 而留空（发现 #2 证据中明确写「仅有 capture_id 而无 traffic_id」）。
+  - `http_request` 返回新增 `traffic_id`（与 `capture_id` 同值）；`report_finding` / `add_hint` / `bind_finding_traffic` 的工具说明、证据指南及 Worker 提示均明确 `http_request` 的 `traffic_id`/`capture_id` 可直接作为 `traffic_refs[].traffic_id`。
+  - `FindingsService.record` 在未提供 `traffic_refs` 且无 `evidence_hint_id` 时，按来源意图已采集的 HTTP 流量匹配 evidence 中出现的路径关键词自动绑定为 `supporting`，避免遗漏（显式引用优先，匹配不到则保持未绑定）。
+  - 已为既有发现 #1、#2 补绑对应的 10 条、16 条已核实流量（版本升至 1，报告任务按新证据重新生成）。
 - **版本与更新改为纯手动检查**：系统配置 → 版本与更新原本每 30 分钟自动检查一次正式 Release，登录后还会在后台自动检查并弹出「发现新版本」提示；现在移除全局后台检查与页面定时器，只在用户打开页面读取一次版本信息或点击「检查更新」时查询，安装仍只在点击更新后执行。
 - **修复业务建模角色执行异常直接失败**：业务分析师（modeler）在深度思考或长上下文下有时把工具调用写成普通文本（DeepSeek 的 DSML 标记或裸 JSON 参数），模型以正常 stop 结束却从未真正调用 api_model_done，任务随即被标记失败「Agent 未调用 api_model_done，草稿已保留，任务未完成」（任务 #6、#7 连续复现）。
   - 建模会话结束但尚未提交 api_model_done 时，宿主追加一次有界收尾提醒，要求立即通过工具接口调用 api_model_done；检测到 DSML 标记、tool_use 标签或裸 JSON 参数等文本化工具调用时在提醒中明确指出该调用未执行，并记录 modeling_tool_call_text 事件。

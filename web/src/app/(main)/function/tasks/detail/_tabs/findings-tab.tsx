@@ -17,7 +17,7 @@ import { ReportStatusBadge } from "@/components/finding-report-panel";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { RecordSurface, SurfaceBody } from "@/components/workbench-layout";
-import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import { statusMeta } from "@/lib/status";
@@ -88,9 +88,9 @@ function Row({
       {f.finding_id && !f.inherited ? (
         <Select value={f.status} onValueChange={(value) => onStatus(f, value as FindingStatus)}>
           <SelectTrigger size="sm" className="h-7 w-24 border-none shadow-none" aria-label={tr("发现处置状态")}>
-            <span className="text-xs">{statusMeta("finding", f.status).label}</span>
+            <SelectValue />
           </SelectTrigger>
-          <SelectContent>
+          <SelectContent position="popper" align="end">
             <SelectGroup>
               {FINDING_STATUSES.map((value) => (
                 <SelectItem key={value} value={value}>

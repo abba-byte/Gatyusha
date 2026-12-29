@@ -55,7 +55,7 @@
             "properties": {
               "traffic_id": {
                 "type": "string",
-                "description": "真实流量 ID"
+                "description": "真实流量 ID。可直接填 http_request 返回的 traffic_id（即 capture_id/wire_capture_id，同值）；也可填 traffic_search 返回的流量 ID"
               },
               "role": {
                 "type": "string",

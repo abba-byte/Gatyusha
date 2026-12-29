@@ -211,7 +211,7 @@
            "type": "string"
           },
           "traffic_id": {
-           "description": "\u771f\u5b9e\u6d41\u91cf ID",
+           "description": "\u771f\u5b9e\u6d41\u91cf ID\u3002\u53ef\u76f4\u63a5\u586b http_request \u8fd4\u56de\u7684 traffic_id\uff08\u5373 capture_id/wire_capture_id\uff0c\u540c\u503c\uff09\uff1b\u4e5f\u53ef\u586b traffic_search \u8fd4\u56de\u7684\u6d41\u91cf ID",
            "type": "string"
           }
          },
@@ -244,7 +244,7 @@
         "type": "string"
        },
        "traffic_id": {
-        "description": "\u771f\u5b9e\u6d41\u91cf ID",
+        "description": "\u771f\u5b9e\u6d41\u91cf ID\u3002\u53ef\u76f4\u63a5\u586b http_request \u8fd4\u56de\u7684 traffic_id\uff08\u5373 capture_id/wire_capture_id\uff0c\u540c\u503c\uff09\uff1b\u4e5f\u53ef\u586b traffic_search \u8fd4\u56de\u7684\u6d41\u91cf ID",
         "type": "string"
        }
       },
@@ -685,7 +685,7 @@
         "type": "string"
        },
        "traffic_id": {
-        "description": "traffic_search \u8fd4\u56de\u7684\u771f\u5b9e\u6d41\u91cf ID",
+        "description": "\u771f\u5b9e\u6d41\u91cf ID\u3002\u53ef\u76f4\u63a5\u586b http_request \u8fd4\u56de\u7684 traffic_id\uff08\u5373 capture_id/wire_capture_id\uff0c\u540c\u503c\uff09\uff1b\u4e5f\u53ef\u586b traffic_search \u8fd4\u56de\u7684\u6d41\u91cf ID",
         "type": "string"
        }
       },
