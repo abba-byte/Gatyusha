@@ -82,6 +82,8 @@ Go 构建使用兼容现有更新器构建路径的普通 Docker 分层，不要
 - 先复制 Go 模块清单并下载依赖，再复制业务源码；只修改源码时，可复用未变化的模块下载层。
 - 固定版本的 FRP 构建单独成层，避免每次修改本地连接器源码都重新安装 FRP。
 - Go 模块和编译缓存使用显式目录。缓存是否能被复用，仍取决于对应 Docker 层、基础镜像和构建输入是否匹配。
+- 运行镜像（`runtime-base`）将很少变化的步骤放在前面：基础 apt 工具（含 nmap）、固定 `PLAYWRIGHT_CORE_VERSION` 的 Chromium、Python 搜索 venv、network runtime，之后才复制 `node_modules` 与业务源码。`node_modules` 直接从 `backend-deps` 阶段复制，不经过会因源码变化而重跑类型检查的 `backend-check` 阶段。
+- 因此只改业务源码或仅同步发布版本号时，Chromium 与搜索 venv 层可以继续命中缓存；升级 `playwright-core` 时必须同步修改 `Dockerfile` 的 `PLAYWRIGHT_CORE_VERSION`，构建会校验两者一致。
 
 修改依赖清单、下载源或相关构建步骤会使对应缓存层失效。更换构建器、清理构建缓存或使用 `--no-cache` 也可能重新触发下载。不能据此承诺所有编译缓存都能跨源码修改自动保留，也不能承诺离线构建或固定加速比例。缓存不替代模块校验，也不存放在应用的任务数据卷中。
 

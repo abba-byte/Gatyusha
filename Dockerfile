@@ -58,14 +58,27 @@ RUN CGO_ENABLED=0 go build -trimpath -o /fingerprint-engine .
 FROM ${NODE_IMAGE} AS runtime-base
 ARG DEBIAN_MIRROR=https://deb.debian.org
 RUN if command -v node >/dev/null; then node -e "require('fs').writeFileSync('/tmp/build-ca.pem',require('tls').rootCertificates.join('\n'))"; else cp /etc/ssl/certs/ca-certificates.crt /tmp/build-ca.pem; fi \
- && sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources && apt-get -o Acquire::https::CaInfo=/tmp/build-ca.pem -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && apt-get -o Acquire::https::CaInfo=/tmp/build-ca.pem install -y --no-install-recommends ca-certificates openssl python3 python3-venv curl git tini iproute2 iputils-ping dnsutils netcat-openbsd socat util-linux file unzip zip && rm -rf /var/lib/apt/lists/*
+ && sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources && apt-get -o Acquire::https::CaInfo=/tmp/build-ca.pem -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update && apt-get -o Acquire::https::CaInfo=/tmp/build-ca.pem install -y --no-install-recommends ca-certificates openssl python3 python3-venv curl git tini iproute2 iputils-ping dnsutils netcat-openbsd socat util-linux file unzip zip nmap && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/gatyusha/pihost
-COPY --from=backend-check /opt/gatyusha/pihost/node_modules/ ./node_modules/
-COPY pihost/package.json ./
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/gatyusha/browsers
+# Keep this stage's pinned playwright-core version in sync with pihost/package.json;
+# the build fails below if they drift. Installing the browser before app copies
+# keeps this layer cached across app/source/version changes.
+ARG PLAYWRIGHT_CORE_VERSION=1.64.0-alpha-1790635538000
 ARG PLAYWRIGHT_DOWNLOAD_HOST
-RUN PLAYWRIGHT_DOWNLOAD_HOST="$PLAYWRIGHT_DOWNLOAD_HOST" node node_modules/playwright-core/cli.js install --with-deps chromium
-RUN apt-get -o Acquire::Retries=2 update && apt-get install -y --no-install-recommends nmap && rm -rf /var/lib/apt/lists/*
+ARG NPM_REGISTRY=https://registry.npmjs.org
+RUN mkdir -p /tmp/playwright-install && cd /tmp/playwright-install \
+ && npm init -y >/dev/null \
+ && npm install --registry "$NPM_REGISTRY" --no-audit --no-fund --fetch-retries=1 --fetch-timeout=120000 --cache /tmp/playwright-install/.npm "playwright-core@${PLAYWRIGHT_CORE_VERSION}" \
+ && PLAYWRIGHT_DOWNLOAD_HOST="$PLAYWRIGHT_DOWNLOAD_HOST" node node_modules/playwright-core/cli.js install --with-deps chromium \
+ && cd / && rm -rf /tmp/playwright-install
+COPY pihost/requirements-search.txt ./requirements-search.txt
+RUN python3 -m venv /opt/gatyusha/search-venv && /opt/gatyusha/search-venv/bin/pip install --no-cache-dir -r requirements-search.txt
+ENV GATYUSHA_SEARCH_PYTHON=/opt/gatyusha/search-venv/bin/python
+COPY --from=network-build /opt/gatyusha/network/ /opt/gatyusha/network/
+COPY --from=backend-deps /opt/gatyusha/pihost/node_modules/ ./node_modules/
+COPY pihost/package.json ./
+RUN PLAYWRIGHT_CORE_VERSION="${PLAYWRIGHT_CORE_VERSION}" node -e "const expected=process.env.PLAYWRIGHT_CORE_VERSION;const actual=require('./node_modules/playwright-core/package.json').version;if(actual!==expected){console.error('playwright-core version mismatch: node_modules has '+actual+', Dockerfile PLAYWRIGHT_CORE_VERSION is '+expected);process.exit(1)}"
 COPY --from=backend-check /opt/gatyusha/pihost/src/ ./src/
 COPY pihost/migrations/ ./migrations/
 COPY pihost/builtin-skills/ ./builtin-skills/
@@ -74,15 +87,11 @@ COPY pihost/scripts/ ./scripts/
 COPY pihost/runtime/ ./runtime/
 COPY android-runtime/ /opt/gatyusha/android-runtime/
 COPY windows-runtime/ /opt/gatyusha/windows-runtime/
-COPY pihost/requirements-search.txt ./requirements-search.txt
-RUN python3 -m venv /opt/gatyusha/search-venv && /opt/gatyusha/search-venv/bin/pip install --no-cache-dir -r requirements-search.txt
-ENV GATYUSHA_SEARCH_PYTHON=/opt/gatyusha/search-venv/bin/python
 COPY pihost/resources/legal/ ./resources/legal/
 COPY extensions/ /opt/gatyusha/extensions/
 COPY docker/ /opt/gatyusha/docker/
 COPY LICENSE /opt/gatyusha/LICENSE
 COPY THIRD_PARTY_NOTICES.md /opt/gatyusha/THIRD_PARTY_NOTICES.md
-COPY --from=network-build /opt/gatyusha/network/ /opt/gatyusha/network/
 ENV NODE_ENV=production GATYUSHA_WEB_DIST=/opt/gatyusha/web GATYUSHA_FRP_DIR=/opt/gatyusha/network GATYUSHA_TOOLS_DIR=/opt/gatyusha/tools
 EXPOSE 18887
 ENTRYPOINT ["/usr/bin/tini","--","node","/opt/gatyusha/docker/entrypoint.mjs"]
@@ -99,7 +108,7 @@ COPY web/src/ /opt/gatyusha/web/src/
 COPY pihost/tsconfig.json ./
 
 FROM runtime-base AS core
-ARG GATYUSHA_VERSION=2026.12.22
+ARG GATYUSHA_VERSION=2026.12.23
 ARG GATYUSHA_COMMIT=local
 LABEL org.opencontainers.image.version=$GATYUSHA_VERSION org.opencontainers.image.revision=$GATYUSHA_COMMIT io.gatyusha.managed-updates="1" io.gatyusha.variant="core"
 COPY --from=frontend-build /build/web/out/ /opt/gatyusha/web/
