@@ -9,6 +9,7 @@ import {getCompletionReview,pendingFollowUps} from '../src/domains/tasks/complet
 import {requestDiscoveryFinish,finishDiscoveryIfReady} from '../src/domains/tasks/continuous.ts';
 import {WorkerHandoffs} from '../src/domains/tasks/handoff.ts';
 import {tmpdir} from 'node:os';
+import {TaskHypotheses} from '../src/domains/tasks/hypotheses.ts';
 
 test('pending and dispatched questions remain unresolved until evidenced answers, including reassignment and continuous completion',async()=>{
  const config=loadConfig();assert.match(config.database.dsn,/test/i);
@@ -94,5 +95,40 @@ test('recheck intents adopt referenced pending or orphaned follow-up questions f
   assert.equal(row.follow_up.state,'dispatched');
   assert.equal(Number(row.follow_up.intent_id),takeover.id,'an orphaned question is reassigned to the recheck intent');
   assert.equal((((row.follow_up.assignment_history??[]) as unknown[]).length),2);
+ }finally{await pool?.end();await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');await admin.end();}
+});
+
+test('recheck intents take over stale hypothesis assignments so their workers can submit validation results',async()=>{
+ const config=loadConfig();assert.match(config.database.dsn,/test/i);
+ const schema='recheck_hypothesis_'+process.pid+'_'+Date.now(),admin=new Pool({connectionString:config.database.dsn});let pool:Pool|undefined;
+ try{
+  await admin.query('CREATE SCHEMA '+schema);pool=new Pool({connectionString:config.database.dsn,options:'-c search_path='+schema});await runMigrations(pool);
+  const result=await new TaskService(pool,'',()=>{}).create({name:'recheck hypothesis fixture',goal:'Account for the fixture results'});assert.ok(result.ok);
+  const task=Number(result.task.id),graph=new ExplorationService(pool),hypotheses=new TaskHypotheses(pool);await graph.ensure(task);await pool.query("UPDATE tasks SET status='running' WHERE id=$1",[task]);
+  const recorded=await hypotheses.record(task,{statement:'Fixture hypothesis may hold in the controlled context',context_key:'fixture-controlled',surface:'http://fixture.invalid',validation_plan:'Compare baseline, proof and negative control',acceptance_criteria:'Observed proof differs from baseline and control',rejection_criteria:'Proof and control show no difference',request_quote:'Account for the fixture results'},{taskId:task,agentKey:'planner'});
+  const oldIntent=recorded.assigned_intent_id;
+  await graph.stopQueuedIntent(task,oldIntent,'The fixture owner is no longer available');
+  assert.equal((await pool.query('SELECT state FROM exploration_nodes WHERE id=$1',[oldIntent])).rows[0].state,'stopped');
+  const recheck=await graph.submitIntent(task,{summary:'Fresh validation of the stopped hypothesis question',test_key:'recheck-hypothesis-gap',recheck:{kind:'validation_gap',reason:'The previous owner stopped before executing the validation plan',next_step:'Claim the hypothesis and submit baseline proof and control receipts',evidence_ids:[recorded.fact_id]}});
+  assert.equal(recheck.outcome,'created');
+  const hyp=(await pool.query('SELECT * FROM task_hypotheses WHERE id=$1',[recorded.id])).rows[0];
+  assert.equal(Number(hyp.assigned_intent_id),recheck.id,'the recheck intent takes over the stale hypothesis assignment');
+  assert.equal(Number(hyp.revision),Number(recorded.revision)+1);
+  assert.equal(hyp.state,'pending');
+  const mirror=(await pool.query('SELECT payload FROM exploration_nodes WHERE id=$1',[recorded.fact_id])).rows[0].payload;
+  assert.equal(Number(mirror.hypothesis.revision),Number(hyp.revision));
+  assert.equal(Number(mirror.hypothesis.id),Number(hyp.id));
+  assert.equal(Number(mirror.follow_up.intent_id),recheck.id);
+  assert.equal(mirror.follow_up.state,'dispatched');
+  assert.equal((((mirror.follow_up.assignment_history??[]) as unknown[]).length),1);
+  await pool.query("UPDATE exploration_nodes SET state='running',attempts=1,claimed_at=clock_timestamp() WHERE id=$1",[recheck.id]);
+  const receipts:number[]=[],evidence:number[]=[];
+  for(const role of ['baseline','proof','control']){
+   receipts.push(Number((await pool.query("INSERT INTO tool_calls(business_kind,business_id,tool_key,params,result,is_error,execution_ms,preflight_ms,ts,finished_at) VALUES('worker',$1,'http_request',$2::jsonb,$3::jsonb,false,0,0,clock_timestamp(),clock_timestamp()) RETURNING id",[`task-${task}-intent-${recheck.id}`,JSON.stringify({url:'http://fixture.invalid/probe'}),JSON.stringify({status:200,marker:'controlled completed fixture'})])).rows[0].id));
+   evidence.push(await graph.recordFact(task,{summary:`Fixture ${role} observation`,confidence:'observed',evidence:`Controlled fixture observation ${role}`},'worker',recheck.id));
+  }
+  const accepted=await hypotheses.submit(task,{hypothesis_id:Number(hyp.id),revision:Number(hyp.revision),verdict:'confirmed',summary:'The current attempt establishes the fixture hypothesis',execution_ids:receipts,baseline_id:evidence[0]!,proof_id:evidence[1]!,control_id:evidence[2]!},{taskId:task,intentId:recheck.id,agentKey:'worker'});
+  assert.equal(accepted.accepted,true);
+  assert.equal(accepted.state,'resolved');
  }finally{await pool?.end();await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');await admin.end();}
 });

@@ -129,7 +129,31 @@ export async function attachIntentHypothesis(c:PoolClient,taskId:number,intentId
  return dto({...row,intent_state:owner.state},'created');
 }
 
+
+/** A recheck intent that takes over a stopped owner's question must also take
+ * over its hypothesis assignment; otherwise the binding stays with the ended
+ * intent and the new Worker can neither submit the hypothesis nor answer the
+ * question. Bump the revision so stale attempts cannot submit against it. */
+export async function adoptRecheckHypothesis(c:PoolClient,taskId:number,factId:number,intentId:number):Promise<{outcome:'transferred'|'active'|'resolved'|'none';id?:number;revision?:number}>{
+ const row=(await c.query('SELECT * FROM task_hypotheses WHERE task_id=$1 AND fact_id=$2 FOR UPDATE',[taskId,factId])).rows[0];
+ if(!row)return {outcome:'none'};
+ if(row.state==='resolved'&&await acceptedStillValid(c,row))return {outcome:'resolved',id:Number(row.id),revision:Number(row.revision)};
+ if(Number(row.assigned_intent_id)===intentId)return {outcome:'active',id:Number(row.id),revision:Number(row.revision)};
+ const previous=(await c.query('SELECT state FROM exploration_nodes WHERE id=$1 AND task_id=$2',[Number(row.assigned_intent_id),taskId])).rows[0];
+ if(previous&&['open','running','paused'].includes(previous.state))return {outcome:'active',id:Number(row.id),revision:Number(row.revision)};
+ const updated=(await c.query("UPDATE task_hypotheses SET assigned_intent_id=$2,revision=revision+1,state='pending',verdict=NULL,summary='',result='{}'::jsonb,assigned_at=clock_timestamp(),updated_at=clock_timestamp(),resolved_at=NULL WHERE id=$1 RETURNING *",[row.id,intentId])).rows[0];
+ const patch={summary:updated.statement,confidence:'inferred',hypothesis:{id:Number(updated.id),revision:Number(updated.revision),state:'pending'},context_key:updated.context_key,acceptance_criteria:updated.acceptance_criteria,rejection_criteria:updated.rejection_criteria};
+ const follow={question:updated.statement,next_step:updated.validation_plan,state:'dispatched',intent_id:intentId};
+ await c.query("UPDATE exploration_nodes SET payload=((payload-'hypothesis_result')||$2::jsonb)||jsonb_build_object('follow_up',COALESCE(payload->'follow_up','{}'::jsonb)||$3::jsonb),content_version=content_version+1,updated_at=clock_timestamp() WHERE id=$1 AND task_id=$4",[factId,JSON.stringify(patch),JSON.stringify(follow),taskId]);
+ await c.query("UPDATE exploration_nodes SET payload=jsonb_set(payload,'{hypothesis_ids}',COALESCE(payload->'hypothesis_ids','[]'::jsonb)||to_jsonb($2::bigint)),content_version=content_version+1,updated_at=clock_timestamp() WHERE id=$1 AND task_id=$3 AND NOT COALESCE(payload->'hypothesis_ids','[]'::jsonb) @> to_jsonb($2::bigint)",[intentId,Number(updated.id),taskId]);
+ const task=(await c.query('SELECT exploration_id FROM tasks WHERE id=$1',[taskId])).rows[0];
+ await link(c,Number(task.exploration_id),factId,intentId);
+ await event(c,taskId,'hypothesis_reassigned',{hypothesis_id:Number(updated.id),revision:Number(updated.revision),fact_id:factId,from_intent_id:Number(row.assigned_intent_id),to_intent_id:intentId});
+ return {outcome:'transferred',id:Number(updated.id),revision:Number(updated.revision)};
+}
+
 async function receipts(db:DB,row:Row,intent:Row,receiptIds?:number[],allowFailure=false):Promise<Row[]>{
+
  const found=(await db.query(`SELECT c.*,c.ts::text AS called_at,c.finished_at::text AS completed_at FROM tool_calls c
   WHERE c.business_kind='worker' AND c.business_id=$1 AND c.execution_ms IS NOT NULL AND c.execution_ms>=0
    AND c.finished_at IS NOT NULL AND c.ts>=GREATEST($2::timestamptz,$3::timestamptz)

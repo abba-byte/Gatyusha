@@ -18,7 +18,7 @@ import {AssetsService} from '../assets/service.ts';
 import {directExplorationScope} from './scope.ts';
 import {finishAchievedTask} from '../tasks/completion.ts';
 import {recordAssetTestEvidence} from '../assets/test-evidence.ts';
-import {attachIntentHypothesis,pendingHypotheses,type HypothesisInput,type HypothesisRecord} from '../tasks/hypotheses.ts';
+import {attachIntentHypothesis,adoptRecheckHypothesis,pendingHypotheses,type HypothesisInput,type HypothesisRecord} from '../tasks/hypotheses.ts';
 import {createHash} from 'node:crypto';
 const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const canonical=(value:unknown)=>String(value??'').normalize('NFKC').trim().replace(/\s+/g,' ');
@@ -259,13 +259,15 @@ export class ExplorationService {
       await c.query('RELEASE SAVEPOINT capture_intent_hypothesis');
       if(recheck){
         for(const factId of ids(recheck.evidence_ids)){
+          const hypothesis=await adoptRecheckHypothesis(c,taskId,factId,id);
+          if(hypothesis.outcome==='active')continue;
           const fact=(await c.query("SELECT payload->'follow_up' AS follow_up FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='fact' AND assessment_state='active' FOR UPDATE",[factId,taskId])).rows[0];
-          if(!fact?.follow_up||!['pending','dispatched'].includes(fact.follow_up.state))continue;
-          if(fact.follow_up.state==='dispatched'){
-            if(Number(fact.follow_up.intent_id)===id)continue;
+          let adopt=!!fact?.follow_up&&['pending','dispatched'].includes(fact.follow_up.state);
+          if(adopt&&fact.follow_up.state==='dispatched'&&Number(fact.follow_up.intent_id)!==id){
             const owner=(await c.query("SELECT state FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='intent'",[Number(fact.follow_up.intent_id),taskId])).rows[0];
-            if(owner&&['open','running','paused'].includes(owner.state))continue;
+            if(owner&&['open','running','paused'].includes(owner.state))adopt=false;
           }
+          if(!adopt&&hypothesis.outcome!=='transferred')continue;
           await c.query("UPDATE exploration_nodes SET payload=jsonb_set(payload,'{follow_up}',(payload->'follow_up')||jsonb_build_object('state','dispatched','intent_id',$2::bigint,'assignment_history',COALESCE(payload#>'{follow_up,assignment_history}','[]'::jsonb)||jsonb_build_array(jsonb_build_object('intent_id',$2::bigint,'assigned_at',now())))),content_version=content_version+1,updated_at=now() WHERE id=$1",[factId,id]);
         }
       }
