@@ -1,11 +1,17 @@
 import type {Pool,PoolClient} from 'pg';
 import {matchesSurface} from './surface.ts';
 
-/** A task may require delivering findings to an external submission endpoint
- * (for example a range's /vuln API). The contract is derived from the
- * original user request so the host can promote a delivery intent after a
- * finding is independently verified and refuse to close a task whose
- * required delivery was never accepted. */
+/** A task may require delivering results to an external submission endpoint
+ * (for example a range's /vuln API). The contract is derived solely from the
+ * original user request so the host can promote a delivery intent and refuse
+ * to close a task whose required delivery was never accepted.
+ *
+ * This is one of two independent delivery lines. Platform findings are the
+ * host's own canonical record of reproduced vulnerabilities, driven by
+ * report_finding and its independent verification gates; they are registered
+ * from reproduced evidence and never depend on an external submission receipt.
+ * The delivery contract only governs the submission demanded by the task
+ * target, and never requires or implies a platform finding. */
 export type DeliveryKind='vuln_submission'|'generic_submission';
 export interface DeliveryContract {
   required:boolean;
@@ -170,21 +176,9 @@ export async function submissionEvidence(db:Pick<Pool,'query'>,taskId:number,con
     detail:ids.length?`已有 ${ids.length} 次成功提交回执（#${ids.join(',#')}）`:attempts?`已有 ${attempts} 次 POST 尝试但没有成功响应`:'尚无提交接口的 POST 尝试'};
 }
 
-export interface FindingRegistrationGap {submissions:number;evidence_ids:number[];detail:string}
-/** Platform findings are the canonical record of reproduced vulnerabilities.
- * Delivering to any external endpoint or scoreboard never replaces them. */
-export async function findingRegistrationGap(db:Pick<Pool,'query'>,taskId:number,evidenceIds:number[]):Promise<FindingRegistrationGap|null>{
-  if(!evidenceIds.length)return null;
-  const row=(await db.query(`SELECT count(*)::int AS n FROM findings
-    WHERE task_id=$1 AND COALESCE(status,'') NOT IN('false_positive','duplicate')`,[taskId])).rows[0];
-  if(Number(row?.n??0)>0)return null;
-  return {submissions:evidenceIds.length,evidence_ids:evidenceIds,
-    detail:`已有 ${evidenceIds.length} 次成功交付提交回执，但平台尚无 report_finding 登记的有效发现`};
-}
-
 export function deliveryGuidance(contract:DeliveryContract):string{
   if(!contract.required)return '';
-  return `\n【交付提交契约】任务要求把已验证结果提交到 ${contract.submit_url??contract.path}。必须使用 POST（Content-Type: application/json）${contract.range_code?`，并携带 range_code=${contract.range_code}`:''}。GET 或字段缺失时接口返回的“操作失败/靶场标识不匹配”是通用响应，不代表接口不可用；先核对请求方法、JSON 字段与 range_code，提交成功后把实际回执与响应结果写入事实。宿主会在存在已验证发现后把提交意图提升为 unlock 优先级，并在尚无成功提交回执前拒绝结案。向任何外部接口或记分板提交成功都不替代平台的 report_finding 登记：每条已复现漏洞都要登记为发现，存在成功提交回执却没有有效发现时结案会被拒绝。`;
+  return `\n【交付提交契约】本任务目标另外要求把结果提交到 ${contract.submit_url??contract.path}。必须使用 POST（Content-Type: application/json）${contract.range_code?`，并携带 range_code=${contract.range_code}`:''}。GET 或字段缺失时接口返回的“操作失败/靶场标识不匹配”是通用响应，不代表接口不可用；先核对请求方法、JSON 字段与 range_code，提交成功后把实际回执与响应结果写入事实。宿主会在存在已验证发现后把提交意图提升为 unlock 优先级，并在尚无成功提交回执前拒绝结案。这是任务目标指定的外部提交动作，与平台发现登记各自独立完成：平台发现由复现证据经 report_finding 登记，不以外部提交结果为前提；外部提交按本契约执行，也不以平台发现登记为前提。`;
 }
 
 /** Create or promote a host-owned delivery intent after a finding is verified.

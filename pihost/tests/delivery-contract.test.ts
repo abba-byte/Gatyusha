@@ -6,7 +6,7 @@ import {runMigrations} from '../src/db/migrate.ts';
 import {TaskService} from '../src/domains/tasks/service.ts';
 import {ExplorationService} from '../src/domains/exploration/service.ts';
 import {claimNextIntent,addIntent} from '../src/domains/tasks/host.ts';
-import {deliveryContract,deliveryGuidance,ensureSubmissionIntent,submissionEvidence,submissionResponseSucceeded,findingRegistrationGap} from '../src/domains/tasks/delivery.ts';
+import {deliveryContract,deliveryGuidance,ensureSubmissionIntent,submissionEvidence,submissionResponseSucceeded} from '../src/domains/tasks/delivery.ts';
 import {getCompletionReview,confirmCompletionReview,completionRevision} from '../src/domains/tasks/completion-review.ts';
 
 test('deliveryContract extracts the submission endpoint and range_code from the user request',()=>{
@@ -161,17 +161,18 @@ test('verified finding promotes a delivery intent and completion waits for a suc
     assert.deepEqual(evidence.evidence_ids,[receipt]);
     const accepted=await getCompletionReview(db,taskId);
     assert.equal(accepted.delivery?.submitted,true);
-    assert.ok(accepted.finding_registration_gap,'a successful submission without a platform finding is a registration gap');
-    await assert.rejects(confirmCompletionReview(db,taskId,{...input,token:accepted.token!}),/report_finding/);
+    assert.equal(accepted.finding_registration_gap,undefined,'finding registration is not bound to a submission receipt');
+    const result=await confirmCompletionReview(db,taskId,{...input,token:accepted.token!});
+    assert.equal(result.accepted,true,'a successful delivery closes the task without requiring a platform finding');
+    // Registering a platform finding afterwards is an independent line: it cannot alter submission evidence.
     await db.query("INSERT INTO findings(task_id,name,status) VALUES($1,'Unauthorized admin users read','pending')",[taskId]);
-    const registered=await getCompletionReview(db,taskId);
-    assert.equal(registered.finding_registration_gap,undefined,'a real finding closes the registration gap');
-    // The gap gate is generic: once registered, the platform's ordinary finding-review gate takes over.
-    await assert.rejects(confirmCompletionReview(db,taskId,{...input,token:registered.token!}),/独立复核/);
+    const afterFinding=await submissionEvidence(db,taskId,deliveryContract((await db.query('SELECT * FROM tasks WHERE id=$1',[taskId])).rows[0]));
+    assert.equal(afterFinding.submitted,true);
+    assert.deepEqual(afterFinding.evidence_ids,[receipt],'a platform finding neither creates nor replaces a delivery receipt');
   });
 });
 
-test('shell curl submissions count as delivery evidence and require a platform finding',async()=>{
+test('shell curl submissions count as delivery evidence independently of platform findings',async()=>{
   const db=pool!;
   assert.ok(db,'delivery fixture pool is available');
   const created=await new TaskService(db,'/tmp/gatyusha-delivery-events.jsonl',()=>{}).create({
@@ -196,12 +197,42 @@ test('shell curl submissions count as delivery evidence and require a platform f
   assert.equal(evidence.submitted,true);
   assert.deepEqual(evidence.evidence_ids,[receipt]);
   assert.equal(evidence.attempts,1);
-  const gap=await findingRegistrationGap(db,taskId,evidence.evidence_ids);
-  assert.ok(gap,'an accepted submission without any finding is a registration gap');
-  assert.equal(gap.submissions,1);
-  assert.match(gap.detail,/report_finding/);
+  const review=await getCompletionReview(db,taskId);
+  assert.equal(review.finding_registration_gap,undefined,'no gap couples a submission receipt to a platform finding');
+  // Registering a finding on the platform changes neither the contract nor the accepted receipts.
   await db.query("INSERT INTO findings(task_id,name,status) VALUES($1,'IDOR on /api/admin/users','pending')",[taskId]);
-  assert.equal(await findingRegistrationGap(db,taskId,evidence.evidence_ids),null,'a real finding closes the gap');
-  await db.query("UPDATE findings SET status='false_positive' WHERE task_id=$1",[taskId]);
-  assert.ok(await findingRegistrationGap(db,taskId,evidence.evidence_ids),'a false-positive finding does not close the gap');
+  const after=await submissionEvidence(db,taskId,contract);
+  assert.deepEqual(after.evidence_ids,[receipt]);
+  assert.equal(after.attempts,1);
+  assert.equal(after.post_urls.length,1);
+});
+
+test('platform finding registration and review do not depend on any delivery contract',async()=>{
+  const db=pool!;
+  assert.ok(db,'delivery fixture pool is available');
+  const graph=new ExplorationService(db);
+  const created=await new TaskService(db,'/tmp/gatyusha-delivery-events.jsonl',()=>{}).create({
+    name:'finding-only fixture',goal:'检查 /api/users 的越权问题并输出报告',queued:true});
+  assert.ok(created.ok);
+  const taskId=Number(created.task.id);
+  await db.query("UPDATE tasks SET status='running',queued=false WHERE id=$1",[taskId]);
+  const task=(await db.query('SELECT * FROM tasks WHERE id=$1',[taskId])).rows[0];
+  assert.equal(deliveryContract(task).required,false,'no external submission is demanded by this target');
+  assert.equal(deliveryGuidance(deliveryContract(task)),'');
+  const goalId=await graph.addGoal(taskId,{text:'输出越权核查报告'});
+  const fact=await graph.recordFact(taskId,{summary:'/api/users 存在水平越权',confidence:'observed',evidence:'synthetic marker'});
+  await graph.proveGoal(taskId,goalId,fact);
+  await db.query("INSERT INTO findings(task_id,name,status) VALUES($1,'IDOR on /api/users','pending')",[taskId]);
+  const review=await getCompletionReview(db,taskId);
+  assert.equal(review.delivery,undefined,'no delivery contract is involved');
+  assert.ok(review.pending_finding_validations.length>0,'the platform still requires independent finding review');
+  const input={token:review.token!,reason:'所有目标均已核对并准备结案',evidence_ids:[fact],goal_reviews:review.goals.map(goal=>({goal_id:Number(goal.id),request_quote:String(review.request_sources[0]?.text??''),acceptance:'The cited observation accounts for this requested report',evidence_ids:[fact],unresolved_items:[]}))};
+  await assert.rejects(confirmCompletionReview(db,taskId,input),/独立复核/);
+  // A submission receipt, if any, is irrelevant: the finding gate is platform-owned.
+  await db.query(`INSERT INTO tool_calls(business_kind,business_id,tool_key,params,result,is_error,finished_at,execution_ms)
+    VALUES('worker',$1,'http_request',$2::jsonb,$3::jsonb,false,now(),5)`,
+    [`task-${taskId}-intent-1`,JSON.stringify({url:'http://127.0.0.1:8081/vuln',method:'POST'}),JSON.stringify({status:200,body:'{"success":true}'})]);
+  const after=await getCompletionReview(db,taskId);
+  assert.equal(after.delivery,undefined);
+  assert.ok(after.pending_finding_validations.length>0,'a stray submission receipt never satisfies the finding gate');
 });

@@ -4,7 +4,7 @@ import {pendingFindingValidations} from '../findings/report-validation.ts';
 import {reconcileFindingVerifications} from '../findings/verification-evidence.ts';
 import {pendingHypotheses} from './hypotheses.ts';
 import {verifyTaskCertificates} from '../reasoning/store.ts';
-import {deliveryContract,submissionEvidence,findingRegistrationGap,type DeliveryContract,type FindingRegistrationGap} from './delivery.ts';
+import {deliveryContract,submissionEvidence,type DeliveryContract} from './delivery.ts';
 
 type DB=Pick<Pool,'query'>;
 type Row=Record<string,any>;
@@ -20,7 +20,6 @@ export interface CompletionReviewContext {
  required:boolean;token?:string;revision?:string;status?:'pending'|'confirmed';
  goals:Row[];unfinished_intents:Row[];pending_follow_ups:Row[];pending_finding_validations:Row[];pending_hypotheses:Row[];pending_proof_obligations:Row[];pending_claim_challenges:Row[];request_sources:Row[];
  delivery?:{contract:DeliveryContract;submitted:boolean;evidence_ids:number[];attempts:number;detail:string};
- finding_registration_gap?:FindingRegistrationGap;
 }
 
 /** A disposition applies to one version of one attempt, never to future work. */
@@ -111,8 +110,7 @@ async function snapshot(db:DB,taskId:number):Promise<CompletionReviewContext>{
  const required=!!task&&task.status==='running'&&!task.paused&&!task.queued&&task.execution_mode!=='continuous'&&!active&&closed;
  const contract=deliveryContract(task??{});
  const delivery=contract.required?{contract,...await submissionEvidence(db,taskId,contract)}:undefined;
- const gap=delivery?await findingRegistrationGap(db,taskId,delivery.evidence_ids):null;
- return {required,goals,unfinished_intents:unfinished,pending_follow_ups:followUps,pending_finding_validations:validations,pending_hypotheses:hypotheses,pending_proof_obligations:proofObligations,pending_claim_challenges:claimChallenges,request_sources:requestSources,...(delivery?{delivery}:{}),...(gap?{finding_registration_gap:gap}:{})};
+ return {required,goals,unfinished_intents:unfinished,pending_follow_ups:followUps,pending_finding_validations:validations,pending_hypotheses:hypotheses,pending_proof_obligations:proofObligations,pending_claim_challenges:claimChallenges,request_sources:requestSources,...(delivery?{delivery}:{})};
 }
 
 /** Only the host supplies this challenge as a planning-round input. No tool refreshes it. */
@@ -231,7 +229,6 @@ export async function confirmCompletionReview(pool:Pool,taskId:number,input:Comp
   if(current.pending_proof_obligations.length)throw new Error('仍有未关闭的证明义务（#'+current.pending_proof_obligations.map((row:Row)=>row.id).join(',#')+'），不能确认结案；补齐证据后用certify_convergence颁发证书，或明确说明条件不足');
   if(current.pending_claim_challenges.length)throw new Error('仍有未处理的类型化主张异议（#'+current.pending_claim_challenges.map((row:Row)=>row.id).join(',#')+'），不能确认结案；先由独立证伪意图处置并resolve_challenge');
   if(current.delivery?.contract.required&&!current.delivery.submitted)throw new Error(`任务要求向 ${current.delivery.contract.submit_url??current.delivery.contract.path} 提交交付物，但尚无成功提交回执（${current.delivery.detail}）；请用 POST + application/json 提交并核对 success 响应后再结案，不能以未提交或 0 分状态结案`);
-  if(current.finding_registration_gap)throw new Error(`${current.finding_registration_gap.detail}；向外部接口或记分板提交成功不替代平台发现登记，请先用 report_finding 登记已复现漏洞（含 evidence、intent_id、受影响 asset_ids）后再结案`);
   let outcome=completionOutcome(current.goals);
   let validationDispositions:CompletionValidationDisposition[]=[];
   let hypothesisDispositions:CompletionHypothesisDisposition[]=[];
