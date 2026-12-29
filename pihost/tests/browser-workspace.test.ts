@@ -171,6 +171,29 @@ test('real Chromium workspace: human login, isolated environments, tabs, Worker/
   assert.ok(browsers.list(taskId).some(e=>e.id===b.environment_id),'cancellation never destroys other environments');
   assert.ok(browserScopes.includes(true),'browser uses browser-specific network admission');
   await browsers.stopTask(taskId);assert.deepEqual(browsers.list(taskId),[]);
+  // A human hand-back in any tab of the shared environment completes the Worker's pending login request and rebinds the Worker to the tab the user actually operated.
+  {
+   const env=await browsers.humanOpen(taskId,{url:origin+'/login',name:'login handoff workspace'});
+   await browsers.humanAction(taskId,env.environment_id,'handoff',{tab_id:env.tab_id});
+   const waitingCtx={...ctx,businessId:'login-handoff-worker'};
+   const pending=browsers.execute(waitingCtx,{action:'request_login',environment_id:env.environment_id,tab_id:env.tab_id}) as Promise<any>;
+   for(let i=0;i<40;i++){if(browsers.list(taskId).find(e=>e.id===env.environment_id)?.loginRequested)break;await new Promise(r=>setTimeout(r,25));}
+   assert.equal(browsers.list(taskId).find(e=>e.id===env.environment_id)?.loginRequested,true,'login request is visible while waiting');
+   const userTab=await browsers.humanAction(taskId,env.environment_id,'new_tab',{url:origin+'/login'}) as any;
+   assert.ok(userTab.tab_id);
+   await browsers.humanAction(taskId,env.environment_id,'release',{tab_id:userTab.tab_id});
+   const completed=await pending;
+   assert.equal(completed.login_handoff,'returned');
+   assert.equal(completed.tab_id,userTab.tab_id,'request_login reports the tab the user handed back');
+   const sessions=browsers.list(taskId);const settled=sessions.find(e=>e.id===env.environment_id)!;
+   assert.equal(settled.loginRequested,false,'hand-back clears the pending badge for the whole environment');
+   assert.equal(settled.authLocked,false);
+   assert.ok(settled.tabs.every(t=>!t.loginRequested));
+   const moved=await browsers.execute(waitingCtx,{action:'snapshot'}) as any;
+   assert.equal(moved.tab_id,userTab.tab_id,'Worker is rebound to the handed-back tab');
+   assert.match(JSON.stringify(moved),/Account|Login/);
+   await browsers.stopTask(taskId);
+  }
  }finally{
   await browsers.shutdown();await traffic.close();bindBrowserAuth(undefined);bindNetworkProvider(undefined);bindTargetRoute(null);
   web?.closeAllConnections();if(web)await new Promise<void>(r=>web!.close(()=>r()));

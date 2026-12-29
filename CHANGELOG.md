@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **修复交还标签页后仍提示「待接管」并可能产生多个并发的登录请求**：`request_login` 的等待标记只落在 Worker 请求的那个标签页；用户在共享环境的另一个标签页登录并点「交还标签页」（或「交给 Agent」）时，原逻辑只清除当前标签页的标记，任务级「浏览器与设备」标签仍因请求标签页的标记显示「待接管」，同时环境锁 `authLocked` 被提前释放，使其他 Worker 也能在同一环境发起第二个 `request_login`。现在任意标签页交还/交给 Agent 都会结束整个共享环境挂起的登录请求（清除全部标签页的待接管标记与 `authLocked`），把等待中的 Worker 改绑到用户实际交还的标签页并让 `request_login` 返回 `returned` 与该标签页 ID；关闭正在等待的标签页或请求超时/取消时也会释放 `authLocked`。
 - **人工接管等待时长可配置**：`task_browser(request_login)` 原本固定只等 90 秒，用户常常来不及在浏览器面板完成登录或验证码就被判定超时（`timed_out`）。现在等待时长默认 300 秒，可在「系统配置 → 任务执行 → 人工接管等待时长」调整（30–1800 秒），保存后下一次 `request_login` 立即生效；工具说明同步更新。
 - **修复报告核心缺口已派单却无法被 Worker 关闭**：报告作业 `needs_evidence` 产生的缺口事实（`report_gap`）由规划者通过 `add_intent.recheck` 引用并派发新意图（如 #572 回答缺口 #550）时，未同时写入 `follow_up_ids`，缺口保持 `pending` 且没有负责人，Worker 取得新证据后调用 `resolve_follow_up` 会被“只能回答当前意图接手或产生的问题”拒绝，缺口与报告永久卡住。
   - 创建 recheck 意图时，`recheck.evidence_ids` 引用的待解决缺口（`pending`，或已派发给已停止/结束意图的 `dispatched`）会自动交接给新意图并记为 `dispatched`。

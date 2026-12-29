@@ -110,6 +110,7 @@ export class TaskBrowsers {
     const tab:Tab={id:randomUUID(),page,title:'',loading:false,human,worker};s.tabs.set(tab.id,tab);
     page.on('close',()=>{
       s.tabs.delete(tab.id);
+      if(tab.loginRequested){tab.loginRequested=false;if(![...s.tabs.values()].some(t=>t.loginRequested))s.authLocked=false;}
       for(const [key,ref] of this.workers)if(ref.environment===s.id&&ref.tab===tab.id)this.workers.delete(key);
     });
     const mainNavigation=(request:{isNavigationRequest():boolean;frame():unknown})=>{
@@ -325,6 +326,19 @@ export class TaskBrowsers {
     try{await this.performTab(s,t,'navigate',{url:url.href});}catch(e){await this.remove(s);throw e;}
     return {environment_id:s.id,tab_id:t.id,sessions:this.list(taskId)};
   }
+  /** Login state is shared by every tab in the environment: a hand-back from any human tab ends the pending request and moves the waiting Worker to the page the user just handed back. */
+  private completeLoginHandoff(s:Session,t:Tab){
+    const requested=[...s.tabs.values()].find(tab=>tab.id!==t.id&&tab.loginRequested&&!tab.page.isClosed());
+    for(const tab of s.tabs.values())tab.loginRequested=false;
+    s.authLocked=false;
+    if(!requested)return;
+    const entry=[...this.workers.entries()].find(([,ref])=>ref.environment===s.id&&ref.tab===requested.id);
+    if(!entry)return;
+    const [key]=entry,businessId=key.slice(String(s.taskId).length+1);
+    if(requested.worker===businessId)requested.worker=undefined;
+    t.worker=businessId;
+    this.workers.set(key,{environment:s.id,tab:t.id});
+  }
   private async performTab(s:Session,t:Tab,action:string,params:Record<string,unknown>){
     if(s.busy)throw new Error('浏览器环境正在执行操作，请稍后重试');
     s.page=t.page;return {...await this.perform(s,action,params),environment_id:s.id,tab_id:t.id};
@@ -347,7 +361,7 @@ export class TaskBrowsers {
     if(action==='take'||action==='release'||action==='login'){
       if(action==='take'||action==='login'){t.human=true;t.worker=undefined;}
       if(action==='login')s.authLocked=true;
-      if(action==='release'){t.human=false;t.worker=undefined;t.loginRequested=false;s.authLocked=false;s.shared=true;}
+      if(action==='release'){t.human=false;t.worker=undefined;this.completeLoginHandoff(s,t);s.shared=true;}
       this.refreshIdle(s);return {human:t.human,authLocked:s.authLocked};
     }
     if(action==='handoff'){
@@ -355,7 +369,7 @@ export class TaskBrowsers {
       const saved=await this.assets.upsertSource({type:'endpoint',url:url.href,method:'GET',task_id:taskId,source:'browser',page_title:(await t.page.title()).slice(0,200)},{viaAgent:false,endpointTool:true});
       if(!saved.ok)throw new Error(saved.error??'页面线索保存失败');
       await this.notify(taskId,'用户交接浏览器环境 '+s.name+' ('+s.id+')，标签页 '+t.id+'，当前页面 '+url.href+'；'+String(params.note??'').slice(0,1000)+'。通过 task_browser 使用该环境/标签页；http_request 可用 browser_environment 引用其 Cookie 和已观察到的认证头。');
-      s.shared=true;s.authLocked=false;t.human=false;t.worker=undefined;t.loginRequested=false;
+      s.shared=true;t.human=false;t.worker=undefined;this.completeLoginHandoff(s,t);
       this.refreshIdle(s);return {shared:true,human:false};
     }
     if(action==='close_tab'){if(!t.human)throw new Error('请先接管标签页');await t.page.close();return {closed:true};}
@@ -430,9 +444,14 @@ export class TaskBrowsers {
     if(action==='close'||action==='close_tab'){await t.page.close();this.workers.delete(key);return {closed:true};}
     if(action==='request_login'){
       t.loginRequested=true;s.authLocked=true;const deadline=Date.now()+(await this.loginWaitSeconds())*1000;
-      try{while(t.loginRequested&&this.sessions.has(s.id)&&Date.now()<deadline)await delay(250,undefined,{signal:ctx.signal});
-        return {login_handoff:t.loginRequested?'timed_out':'returned',environment_id:s.id,tab_id:t.id};
-      }finally{t.loginRequested=false;}
+      try{
+        while(t.loginRequested&&!t.page.isClosed()&&this.sessions.has(s.id)&&Date.now()<deadline)await delay(250,undefined,{signal:ctx.signal});
+        const bound=this.workers.get(key);
+        return {login_handoff:t.loginRequested?'timed_out':'returned',environment_id:s.id,tab_id:bound&&bound.environment===s.id?bound.tab:t.id};
+      }finally{
+        t.loginRequested=false;
+        if(![...s.tabs.values()].some(tab=>tab.loginRequested))s.authLocked=false;
+      }
     }
     s.page=t.page;
     const cancel=()=>{if(!t!.human)void t!.page.close().catch(()=>{});};ctx.signal?.addEventListener('abort',cancel,{once:true});
