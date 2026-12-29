@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026.12.24 — 2026-12-29
+
+- **修复业务建模增量提交带 `openapi` 元数据时覆盖已有草稿**：`api_model_submit` 同时传入 `openapi`（例如只更新 `info.version`）与新增 `paths` 时，服务把 `openapi` 当作完整基础文档替换现有草稿，导致此前提交的 `paths`、`components`、`servers` 等全部丢失；真实建模任务 #4 第二次提交后，首批 3 条 getuid 接口被覆盖为仅剩 `/admin/passport/login/` 1 条，但 summary 仍声称 4 路径 / 5 操作。
+  - `ModelingService.submit` 将 `openapi` 作为增量补丁与现有草稿合并，再叠加本次 `paths` / `components` 分片；只提供文档头或 `info` 字段不会再清空已有接口。
+  - `mergeDocument` 对 `info` 做字段级合并（如仅更新 `version` / `description` 时保留既有 `title` 等字段），`paths` 与 `components` 继续按路径 / 分段增量合并。
+  - 更新 `api_model_submit` 工具说明，明确 `openapi`、`paths`、`components` 都是合并到已有草稿的增量内容，不传 `paths` 不会清空已有接口。
+- **测试**：`tests/modeling-validation.test.ts` 增加 `mergeDocument` 保留既有 `info` / `paths` / `components` 的单元测试；`tests/modeling.test.ts` 新增“先提交多条路径与组件，再提交 `openapi` 元数据 + 新路径，最后再提交 `openapi` 内嵌 `paths` 与 POST 方法”的集成回归测试，断言最终发布版本保留全部 3 条路径和 4 个操作。
+
 ## 2026.12.23 — 2026-12-29
 
 - **优化 Docker 构建缓存，避免每次发版都重装 Chromium 与搜索 venv**：此前同步版本号会修改 `pihost/package.json` 与 `package-lock.json`，使 `npm ci` 与 `node_modules` 层失效，连带排在其后的 `runtime-base` 中 Playwright Chromium（约 991 MB）、nmap、Python 搜索 venv 与 network runtime 层每次发版都重建。
