@@ -14,8 +14,8 @@ export interface HypothesisInput {
 export interface HypothesisResultInput {
  hypothesis_id:number;revision:number;verdict:'confirmed'|'not_reproduced'|'blocked';summary:string;
  baseline_id?:number;proof_id?:number;control_id?:number;
- /** For completed validation, 1-3 receipts in execution order; three facts are
-  * still required as baseline/proof/control (one receipt may back several). */
+ /** For completed validation, 1-16 receipts from the current attempt; three
+  * facts are still required as baseline/proof/control (one receipt may back several). */
  execution_ids:number[];blocker_evidence_ids?:number[];
 }
 export interface HypothesisRecord {
@@ -26,8 +26,10 @@ export class UnresolvedHypothesesError extends Error {}
 class HypothesisEvidenceError extends Error {}
 const normalize=(value:unknown)=>String(value??'').normalize('NFKC').trim().replace(/\s+/g,' ');
 const ids=(raw:unknown,name:string,max=32):number[]=>{
- if(!Array.isArray(raw)||raw.length>max||raw.some(n=>!Number.isSafeInteger(n)||Number(n)<=0))throw new Error(`${name}需要有效的正整数编号数组`);
- return [...new Set(raw as number[])];
+ const list=Array.isArray(raw)?raw:(raw===undefined||raw===null?[]:[raw]);
+ const parsed=list.flatMap(n=>typeof n==='string'&&/^\d+$/.test(n.trim())?[Number(n.trim())]:[n]);
+ if(!parsed.length||parsed.length>max||parsed.some(n=>!Number.isSafeInteger(n)||Number(n)<=0))throw new Error(`${name}需要有效的正整数编号数组`);
+ return [...new Set(parsed as number[])];
 };
 const requiredText=(value:unknown,name:string,max:number)=>{
  const text=normalize(value);if(!text||text.length>max)throw new Error(`${name}不能为空，且最多${max}字符`);return text;
@@ -273,13 +275,15 @@ export class TaskHypotheses {
     evidence=ids(input.blocker_evidence_ids,'blocker_evidence_ids');if(!evidence.length)throw new Error('blocked需要新的实际条件证据，不能用一句无法验证关闭假设');
     await observed(c,row,owner,evidence,ordered.at(-1)!.completed_at);
    }else{
+    const missingRoles=[['baseline_id',input.baseline_id],['proof_id',input.proof_id],['control_id',input.control_id]]
+      .filter(([,value])=>!(Number.isSafeInteger(value)||typeof value==='string'&&/^\d+$/.test(String(value).trim()))||Number(value)<=0).map(([name])=>name);
+    if(missingRoles.length)throw new Error(`confirmed/not_reproduced 必须同时提供 baseline_id、proof_id、control_id 三个正整数字段，缺少或无效：${missingRoles.join('、')}`);
     evidence=ids([input.baseline_id,input.proof_id,input.control_id],'baseline/proof/control');
     if(evidence.length!==3)throw new Error('假设验收需要三个不同的事实分别作为基线/验证/负对照（baseline_id、proof_id、control_id 不能重复或缺失）');
-    if(executionIds.length>3)throw new Error('confirmed/not_reproduced 最多引用3条执行回执，请只保留实际承担验证动作的回执');
-    // A single execution action (for example fetching the app bundle that
-    // exposes an API) can support several observed facts; each fact must still
-    // be obtained after the receipt that backs its position.
-    for(let i=0;i<3;i++)await observed(c,row,owner,[evidence[i]!],ordered[Math.min(i,ordered.length-1)]!.completed_at);
+    // Multiple receipts from this attempt may jointly back the three facts;
+    // require every fact to be obtained after at least one cited execution.
+    const earliest=[...ordered].sort((a,b)=>String(a.completed_at).localeCompare(String(b.completed_at)))[0]!.completed_at;
+    for(let i=0;i<3;i++)await observed(c,row,owner,[evidence[i]!],earliest);
     roles={baseline_id:Number(input.baseline_id),proof_id:Number(input.proof_id),control_id:Number(input.control_id)};
    }
    const accepted=input.verdict!=='blocked',receiptSnapshots=ordered.map(r=>({id:Number(r.id),tool:String(r.tool_key),finished_at:r.completed_at,execution_ms:Number(r.execution_ms),params_sha256:hashJson(r.params),result_sha256:hashJson(r.result)}));
@@ -301,9 +305,9 @@ const hashJson=(value:unknown)=>createHash('sha256').update(JSON.stringify(value
 async function acceptedStillValid(db:DB,row:Row):Promise<boolean>{
  const saved=row.result as Row;if(!saved||!saved.claimed_at||saved.revision!==Number(row.revision)||!['confirmed','not_reproduced'].includes(saved.verdict))return false;
  let receiptIds:number[],roles:number[];
- try{receiptIds=ids(saved.execution_ids,'execution_ids',3);roles=ids([saved.evidence_roles?.baseline_id,saved.evidence_roles?.proof_id,saved.evidence_roles?.control_id],'evidence_roles',3);}catch{return false;}
+ try{receiptIds=ids(saved.execution_ids,'execution_ids',16);roles=ids([saved.evidence_roles?.baseline_id,saved.evidence_roles?.proof_id,saved.evidence_roles?.control_id],'evidence_roles',3);}catch{return false;}
  try{
-  if(receiptIds.length<1||receiptIds.length>3||roles.length!==3||!Array.isArray(saved.receipts)||saved.receipts.length!==receiptIds.length)return false;
+  if(receiptIds.length<1||receiptIds.length>16||roles.length!==3||!Array.isArray(saved.receipts)||saved.receipts.length!==receiptIds.length)return false;
   const epoch={...row,assigned_intent_id:saved.intent_id},owner={attempts:saved.attempt,claimed_at:saved.claimed_at};
   const current=await receipts(db,epoch,owner,receiptIds);
   if(current.length!==receiptIds.length)return false;
@@ -312,7 +316,8 @@ async function acceptedStillValid(db:DB,row:Row):Promise<boolean>{
    const receipt=ordered[i]!,snapshot=saved.receipts.find((r:Row)=>Number(r.id)===receiptIds[i]);
    if(!receipt||!snapshot||snapshot.params_sha256!==hashJson(receipt.params)||snapshot.result_sha256!==hashJson(receipt.result))return false;
   }
-  for(let i=0;i<3;i++)await observed(db,epoch,owner,[roles[i]!],ordered[Math.min(i,ordered.length-1)]!.completed_at);
+  const earliest=[...ordered].sort((a,b)=>String(a.completed_at).localeCompare(String(b.completed_at)))[0]!.completed_at;
+  for(let i=0;i<3;i++)await observed(db,epoch,owner,[roles[i]!],earliest);
   return true;
  }catch(error){if(error instanceof HypothesisEvidenceError)return false;throw error;}
 }

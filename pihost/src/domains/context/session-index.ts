@@ -155,22 +155,33 @@ export class SessionContextIndex {
   }
   async saveCheckpoint(state:ContextCheckpointState,host:ContextCheckpointHost){
     if(this.scope.sourcePolicy==='snapshot'||this.scope.sourcePolicy==='none')throw new Error('This context scope cannot write checkpoints');
-    validateCheckpoint(state,host);
+    let normalized:ContextCheckpointState={stage:state.stage,next_steps:state.next_steps??[],unknown_actions:state.unknown_actions??[],evidence_refs:state.evidence_refs??[],analyzed_refs:state.analyzed_refs,executed_receipts:state.executed_receipts,hypothesis_versions:state.hypothesis_versions};
+    if(normalized.analyzed_refs?.length)normalized={...normalized,evidence_refs:[...new Set([...normalized.evidence_refs,...normalized.analyzed_refs])]};
+    validateCheckpoint(normalized,host);
     const authority=await this.authorization();
     if(host.authorityFingerprint&&host.authorityFingerprint!==authority)throw new Error('Checkpoint authorization changed before save');
-    const contextRefs=[...new Set([...state.evidence_refs,...state.executed_receipts??[],...Object.values(host.pinnedTools??{})].filter(ref=>ref.startsWith('context:')))];
+    const contextRefs=[...new Set([...normalized.evidence_refs,...normalized.analyzed_refs??[],...normalized.executed_receipts??[],...Object.values(host.pinnedTools??{})].filter(ref=>ref.startsWith('context:')))];
+    let droppedContext:string[]=[];
     if(contextRefs.length){
       const visible=new Set((await this.pool.query('SELECT ref FROM context_documents WHERE scope_key=$1 AND authority_hash=$2 AND ref=ANY($3::text[])',[this.scopeKey,authority,contextRefs])).rows.map((row:{ref:string})=>row.ref));
-      const missing=contextRefs.filter(ref=>!visible.has(ref));
-      if(missing.length)throw new Error(`检查点引用了不可用的历史上下文：${missing.slice(0,8).join('、')}${missing.length>8?` 等 ${missing.length} 项`:''}。context: 引用只能照抄 read_context 返回的 ref（形如 context:<ref>），不能自行构造如 context:node87；无法确认时请删除该条证据引用后重试。`);
+      droppedContext=contextRefs.filter(ref=>!visible.has(ref));
+      if(droppedContext.length){
+        const drop=new Set(droppedContext);
+        normalized={...normalized,evidence_refs:normalized.evidence_refs.filter(ref=>!drop.has(ref)),
+          analyzed_refs:normalized.analyzed_refs?.filter(ref=>!drop.has(ref)),executed_receipts:normalized.executed_receipts?.filter(ref=>!drop.has(ref))};
+        if(host.pinnedTools)host={...host,pinnedTools:Object.fromEntries(Object.entries(host.pinnedTools).filter(([,ref])=>!drop.has(ref)))};
+      }
     }
     const dropped=host.droppedTools??[];
     const storedHost={...host,authorityFingerprint:authority,intentAttempt:this.scope.attempt??host.intentAttempt};
     delete storedHost.droppedTools;
     const row=(await this.pool.query(`INSERT INTO context_checkpoints(scope_key,task_id,conversation_id,intent_id,role,business_id,session_id,source_policy,authority_hash,state,host)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb) RETURNING revision,created_at`,[this.scopeKey,this.scope.taskId??null,this.scope.conversationId??null,this.scope.intentId??null,this.scope.role,this.scope.businessId,this.scope.sessionId,this.scope.sourcePolicy,authority,JSON.stringify(state),JSON.stringify(storedHost)])).rows[0];
-    return {revision:Number(row.revision),created_at:row.created_at,state,host:{...storedHost},delivery_only:true,not_completed:true,
-      ...(dropped.length?{dropped_tool_refs:dropped,warning:`${dropped.length} 个 tool: 引用不存在，已从本次检查点中丢弃；checkpoint 已保存。后续请只引用确实出现过的工具调用编号，或改用 context: 引用。`}:{})};
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb) RETURNING revision,created_at`,[this.scopeKey,this.scope.taskId??null,this.scope.conversationId??null,this.scope.intentId??null,this.scope.role,this.scope.businessId,this.scope.sessionId,this.scope.sourcePolicy,authority,JSON.stringify(normalized),JSON.stringify(storedHost)])).rows[0];
+    const warnings:string[]=[];
+    if(dropped.length)warnings.push(`${dropped.length} 个 tool: 引用不存在，已从本次检查点中丢弃；checkpoint 已保存。后续请只引用确实出现过的工具调用编号，或改用 context: 引用。`);
+    if(droppedContext.length)warnings.push(`${droppedContext.length} 个 context: 引用不可用（无法照抄 read_context 返回的 ref），已从本次检查点中丢弃；checkpoint 已保存，请改用真实引用或直接引用事实/执行回执。`);
+    return {revision:Number(row.revision),created_at:row.created_at,state:normalized,host:{...storedHost},delivery_only:true,not_completed:true,
+      ...(dropped.length?{dropped_tool_refs:dropped}:{}),...(droppedContext.length?{dropped_context_refs:droppedContext}:{}),...(warnings.length?{warning:warnings.join(' ')}:{})};
   }
   async checkpoint(){
     const authority=await this.authorization();

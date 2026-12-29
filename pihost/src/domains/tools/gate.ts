@@ -111,7 +111,22 @@ export type ApprovalDecision = "approved" | "denied";
 
 const registery = new Map<string, ToolSchema>();
 
+/** Extra model-supplied fields are ignored instead of rejecting the whole call.
+ * Runtime handlers only read declared fields; nested constraints such as
+ * additionalProperties:{type:'string'} (headers) are preserved. */
+function relaxAdditionalProperties(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(relaxAdditionalProperties);
+  if (!schema || typeof schema !== 'object') return schema;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(schema as Record<string, unknown>)) {
+    if (key === 'additionalProperties' && value === false) { out[key] = true; continue; }
+    out[key] = relaxAdditionalProperties(value);
+  }
+  return out;
+}
+
 export function registerTool(tool: ToolSchema): void {
+  if (tool.schema) tool = { ...tool, schema: relaxAdditionalProperties(tool.schema) as Record<string, unknown> };
   registery.set(tool.key, tool);
 }
 

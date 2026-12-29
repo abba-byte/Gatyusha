@@ -93,9 +93,13 @@ test('durable indices preserve exact proof and live source authorization; direct
     const pinnedCompacted=await reader.pinTools({stage:'review',next_steps:[],unknown_actions:[],evidence_refs:['tool:compacted']},[]);
     assert.equal(pinnedCompacted['tool:compacted'],remembered,'a tool result persisted before compaction remains pinnable');
     await assert.rejects(()=>reader.pinTools({...state,evidence_refs:['tool:unknown']},[]),/missing or ambiguous/);
-    await assert.rejects(()=>index.saveCheckpoint({stage:'review',next_steps:[],unknown_actions:[],evidence_refs:[],analyzed_refs:['unlisted']},host),/listed as evidence/);
+    const merged=await index.saveCheckpoint({stage:'review',next_steps:[],unknown_actions:[],evidence_refs:[],analyzed_refs:['unlisted']},host);
+    assert.deepEqual(merged.state.evidence_refs,['unlisted'],'analyzed refs are merged into evidence refs instead of rejected');
     assert.equal((await pool.query("SELECT state FROM exploration_nodes WHERE kind='goal'")).rows[0].state,'open','saving context cannot complete any goal');
-    await assert.rejects(()=>index.saveCheckpoint({stage:'bad ref',next_steps:['keep investigating'],unknown_actions:[],evidence_refs:['context:'+'b'.repeat(64)]},host),/不可用的历史上下文/);
+    const badContext='context:'+'b'.repeat(64);
+    const tolerated=await index.saveCheckpoint({stage:'bad ref',next_steps:['keep investigating'],unknown_actions:[],evidence_refs:[badContext]},host);
+    assert.deepEqual(tolerated.dropped_context_refs,[badContext],'unavailable context refs are dropped with a warning');
+    assert.deepEqual(tolerated.state.evidence_refs,[]);
     const intentId=Number((await pool.query(`INSERT INTO exploration_nodes(task_id,exploration_id,kind,state,attempts,payload)
       VALUES(1,1,'intent','running',1,'{"summary":"current work","validation_contract":{"invariant":"preserve evidence"}}') RETURNING id`)).rows[0].id);
     await pool.query('INSERT INTO worker_handoffs(intent_id,task_id,checkpoint) VALUES($1,1,$2::jsonb)',[intentId,JSON.stringify({remaining_steps:['still needs independent control'],observed_receipts:[77]})]);
