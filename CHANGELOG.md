@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026.12.22 — 2026-12-29
+
+- **修复业务建模 `api_model_submit` 校验失败重试循环**：前置业务建模子任务的 `modeler` 反复把 `paths` 传成转义字符串、完整 URL、空字符串键、占位键（如 `paths_placeholder`）或再嵌套一层 `paths`，每次都被工具 schema / 文档校验拒绝；多次重试全部失败且不保存任何草稿，直到 900s 超时，主任务 `modeling_pending` 长期为 2，业务模型始终为空。
+  - `api_model_submit` 工具 schema 允许 `paths` / `openapi` / `components` 为对象或 JSON 字符串，交给服务层解析并给出可操作的报错，而不是在 Pi 参数校验阶段直接抛出原始参数转储。
+  - `ModelingService.submit` 在合并草稿前归一化无歧义的输入：解析 JSON 字符串 `paths`、解包 `{paths:{…}}` 嵌套、把与建模目标同源的完整 URL 键还原为 pathname、忽略空字符串与无内容的占位键、把有内容的空键合并到 `/`，并在返回计数中附带 `adjusted_paths` 说明；非空且非 `/` 开头的键仍按原规则拒绝，校验失败时事务保持原子性。
+  - `validateDocument` 的无效路径报错改为带引号的键名并说明格式；`MODELING_EXECUTION_GUIDANCE` 明确 `paths` 必须是 JSON 对象、只提交当前修正的少量分片，禁止空键、完整 URL、占位名或再嵌套一层 `paths`。
+- **测试**：`tests/modeling-validation.test.ts` 覆盖字符串、嵌套、同源 URL、空键与占位键归一化及非法键拒绝；`tests/modeling.test.ts` 新增归一化提交与 `api_model_submit` 工具调用回归用例。
+
 ## 2026.12.21 — 2026-12-24
 
 - **修复旁问快照写入失败导致 jsonb 报错**：工具结果里混入了 Java 堆转储（`r_heapdump.out`，文件头为 `JAVA PROFILE 1.0.2\0`）的二进制字节，旁问会话保存快照时 PostgreSQL 报 `unsupported Unicode escape sequence: \u0000 cannot be converted to text`，整条 `side_question_sessions` 快照更新回滚。
