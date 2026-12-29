@@ -66,8 +66,6 @@ export function UpdateCard() {
   }, []);
   React.useEffect(() => {
     void check();
-    const timer = setInterval(() => void check(), 30 * 60 * 1000);
-    return () => clearInterval(timer);
   }, [check]);
   React.useEffect(() => {
     if (!job || finished.has(job.phase)) return;
@@ -117,7 +115,7 @@ export function UpdateCard() {
   }
   return (
     <SettingsSection title={tr("版本与更新")}>
-      <SettingsRow title={tr("当前版本")} description={tr("每 30 分钟检查正式 Release；只有点击更新后才安装。")}>
+      <SettingsRow title={tr("当前版本")} description={tr("手动点击检查更新；只有点击更新后才安装。")}>
         <span className="font-mono text-sm">{info?.current ?? "…"}</span>
         {info?.latest && (
           <Badge variant="outline">
