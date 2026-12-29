@@ -193,6 +193,30 @@ test('real Chromium workspace: human login, isolated environments, tabs, Worker/
    assert.equal(moved.tab_id,userTab.tab_id,'Worker is rebound to the handed-back tab');
    assert.match(JSON.stringify(moved),/Account|Login/);
    await browsers.stopTask(taskId);
+
+   // Only one task-wide login handoff may be pending; other Workers and new_environment calls wait instead of adding tabs or environments.
+   const envA=await browsers.humanOpen(taskId,{url:origin+'/login',name:'serialized login A'});
+   await browsers.humanAction(taskId,envA.environment_id,'handoff',{tab_id:envA.tab_id});
+   const envB=await browsers.humanOpen(taskId,{url:origin+'/login',name:'serialized login B'});
+   await browsers.humanAction(taskId,envB.environment_id,'handoff',{tab_id:envB.tab_id});
+   const serialA={...ctx,businessId:'login-serial-worker-a'},serialB={...ctx,businessId:'login-serial-worker-b'};
+   await browsers.execute(serialA,{action:'snapshot',environment_id:envA.environment_id,tab_id:envA.tab_id});
+   await browsers.execute(serialB,{action:'snapshot',environment_id:envB.environment_id,tab_id:envB.tab_id});
+   const first=browsers.execute(serialA,{action:'request_login',environment_id:envA.environment_id,tab_id:envA.tab_id}) as Promise<any>;
+   for(let i=0;i<40;i++){if(browsers.list(taskId).find(e=>e.id===envA.environment_id)?.loginRequested)break;await new Promise(r=>setTimeout(r,25));}
+   const blocked=await browsers.execute(serialB,{action:'request_login',environment_id:envB.environment_id,tab_id:envB.tab_id}) as any;
+   assert.equal(blocked.status,'waiting_for_user');
+   assert.equal(blocked.environment_id,envA.environment_id);
+   assert.equal(blocked.tab_id,envA.tab_id);
+   assert.equal(browsers.list(taskId).find(e=>e.id===envB.environment_id)?.loginRequested,false,'second Worker cannot add another pending login tab');
+   const blockedEnv=await browsers.execute(serialB,{action:'new_environment',url:origin+'/login',name:'blocked while login waits'}) as any;
+   assert.equal(blockedEnv.status,'waiting_for_user');
+   assert.equal(blockedEnv.environment_id,envA.environment_id);
+   assert.equal(browsers.list(taskId).length,2,'no substitute environment appears while a login request is pending');
+   await browsers.humanAction(taskId,envA.environment_id,'take',{tab_id:envA.tab_id});
+   await browsers.humanAction(taskId,envA.environment_id,'release',{tab_id:envA.tab_id});
+   assert.equal((await first).login_handoff,'returned');
+   await browsers.stopTask(taskId);
   }
  }finally{
   await browsers.shutdown();await traffic.close();bindBrowserAuth(undefined);bindNetworkProvider(undefined);bindTargetRoute(null);

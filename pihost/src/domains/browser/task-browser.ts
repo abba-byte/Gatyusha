@@ -339,6 +339,14 @@ export class TaskBrowsers {
     t.worker=businessId;
     this.workers.set(key,{environment:s.id,tab:t.id});
   }
+  private pendingLogin(taskId:number,exceptEnvironment:string){
+    for(const s of this.sessions.values()){
+      if(s.taskId!==taskId||s.id===exceptEnvironment)continue;
+      const tab=[...s.tabs.values()].find(tab=>tab.loginRequested&&!tab.page.isClosed());
+      if(tab)return {environment_id:s.id,tab_id:tab.id};
+    }
+    return undefined;
+  }
   private async performTab(s:Session,t:Tab,action:string,params:Record<string,unknown>){
     if(s.busy)throw new Error('浏览器环境正在执行操作，请稍后重试');
     s.page=t.page;return {...await this.perform(s,action,params),environment_id:s.id,tab_id:t.id};
@@ -420,6 +428,11 @@ export class TaskBrowsers {
     if(s&&params.identity)throw new Error('切换已发布身份需要独立的新环境，请先关闭当前 Worker 标签页');
     if(!s&&(action==='open'||action==='crawl'||action==='new_environment')){
       const url=webUrl(String(params.url));
+      if(action==='new_environment'&&!params.identity){
+        const waiting=[...this.sessions.values()].find(v=>v.taskId===ctx.taskId&&[...v.tabs.values()].some(tab=>tab.loginRequested&&!tab.page.isClosed()&&tab.page.url().startsWith(url.origin+'/')));
+        const waitingTab=waiting?[...waiting.tabs.values()].find(tab=>tab.loginRequested&&!tab.page.isClosed()):undefined;
+        if(waiting&&waitingTab)return {status:'waiting_for_user',retryable:false,environment_id:waiting.id,tab_id:waitingTab.id,message:'浏览器正在等待人工登录，请等待交接后复用现有环境，不要新建替代环境'};
+      }
       const reserved=[...this.sessions.values()].find(v=>v.taskId===ctx.taskId&&(!v.shared||v.authLocked)&&[...v.tabs.values()].some(t=>t.page.url().startsWith(url.origin+'/')));
       if(reserved&&action!=='new_environment')return {status:'waiting_for_user',retryable:false,environment_id:reserved.id,message:'用户正在准备此站点的环境，请等待交接或继续其他检查'};
       s=!params.identity&&action!=='new_environment'?[...this.sessions.values()].find(v=>v.taskId===ctx.taskId&&v.shared&&!v.authLocked&&[...v.tabs.values()].some(t=>t.page.url().startsWith(url.origin+'/'))):undefined;
@@ -443,6 +456,10 @@ export class TaskBrowsers {
     t.worker=ctx.businessId;this.workers.set(key,{environment:s.id,tab:t.id});
     if(action==='close'||action==='close_tab'){await t.page.close();this.workers.delete(key);return {closed:true};}
     if(action==='request_login'){
+      const local=[...s.tabs.values()].find(tab=>tab.id!==t.id&&tab.loginRequested&&!tab.page.isClosed());
+      if(local)return {status:'waiting_for_user',retryable:false,environment_id:s.id,tab_id:local.id,message:'另一个标签页正在等待人工接管，请等待交接或继续其他检查'};
+      const other=this.pendingLogin(ctx.taskId,s.id);
+      if(other)return {status:'waiting_for_user',retryable:false,...other,message:'另一个浏览器环境正在等待人工接管，请等待交接或继续其他检查'};
       t.loginRequested=true;s.authLocked=true;const deadline=Date.now()+(await this.loginWaitSeconds())*1000;
       try{
         while(t.loginRequested&&!t.page.isClosed()&&this.sessions.has(s.id)&&Date.now()<deadline)await delay(250,undefined,{signal:ctx.signal});

@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **修复多个 Worker 并发打开登录页时出现多个标签页与多个「待接管」**：同一任务的多个 Worker 并发调用 `task_browser(open)` 访问同一登录地址时，共享浏览器环境会为每个 Worker 各建一个标签页，且 `request_login` 只在本环境内互斥，其他 Worker 通过 `new_environment` 还能再建环境并各自挂起登录请求，任务级「待接管」无法对应到单个标签页。现在同一任务同时只允许一个待人工接管的登录请求：已有挂起请求时，其他 Worker 的 `request_login` 直接返回 `waiting_for_user` 并指向该环境/标签页；同源地址的 `new_environment` 也会返回 `waiting_for_user` 而非新建替代环境。另修复点击「接管标签页」后任务标签仍显示「待接管」：徽标改为统计「待接管且未被用户接管（`loginRequested && !human`）」的标签页。
 - **修复交还标签页后仍提示「待接管」并可能产生多个并发的登录请求**：`request_login` 的等待标记只落在 Worker 请求的那个标签页；用户在共享环境的另一个标签页登录并点「交还标签页」（或「交给 Agent」）时，原逻辑只清除当前标签页的标记，任务级「浏览器与设备」标签仍因请求标签页的标记显示「待接管」，同时环境锁 `authLocked` 被提前释放，使其他 Worker 也能在同一环境发起第二个 `request_login`。现在任意标签页交还/交给 Agent 都会结束整个共享环境挂起的登录请求（清除全部标签页的待接管标记与 `authLocked`），把等待中的 Worker 改绑到用户实际交还的标签页并让 `request_login` 返回 `returned` 与该标签页 ID；关闭正在等待的标签页或请求超时/取消时也会释放 `authLocked`。
 - **人工接管等待时长可配置**：`task_browser(request_login)` 原本固定只等 90 秒，用户常常来不及在浏览器面板完成登录或验证码就被判定超时（`timed_out`）。现在等待时长默认 300 秒，可在「系统配置 → 任务执行 → 人工接管等待时长」调整（30–1800 秒），保存后下一次 `request_login` 立即生效；工具说明同步更新。
 - **修复报告核心缺口已派单却无法被 Worker 关闭**：报告作业 `needs_evidence` 产生的缺口事实（`report_gap`）由规划者通过 `add_intent.recheck` 引用并派发新意图（如 #572 回答缺口 #550）时，未同时写入 `follow_up_ids`，缺口保持 `pending` 且没有负责人，Worker 取得新证据后调用 `resolve_follow_up` 会被“只能回答当前意图接手或产生的问题”拒绝，缺口与报告永久卡住。

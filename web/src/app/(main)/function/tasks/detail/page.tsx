@@ -320,7 +320,7 @@ function TaskDetailInner() {
   const executing = task?.status === "running" && !paused && !task.queued && !stopping;
   const browsers = useTaskBrowserSessions(id, !!id);
   const browserCount = browsers.sessions.length;
-  const loginRequested = browserCount > 0 && browsers.sessions.some((session) => session.loginRequested);
+  const loginRequested = browserCount > 0 && browsers.sessions.some((session) => session.tabs.some((tab) => tab.loginRequested && !tab.human));
 
   React.useEffect(() => {
     api
