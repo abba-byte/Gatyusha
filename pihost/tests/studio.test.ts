@@ -57,7 +57,12 @@ test('task scene is a read-only projection of owned sessions, durable evidence a
    const offConsult=observeStudioSession(()=>({taskId:aid,worker:employee,kind:'mainagent',businessId:'task-'+aid+'-'+employee+'-main',sessionId:employee+'-consult',streaming:true,startedAt:new Date().toISOString()}));
    try{assert.equal((await new StudioService(pool).read(aid))!.actors.find(a=>a.source_worker===employee)!.state,'working','暂停任务中的岗位咨询应显示真实回复状态');}finally{offConsult();}
   }
-  await pool.query("UPDATE tasks SET paused=false,status='done' WHERE id=$1",[aid]);
+  await pool.query("UPDATE tasks SET paused=false WHERE id=$1",[aid]);
+  await pool.query("INSERT INTO task_planning_roles(task_id,role,state,last_error) VALUES($1,'business_logic','degraded','Error: 专项规划本轮时间已用完') ON CONFLICT(task_id,role) DO UPDATE SET state='degraded',last_error=EXCLUDED.last_error",[aid]);
+  const degraded=(await new StudioService(pool).read(aid))!.actors.find(a=>a.source_worker==='business_logic')!;
+  assert.equal(degraded.state,'stopped','降级的专项岗位不能显示为待命');
+  assert.match(degraded.current_work,/^执行异常：专项规划本轮时间已用完$/);
+  await pool.query("UPDATE tasks SET status='done' WHERE id=$1",[aid]);
   assert.ok((await new StudioService(pool).read(aid))!.actors.every(a=>a.state==='done'));
   assert.equal((await new StudioService(pool).read(bid))!.stats.working,1);
   assert.equal(await new StudioService(pool).read(99999999),null);

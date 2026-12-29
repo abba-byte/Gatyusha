@@ -6,6 +6,12 @@
   - 建模会话结束但尚未提交 api_model_done 时，宿主追加一次有界收尾提醒，要求立即通过工具接口调用 api_model_done；检测到 DSML 标记、tool_use 标签或裸 JSON 参数等文本化工具调用时在提醒中明确指出该调用未执行，并记录 modeling_tool_call_text 事件。
   - 工作台成员列表中，业务建模子任务失败或超时的角色不再显示为「待命」，改为「已停止」并展示「执行异常/执行超时」及具体原因。
 
+- **专项规划岗位降级状态在工作台可见**：业务逻辑研究员 / 反向探索规划师本轮未在时限内提交 `record_strategy_review(phase=final)` 时会被记为 `degraded`，此前工作台仍显示为正常待命或「处理当前任务」，隐藏了「专项规划本轮时间已用完」等异常。现在降级岗位显示为「已停止」并展示「执行异常：具体原因」，且不会被最近活动摘要覆盖。
+- **修复专项规划收尾提醒过晚导致轮次频繁超时降级**：收尾 steer 原本在 `round_seconds` 到期时才发出，仅留 25 秒宽限，短于一次正常模型调用（30–80 秒），模型来不及调用 `record_strategy_review(phase=final)` 就被中止；任务 1 已累计出现 11 次降级（反向探索规划师 6 次超时、业务逻辑研究员 3 次超时等）。现在收尾提醒提前到轮次剩余约 35%（最多提前 100 秒）发出，硬超时仍为 `round_seconds + strategicWrapupGraceMs`，同时把宽限从 25 秒提高到 120 秒，给长上下文模型调用（实测单次可达 148 秒）留出真正提交 final 的时间。
+- **Worker 收尾提醒同样识别文本化工具调用**：Worker 会话结束但未提交 `finish_intent` 时，收尾提醒会检测上一条回复中的 DSML 标记、tool_use 标签或裸 JSON 参数，记录 `worker_tool_call_text` 事件，并明确告知该调用未执行、必须真正调用 `finish_intent`。
+- **保留 LLM 调用失败原因**：录制关闭时 `llm_usage` 仍恒记但原本不保存 error 文本；现在把失败原因写入 `performance.error`（最多 600 字符），`llm_records` 关闭时也能从用量行定位角色执行异常。
+- **测试**：`studio.test.ts` 增加降级专项岗位显示断言；`llm-records.test.ts` 增加失败调用 `performance.error` 断言。
+
 ## 2026.12.24 — 2026-12-29
 
 - **修复业务建模增量提交带 `openapi` 元数据时覆盖已有草稿**：`api_model_submit` 同时传入 `openapi`（例如只更新 `info.version`）与新增 `paths` 时，服务把 `openapi` 当作完整基础文档替换现有草稿，导致此前提交的 `paths`、`components`、`servers` 等全部丢失；真实建模任务 #4 第二次提交后，首批 3 条 getuid 接口被覆盖为仅剩 `/admin/passport/login/` 1 条，但 summary 仍声称 4 路径 / 5 操作。

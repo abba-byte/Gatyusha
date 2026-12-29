@@ -36,6 +36,8 @@ export class StudioService {
   if(!task||task.kind==='modeling'){await db.query('COMMIT');return null;}
   // Only directly attached modeling runs are included, never related/inherited test tasks.
   const children=(await db.query("SELECT DISTINCT t.id,t.status,t.paused,t.stopped_reason FROM task_business_models m JOIN tasks t ON t.id=m.modeling_task_id WHERE m.task_id=$1 AND t.deleted_at IS NULL ORDER BY t.id",[taskId])).rows;
+  const specialists=new Map((await db.query("SELECT role,state,last_error FROM task_planning_roles WHERE task_id=$1",[taskId])).rows.map(r=>[String(r.role),r]));
+  const specialistDegraded=(worker:string)=>specialists.get(worker)?.state==='degraded';
   const owners=[taskId,...children.map(r=>Number(r.id))];
   const ownerStates=new Map(children.map(r=>[Number(r.id),r]));
   const latest=await db.query("SELECT DISTINCT ON(a.exploration_id,a.worker) a.id,a.node_id,a.worker,a.kind,a.tool,a.is_error,left(a.summary,220) summary,a.created_at,t.id owner FROM activity a JOIN tasks t ON t.exploration_id=a.exploration_id WHERE t.id=ANY($1::bigint[]) AND a.worker IS NOT NULL AND a.worker<>'' AND a.worker NOT IN('system','user','human','fingerprint-bootstrap') AND a.kind NOT IN('thinking','usage') ORDER BY a.exploration_id,a.worker,a.id DESC LIMIT 160",[owners]);
@@ -54,13 +56,19 @@ export class StudioService {
    const a:Row={id,owner_task_id:owner,source_worker:worker,kind,role:r,name,state:ended?(task.status==='done'?'done':'stopped'):ownerFailed?'stopped':paused||ownerState?.paused?'paused':'idle',current_work:ended?'本轮工作已结束':ownerFailed?(ownerState.status==='timeout'?'执行超时：':'执行异常：')+clean(ownerState.stopped_reason,140):'等待工作',intent_id:null,last_activity_at:null,live:false,sessions:[],activity:[],capability:'',preferred_seat:worker==='mainagent'?0:worker==='planner'?1:slot?Number(slot)+1:null,phase:null};
    actors.set(id,a);return a;
   };
-  for(const employee of (await db.query("SELECT key FROM agents WHERE key IN('business_logic','counter_planner') AND enabled ORDER BY key")).rows){const actor=add(taskId,employee.key,'planner');actor.current_work=ended?'本轮工作已结束':paused?'任务已暂停':employee.key==='business_logic'?'等待业务模型与证据':'等待独立研判线索';}
+  for(const employee of (await db.query("SELECT key FROM agents WHERE key IN('business_logic','counter_planner') AND enabled ORDER BY key")).rows){
+   const actor=add(taskId,employee.key,'planner'),st=specialists.get(String(employee.key));
+   if(st?.state==='degraded'&&!ended&&!paused){
+    actor.state='stopped';
+    actor.current_work='执行异常：'+clean(String(st.last_error||'本轮研判未提交完整结论').replace(/^Error:\s*/,''),140);
+   }else actor.current_work=ended?'本轮工作已结束':paused?'任务已暂停':employee.key==='business_logic'?'等待业务模型与证据':'等待独立研判线索';
+  }
   for(const row of latest.rows){
    const a=add(Number(row.owner),row.worker,'',row.node_id?Number(row.node_id):undefined),node=nodeMap.get(Number(row.node_id));
    if(a.last_activity_at&&new Date(a.last_activity_at)>=new Date(row.created_at))continue;
    a.last_activity_at=row.created_at;a.last_summary=clean(row.summary);a.last_tool=row.tool||'';
    a.intent_id=node?String(node.id):null;
-   const failedOwner=ownerStates.get(Number(row.owner));if(!failedOwner||!['failed','timeout'].includes(String(failedOwner.status)))a.current_work=node?clean(node.title):row.is_error?'上轮执行已结束':a.last_summary||a.current_work;
+   const failedOwner=ownerStates.get(Number(row.owner));if((!failedOwner||!['failed','timeout'].includes(String(failedOwner.status)))&&!specialistDegraded(String(row.worker)))a.current_work=node?clean(node.title):row.is_error?'上轮执行已结束':a.last_summary||a.current_work;
    if(ownerStates.get(Number(row.owner))?.paused&&!ended)a.state='paused';
    a.capability=capability(a.current_work);
   }
@@ -71,9 +79,9 @@ export class StudioService {
    const a=add(item.taskId,item.worker,item.kind,item.nodeId);
    a.kind=item.kind;a.role=role(item.worker,item.kind);a.live=true;
    a.sessions.push({session_id:item.sessionId,business_id:item.businessId,conversation_id:item.conversationId??null,intent_id:item.nodeId?String(item.nodeId):null,streaming:item.streaming});
-   const node=nodeMap.get(item.nodeId??0);
-   if(node){a.intent_id=String(node.id);a.current_work=clean(node.title);a.capability=capability(a.current_work);}
-   if((!ended&&!paused&&!task.queued&&!ownerStates.get(item.taskId)?.paused)||(item.worker==='mainagent'||item.kind==='mainagent'&&['business_logic','counter_planner'].includes(item.worker))){
+   const node=nodeMap.get(item.nodeId??0),keepDegraded=specialistDegraded(item.worker)&&!item.streaming;
+   if(node&&!keepDegraded){a.intent_id=String(node.id);a.current_work=clean(node.title);a.capability=capability(a.current_work);}
+   if(!keepDegraded&&((!ended&&!paused&&!task.queued&&!ownerStates.get(item.taskId)?.paused)||(item.worker==='mainagent'||item.kind==='mainagent'&&['business_logic','counter_planner'].includes(item.worker)))){
     a.state=item.streaming?'working':'waiting';
     if(!node){
      const phase=item.worker==='planner'

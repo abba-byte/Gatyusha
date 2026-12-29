@@ -885,22 +885,26 @@ export class TaskEngine {
   private async strategicRound(run:RunContext,task:TaskSnapshot,round:StrategyRound){
     let h:HostedSession|undefined,error='';const generation=run.generation;
     const ctl=new AbortController();const signal=AbortSignal.any([run.abort.signal,run.execution.signal,ctl.signal]);
-    let grace:NodeJS.Timeout|undefined;
     const finalSaved=async()=>{try{return !!(await this.pool.query("SELECT 1 FROM strategy_reviews WHERE task_id=$1 AND role=$2 AND round_token=$3 AND phase='final'",[run.taskId,round.role,round.token])).rowCount;}catch{return false;}};
-    // A saved final review completes the round; end the session promptly
-    // instead of letting the deadline timer abort it into a degraded state.
-    let reviewWatch:NodeJS.Timeout|undefined;
-    const stopTimers=()=>{clearTimeout(timer);if(grace)clearTimeout(grace);if(reviewWatch)clearInterval(reviewWatch);};
+    // The wrap-up steer must arrive with enough room for a slow model call to
+    // actually save record_strategy_review(phase=final). Sending it at the
+    // deadline left only the 25s grace, shorter than one normal call, so
+    // rounds kept getting aborted into the degraded state.
+    let wrapTimer:NodeJS.Timeout|undefined,reviewWatch:NodeJS.Timeout|undefined;
+    const stopTimers=()=>{clearTimeout(timer);if(wrapTimer)clearTimeout(wrapTimer);if(reviewWatch)clearInterval(reviewWatch);};
+    wrapTimer=setTimeout(()=>{void (async()=>{
+      if(ctl.signal.aborted||await finalSaved())return;
+      const wrap='【收尾要求】本轮时间即将用尽，请立即调用 record_strategy_review(phase=final) 保存当前结论、证据判断和回访条件，不要继续派发新方向或调用其他工具。';
+      if(h)void h.session.steer(wrap).catch(e=>console.warn('[strategy] wrapup steer deferred',String(e)));
+    })();},Math.max(1000,round.seconds*1000-Math.min(100000,Math.round(round.seconds*1000*0.35))));
     const timer=setTimeout(()=>{void (async()=>{
       if(ctl.signal.aborted)return;
       if(await finalSaved()){if(!ctl.signal.aborted)ctl.abort(new Error('STRATEGIC_ROUND_REVIEWED'));return;}
-      const wrap='【收尾要求】本轮时间即将用尽，请立即调用 record_strategy_review(phase=final) 保存当前结论、证据判断和回访条件，不要继续派发新方向或调用其他工具。';
-      if(h)void h.session.steer(wrap).catch(e=>console.warn('[strategy] wrapup steer deferred',String(e)));
-      grace=setTimeout(()=>ctl.abort(new Error('专项规划本轮时间已用完')),strategicWrapupGraceMs);
-    })();},round.seconds*1000);
+      ctl.abort(new Error('专项规划本轮时间已用完'));
+    })();},round.seconds*1000+strategicWrapupGraceMs);
     reviewWatch=setInterval(()=>{void (async()=>{
       if(ctl.signal.aborted)return;
-      if(await finalSaved()&&!ctl.signal.aborted){clearTimeout(timer);if(grace)clearTimeout(grace);if(reviewWatch)clearInterval(reviewWatch);ctl.abort(new Error('STRATEGIC_ROUND_REVIEWED'));}
+      if(await finalSaved()&&!ctl.signal.aborted){stopTimers();ctl.abort(new Error('STRATEGIC_ROUND_REVIEWED'));}
     })();},2000);
     try{
       const spec=await this.deps.agents.resolveSessionSpec(round.role,{Goal:String(task.goal??''),DataDir:this.config.dataDir});
@@ -1377,7 +1381,11 @@ export class TaskEngine {
     try{
       // steer() only queues for a live run; after the turn has ended the worker
       // needs a new prompt to actually respond.
-      await h.session.prompt('【收尾要求】本轮已结束但当前意图仍没有结构化结果，规划者无从接手。请立即调用 finish_intent 提交：已完成用 complete（需 acceptance 与当前 attempt 证据），仍有下一步用 partial 并写明 next_step，条件不足用 blocked 并写明 blockers。不要再发起新的探测或工具调用。');
+      const last=(h.session.messages as {role:string;content?:{type:string;text?:string}[]}[]).filter(m=>m.role==='assistant').at(-1);
+      const text=(last?.content??[]).filter(block=>block?.type==='text').map(block=>block.text??'').join('\n');
+      const malformed=malformedToolCallText(text);
+      if(malformed)await this.emit(run.taskId,'worker_tool_call_text',{kind:malformed,intentId,excerpt:text.slice(0,400)}).catch(()=>{});
+      await h.session.prompt('【收尾要求】本轮已结束但当前意图仍没有结构化结果，规划者无从接手。请立即调用 finish_intent 提交：已完成用 complete（需 acceptance 与当前 attempt 证据），仍有下一步用 partial 并写明 next_step，条件不足用 blocked 并写明 blockers。不要再发起新的探测或工具调用。'+(malformed?'\n系统检测：上一条回复中的工具调用写成了普通文本（'+malformed+'），并未执行；这次必须真正调用 finish_intent 工具，不要再次只输出文本或工具调用标记。':''));
       await h.flushEvents();
       if(h.modelFailure){console.warn('[worker] finish_intent nudge failed',h.modelFailure);return undefined;}
       // The nudge may register observations but still forget the handoff.

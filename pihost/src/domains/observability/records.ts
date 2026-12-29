@@ -15,10 +15,13 @@ export class LlmRecords {
  /** F07 写路径（对照 llmrec.record/recordUsage）：usage 恒记（空模型且全零跳过）；bodies 受 recordingEnabled 门控。 */
  async recordCall(e:LlmCallEntry,recordingEnabled:boolean,businessKind='chat'):Promise<void>{
   const empty=!e.model&&e.input===0&&e.output===0&&e.cacheRead===0&&e.cacheWrite===0;
+  // Recording may be disabled, which skips llm_records; keep the failure reason
+  // visible on the usage row so execution anomalies stay diagnosable.
+  const perf=e.performance?(e.error?{...e.performance,error:e.error.slice(0,600)}:e.performance):(e.error?{error:e.error.slice(0,600)}:null);
   if(!empty)await this.pool.query(
    `INSERT INTO llm_usage (model,profile_id,business_kind,business_id,input_tokens,output_tokens,cache_read,cache_write,task_id,exploration_id,worker,profile_name,latency_ms,status,performance)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),$10,NULLIF($11,''),NULLIF($12,''),$13,$14,$15)`,
-   [e.model,e.profileId,businessKind,e.sessionId,e.input,e.output,e.cacheRead,e.cacheWrite,e.taskId,e.explorationId,e.worker,e.profileName,e.latencyMs,e.status,e.performance?JSON.stringify(e.performance):null]);
+   [e.model,e.profileId,businessKind,e.sessionId,e.input,e.output,e.cacheRead,e.cacheWrite,e.taskId,e.explorationId,e.worker,e.profileName,e.latencyMs,e.status,perf?JSON.stringify(perf):null]);
   if(!recordingEnabled)return;
   const requestBody=e.requestBody??normalizedRequestBody(e.rawRequest);
   const responseBody=JSON.stringify({text:e.text,stop_reason:e.stopReason,usage:{input_tokens:e.input,output_tokens:e.output,cache_read_tokens:e.cacheRead,cache_write_tokens:e.cacheWrite},...(e.thinking?{thinking:e.thinking}:{})});

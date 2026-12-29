@@ -14,9 +14,10 @@ export interface StrategicSettings {
   counter_weight: number;
   revisit_seconds: number;
 }
-/** Time reserved after the round deadline for the model to save its final
- * review before the session is aborted. */
-export const strategicWrapupGraceMs = 25_000;
+/** Time reserved after the round deadline for a slow model call to finish and
+ * save its final review before the session is aborted. One response after a
+ * long-context prompt can take up to ~150s, so 25s aborted wrap-ups mid-call. */
+export const strategicWrapupGraceMs = 120_000;
 export const strategicDefaults: StrategicSettings = {
   enabled: true,
   max_rounds: 24,

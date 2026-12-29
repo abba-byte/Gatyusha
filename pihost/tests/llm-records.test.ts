@@ -88,6 +88,9 @@ test('F07 写路径：SDK 重试的多 attempt 按原格式拼接（HTTP 500 头
  assert.match(bad.raw_response,/mock failure/,'失败往返保留原始错误 body');
  const errRow=(await pool.query(`SELECT error FROM llm_records WHERE session_id LIKE 'task-${t}%' AND status='error' ORDER BY id DESC LIMIT 1`)).rows[0];
  assert.match(errRow.error??'',/HTTP 500/,'error 携带 HTTP 状态码（原 Attempts 诊断能力）');
+ const usageErr=(await pool.query(`SELECT performance FROM llm_usage WHERE task_id=$1 AND status='error' ORDER BY id DESC LIMIT 1`,[String(t)])).rows[0];
+ assert.ok(usageErr,'失败调用仍记录 error 用量行');
+ assert.match(usageErr.performance?.error??'',/HTTP 500/,'录制关闭时也能从 usage.performance.error 读到失败原因');
  assert.ok(all.some(r=>r.status==='ok'&&/message_start/.test(r.raw_response??'')),'重试成功往返保留（SSE 原字节）');
 });
 test('F07 写路径：流中断——abort 后 usage/bodies 仍落（原 finish(err) 语义）',async()=>{
