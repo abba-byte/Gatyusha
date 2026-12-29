@@ -127,7 +127,7 @@ export function registerBusinessTools(deps: BusinessToolDeps): void {
         const input={...item,type:item.type.trim(),source:'agent',task_id:ctx.taskId??null,owner_node_id:ctx.intentId};
         // Original endpoint tool accepts its optional enrichment service_ip;
         // its plain ip field is a gate candidate but is not persisted there.
-        const r=await deps.assets.upsertSource(input,{viaAgent:true,endpointTool:true});
+        const r=await deps.assets.upsertSource(input,{viaAgent:true});
         if(r.ok){
           results.push({index,id:Number(r.asset!.id),type:input.type});
           if(deps.fingerprints&&ctx.taskId&&input.url)await deps.fingerprints.assetRegistered(ctx.taskId,Number(r.asset!.id),input.url).catch(e=>console.warn('[fingerprints] asset:',String(e)));

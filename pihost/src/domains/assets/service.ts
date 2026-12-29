@@ -9,7 +9,7 @@ import { isIP } from "node:net";
 import {assetRuleMatches as ruleMatches,assetRuleReason} from "./asset-match.ts";
 import type { Pool } from "pg";
 import { appendEvent } from "../../events/ledger.ts";
-import { SourceAssetWrites, type SourceAssetInput } from './source-writes.ts';
+import { SourceAssetWrites, type SourceAssetInput, type HostResolver } from './source-writes.ts';
 
 export interface AssetInput {
   type: string;
@@ -39,6 +39,7 @@ export class AssetsService {
   constructor(
     private readonly pool: Pool,
     private readonly dlqPath: string,
+    private readonly hostResolver?: HostResolver,
   ) {}
 
   // ── F18 闸门 ──
@@ -136,7 +137,7 @@ export class AssetsService {
     // The original endpoint tool gates plain ip, but only service_ip enriches
     // its write. Do not discard ip until after the gate has evaluated it.
     const writeInput=opts.endpointTool&&input.type==='endpoint'?{...input,ip:undefined}:input;
-    try{const result=await new SourceAssetWrites(this.pool).upsert(writeInput);return {ok:true,status:200,...result};}
+    try{const result=await new SourceAssetWrites(this.pool,this.hostResolver).upsert(writeInput);return {ok:true,status:200,...result};}
     catch(error){return {ok:false,status:400,error:error instanceof Error?error.message:String(error)};}
   }
   /** 幂等 Upsert：per-type 键列去重；agent 来源走闸门 */

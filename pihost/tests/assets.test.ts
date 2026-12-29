@@ -122,6 +122,27 @@ test("子域名按域名唯一：补充 DNS 记录不产生重复行", async () 
   assert.equal(after.rows[0].record_type, "CNAME");
 });
 
+test("service/endpoint 未填 ip 时自动解析域名并派生 ip 资产", async () => {
+  const resolver = async (host: string) => (host === "auto.example.test" ? "203.0.113.10" : null);
+  const auto = new AssetsService(pool, path.join(TMP, "dlq.jsonl"), resolver);
+  const svc = await auto.upsertSource({ type: "service", url: "https://auto.example.test/", task_id: 1, source: "agent" });
+  assert.equal(svc.ok, true);
+  assert.equal(svc.asset?.ip, "203.0.113.10");
+  const ep = await auto.upsertSource({ type: "endpoint", url: "https://auto.example.test/api/list", method: "GET", task_id: 1, source: "agent" });
+  assert.equal(ep.ok, true);
+  assert.equal(ep.asset?.ip, "203.0.113.10", "endpoint 继承解析出的 IP");
+  const ips = await pool.query("SELECT * FROM assets WHERE type='ip' AND ip='203.0.113.10'");
+  assert.equal(ips.rowCount, 1, "自动派生一条 ip 资产");
+  assert.ok((ips.rows[0].bound_domains ?? []).includes("auto.example.test"));
+  const link = await pool.query("SELECT 1 FROM task_assets WHERE task_id=1 AND asset_id=$1", [ips.rows[0].id]);
+  assert.equal(link.rowCount, 1, "ip 资产关联到任务");
+  const noDns = await auto.upsertSource({ type: "service", url: "https://unknown.example.test/", task_id: 1, source: "agent" });
+  assert.equal(noDns.ok, true, "解析失败不阻塞入库");
+  assert.equal(noDns.asset?.ip ?? null, null);
+  const explicit = await auto.upsertSource({ type: "endpoint", url: "https://auto.example.test/api/detail", method: "GET", ip: "198.51.100.7", task_id: 1, source: "agent" });
+  assert.equal(explicit.asset?.ip, "198.51.100.7", "显式 ip 优先于解析结果");
+});
+
 after(async()=>{
  server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));
  await pool.end();await admin.query('DROP SCHEMA '+schema+' CASCADE');await admin.end();await rm(TMP,{recursive:true,force:true});

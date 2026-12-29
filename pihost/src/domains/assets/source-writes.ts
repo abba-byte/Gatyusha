@@ -1,6 +1,7 @@
 /** Eight typed upsert SQL variants with asset normalization and derived writes. */
 import type {Pool,PoolClient} from 'pg';
 import {isIP} from 'node:net';
+import {lookup} from 'node:dns/promises';
 import {getDomain} from 'tldts';
 import statements from './asset-upsert-sql.json' with {type:'json'};
 import {canonicalHost,normalizeHostname} from './host-aliases.ts';
@@ -42,9 +43,38 @@ export function canonicalAssetURL(raw:string):string{
 const canonicalIp=(value:string)=>value&&isIP(value)?canonicalHost(value):value;
 function requireValue(value:unknown,error:string){if(value===undefined||value===null||value==='')throw new Error(error);}
 
+export type HostResolver=(host:string)=>Promise<string|null>;
+const DNS_TTL_MS=10*60_000,DNS_FAIL_TTL_MS=60_000,DNS_TIMEOUT_MS=1500;
+const hostIPCache=new Map<string,{ip:string|null;exp:number}>();
+const defaultHostResolver:HostResolver=async(host)=>{try{return (await lookup(host,{family:4})).address||null;}catch{return null;}};
+/** Resolve a hostname to one IPv4 address so service/endpoint rows can derive
+ * an ip asset; failures and loopback names are skipped without blocking writes. */
+export async function resolveAssetHostIP(host:string,resolver:HostResolver=defaultHostResolver):Promise<string|null>{
+  const h=host.trim().toLowerCase().replace(/\.$/,'');
+  if(!h||isIP(h)||h==='localhost'||h.endsWith('.localhost')||h.endsWith('.local'))return null;
+  const now=Date.now(),hit=hostIPCache.get(h);
+  if(hit&&hit.exp>now)return hit.ip;
+  let timer:ReturnType<typeof setTimeout>|undefined,ip:string|null=null;
+  try{
+    ip=await Promise.race([resolver(h),new Promise<null>(r=>{timer=setTimeout(()=>r(null),DNS_TIMEOUT_MS);timer.unref?.();})]);
+    if(!ip||!isIP(ip))ip=null;
+  }catch{ip=null;}
+  finally{if(timer)clearTimeout(timer);}
+  if(hostIPCache.size>5000)hostIPCache.clear();
+  hostIPCache.set(h,{ip,exp:Date.now()+(ip?DNS_TTL_MS:DNS_FAIL_TTL_MS)});
+  return ip;
+}
 export class SourceAssetWrites {
-  constructor(private readonly pool:Pool){}
+  constructor(private readonly pool:Pool,private readonly hostResolver:HostResolver=defaultHostResolver){}
+  private async withResolvedIP(input:SourceAssetInput):Promise<SourceAssetInput>{
+    if((input.type!=='service'&&input.type!=='endpoint')||input.ip||input.service_ip)return input;
+    const host=input.url?parseURL(canonicalAssetURL(input.url)).domain:domainKey(input.domain??'');
+    if(!host)return input;
+    const ip=await resolveAssetHostIP(host,this.hostResolver);
+    return ip?{...input,ip}:input;
+  }
   async upsert(input:SourceAssetInput):Promise<{asset:Record<string,unknown>;insertedNew:boolean}>{
+    input=await this.withResolvedIP(input);
     const tx=await this.pool.connect();
     try{await tx.query('BEGIN');await tx.query('SELECT pg_advisory_xact_lock($1)',[7337741003]);
       const result=await this.write(tx,input);

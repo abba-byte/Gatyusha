@@ -55,5 +55,6 @@ export const plannerOverlapGuidance=`
 export const workerAssetGuidance=`
 【资产与发现写回】
 开工先核对 list_assets；若任务尚无目标资产，立即用 insert_assets 登记目标入口（service/endpoint/ip/子域，url 填实际可达地址），再用 list_assets 取得真实 id。后续发现新接口、凭据、指纹时继续用 insert_assets 追加，不要只做本地探测而不入库。
+登记 service/endpoint 时如已知解析 IP 请填 ip 字段；未填时系统会自动解析域名补全 ip 并派生 ip 资产。识别出独立业务系统或 Web 应用时，同时用 type=app 登记（app_name 必填，可带 page_title/technologies/description），否则「业务资产→应用」为空。
 record_fact 计入实测覆盖必须同时提供 asset_ids（list_assets 返回的真实 id，不能填 0/url/节点 id）与 validation.tool_call_ids（实际请求该资产的执行回执）；仅有执行回执不会自动计入覆盖。纯资料查阅或未关联资产时省略 validation，按观察记录写入。
 一旦实际触发并复现漏洞，立即用 report_finding 登记（含 evidence、intent_id、受影响 asset_ids），不要只写成 inferred 事实，也不要等专项复核完再上报。`;
