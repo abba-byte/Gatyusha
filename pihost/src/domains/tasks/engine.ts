@@ -193,7 +193,7 @@ export class TaskEngine {
     this.efficiency=new EfficiencySupervisor(pool,config.efficiency);
     this.handoffs=new WorkerHandoffs(pool,config.dataDir,deps.fingerprints,deps.pocs);this.handoffs.register();
     if(deps.pocs){registerPocTools(deps.pocs);deps.pocs.bindNotify(id=>this.notifyPocs(id));}
-    this.modeling=new ModelingService(pool,{timeoutSeconds:config.modeling?.timeoutSeconds});
+    this.modeling=new ModelingService(pool,{timeoutSeconds:config.modeling?.timeoutSeconds,autoRetryMax:config.modeling?.autoRetryMax});
     this.modeling.bind(id=>{void this.launch(id).catch(e=>console.error('[modeling] launch',e));},id=>{void this.wakeModelConsumer(id);});
     registerModelingTools(this.modeling);
     this.proxies=new ReverseProxies(pool,config.dataDir);
@@ -609,6 +609,7 @@ export class TaskEngine {
     const rows = await this.pool.query("SELECT id FROM tasks WHERE status='running' AND paused=FALSE AND queued=FALSE AND deleted_at IS NULL AND archived=FALSE AND queue_mode<>'pentest_chat' ORDER BY id");
     for (const row of rows.rows) await this.launch(Number(row.id));
     await this.pumpQueue();
+    try{await this.modeling.retryFailed();}catch(error){console.warn('[modeling] retry failed recovery',String(error));}
     // 对照 restoreTaskRuntimes/startDeadlineCoordinator：非活跃（含暂停/排队）未终态任务
     // 重启后也有到点收尾——独立于 planner/worker 循环的每任务绝对时钟。
     await this.startDeadlineCoordinators();

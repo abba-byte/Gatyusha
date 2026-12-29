@@ -97,6 +97,7 @@ async function setup(
 		listen: { host: "127.0.0.1", port: 0 },
 		database: { dsn },
 		dataDir: dir,
+		modeling: { autoRetryMax: 0 },
 		pi: {
 			agentDir: path.join(dir, "agent"),
 			modelsPath: path.join(dir, "models.json"),

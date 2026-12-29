@@ -38,7 +38,7 @@ const pool=new Pool({connectionString:dsn});
 await runMigrations(pool);
 const tmp=await mkdtemp(path.join(tmpdir(),'gatyusha-modeling-'));
 const dlq=path.join(tmp,'events.jsonl');
-const config:PihostConfig={listen:{host:'127.0.0.1',port:0},database:{dsn},dataDir:tmp,pi:{modelsPath:path.join(tmp,'models.json'),agentDir:path.join(tmp,'agent'),provider:'fixture',modelId:'mock-1'}};
+const config:PihostConfig={listen:{host:'127.0.0.1',port:0},database:{dsn},dataDir:tmp,modeling:{autoRetryMax:0},pi:{modelsPath:path.join(tmp,'models.json'),agentDir:path.join(tmp,'agent'),provider:'fixture',modelId:'mock-1'}};
 await mkdir(config.pi.agentDir,{recursive:true});await writeFile(config.pi.modelsPath,JSON.stringify({providers:{}}));
 const service=new ModelingService(pool);
 const tasks=new TaskService(pool,dlq,()=>{});
@@ -430,4 +430,33 @@ test('real HTTP gate execution errors are retried as transport failures rather t
     const calls=(await pool.query("SELECT execution_ms,is_error FROM tool_calls WHERE business_id=$1 AND tool_key='http_request'",[`task-${job.task_id}-modeling`])).rows;assert.equal(calls.length,2);assert.ok(calls.every(c=>c.is_error&&c.execution_ms!==null));
     assert.equal((await pool.query('SELECT 1 FROM llm_usage WHERE task_id=$1',[String(job.task_id)])).rowCount,0);
   }finally{await engine.shutdown();}
+});
+
+
+test('failed modeling auto-retries with its preserved draft and stops after the bounded attempts',async()=>{
+  const rs=new ModelingService(pool,{autoRetryMax:2});
+  const original=await rs.request({target:'https://auto-retry.test',queued:true});await running(original.task_id);
+  await rs.submit(original.task_id,{paths:{'/auto-retry':{get:operation}}});
+  await rs.fail(original.task_id,'failed','Error: terminated: Body Timeout Error (UND_ERR_BODY_TIMEOUT)');
+  const first=(await pool.query('SELECT r.task_id,r.retry_of,r.auto_retry_attempt,t.status FROM business_model_runs r JOIN tasks t ON t.id=r.task_id WHERE r.retry_of=$1 ORDER BY r.task_id',[original.task_id])).rows[0];
+  assert.ok(first);assert.equal(Number(first.retry_of),original.task_id);assert.equal(Number(first.auto_retry_attempt),1);assert.equal(first.status,'created');
+  assert.ok((await rs.get(Number(first.task_id))).document.paths['/auto-retry']);
+  assert.ok((await pool.query("SELECT 1 FROM business_events WHERE business_kind='modeling' AND business_id=$1 AND event_type='modeling_retry_scheduled'",[String(original.task_id)])).rowCount);
+  await running(Number(first.task_id));await rs.fail(Number(first.task_id),'failed','Error: terminated: read ECONNRESET');
+  const second=(await pool.query('SELECT r.task_id,r.auto_retry_attempt FROM business_model_runs r WHERE r.retry_of=$1 ORDER BY r.task_id',[Number(first.task_id)])).rows[0];
+  assert.ok(second);assert.equal(Number(second.auto_retry_attempt),2);
+  await running(Number(second.task_id));await rs.fail(Number(second.task_id),'failed','Error: terminated: read ETIMEDOUT');
+  assert.equal((await pool.query('SELECT 1 FROM business_model_runs WHERE retry_of=$1',[Number(second.task_id)])).rowCount,0);
+  assert.ok((await pool.query("SELECT 1 FROM business_events WHERE business_kind='modeling' AND business_id=$1 AND event_type='modeling_retry_exhausted'",[String(second.task_id)])).rowCount);
+});
+
+test('startup recovery retries a failed modeling run still needed by an active parent task',async()=>{
+  const p=await parent('recover failed modeling');await running(p);
+  const rs=new ModelingService(pool,{autoRetryMax:2});
+  const original=await rs.request({target:'https://recover-auto-retry.test',task_id:p,trigger:'initial',queued:true});
+  await pool.query("UPDATE tasks SET status='failed',queued=FALSE,completed_at=now(),stopped_reason='Error: terminated: read ECONNRESET' WHERE id=$1 AND kind='modeling'",[original.task_id]);
+  await rs.retryFailed();
+  const retry=(await pool.query("SELECT r.task_id,r.auto_retry_attempt,r.retry_of FROM task_business_models m JOIN business_model_runs r ON r.task_id=m.modeling_task_id WHERE m.task_id=$1 AND m.system_id=$2",[p,original.system_id])).rows[0];
+  assert.ok(retry);assert.notEqual(Number(retry.task_id),original.task_id);assert.equal(Number(retry.retry_of),original.task_id);assert.equal(Number(retry.auto_retry_attempt),1);
+  assert.ok((await pool.query("SELECT 1 FROM business_events WHERE business_kind='modeling' AND business_id=$1 AND event_type='modeling_retry_scheduled' AND payload->>'recovered'='true'",[String(original.task_id)])).rowCount);
 });

@@ -19,7 +19,7 @@ export interface PihostConfig {
   storage?:Partial<StoragePolicy>;
   efficiency?:Partial<EfficiencyOptions>;
   /** 业务建模运行参数；timeoutSeconds 决定新建建模任务的墙钟上限（默认 1800 秒）。 */
-  modeling?: { timeoutSeconds?: number };
+  modeling?: { timeoutSeconds?: number; autoRetryMax?: number };
   /** 目标代码索引与静态审计（白盒产品）接入参数 */
   codeIntel?:Partial<CodeIntelOptions>;
   hunting?:Partial<HuntingOptions>;
@@ -54,6 +54,11 @@ export function loadConfig(): PihostConfig {
     return defaults;
   }
   const obj = (raw ?? {}) as Record<string, unknown>;
+  const modelingRaw = obj.modeling && typeof obj.modeling === 'object' && !Array.isArray(obj.modeling) ? obj.modeling as Record<string, unknown> : undefined;
+  const modeling = modelingRaw ? {
+    ...(typeof modelingRaw.timeoutSeconds === 'number' && Number.isFinite(modelingRaw.timeoutSeconds) ? { timeoutSeconds: Number(modelingRaw.timeoutSeconds) } : {}),
+    ...(typeof modelingRaw.autoRetryMax === 'number' && Number.isFinite(modelingRaw.autoRetryMax) ? { autoRetryMax: Number(modelingRaw.autoRetryMax) } : {}),
+  } : undefined;
   const listen = (obj.listen ?? {}) as Record<string, unknown>;
   const database = (obj.database ?? {}) as Record<string, unknown>;
   const pi = (obj.pi ?? {}) as Record<string, unknown>;
@@ -64,7 +69,7 @@ export function loadConfig(): PihostConfig {
     ...(obj.hunting&&typeof obj.hunting==='object'?{hunting:obj.hunting as Partial<HuntingOptions>}:{}),
     ...(obj.android&&typeof obj.android==='object'?{android:obj.android as Partial<AndroidOptions>}:{}),
     efficiency:typeof obj.efficiency==='object'&&obj.efficiency!==null?obj.efficiency as Partial<EfficiencyOptions>:undefined,
-    ...(typeof obj.modeling==='object'&&obj.modeling!==null&&typeof (obj.modeling as Record<string,unknown>).timeoutSeconds==='number'?{modeling:{timeoutSeconds:Number((obj.modeling as Record<string,unknown>).timeoutSeconds)}}:{}),
+    ...(modeling && Object.keys(modeling).length ? { modeling } : {}),
     listen: {
       host: typeof listen.host === "string" ? listen.host : defaults.listen.host,
       port: typeof listen.port === "number" ? listen.port : defaults.listen.port,

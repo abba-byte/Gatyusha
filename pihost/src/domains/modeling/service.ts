@@ -7,6 +7,8 @@ import {endpointIndex,mergeDocument,normalizeSubmissionPaths,normalizeTarget,obj
 
 /** Default wall-clock budget for one modeling run (seconds). */
 export const MODELING_DEFAULT_TIMEOUT_SECONDS=1800;
+/** Bounded automatic retries after a modeling run fails. */
+export const MODELING_DEFAULT_AUTO_RETRY_MAX=3;
 
 export class ModelingError extends Error {
   constructor(message:string,readonly status=400){super(message);}
@@ -26,6 +28,9 @@ export interface ModelingRequest extends FreescopeInput {
   queued?:boolean;
   /** Host-only: a failed run's preserved draft, never a model tool argument. */
   draft_from?:number;
+  /** Host-only automatic retry lineage. */
+  retry_of?:number;
+  auto_retry_attempt?:number;
 }
 export interface ModelingSubmission {
   openapi?:unknown;paths?:unknown;components?:unknown;entities?:unknown;note?:string;
@@ -33,9 +38,11 @@ export interface ModelingSubmission {
 export class ModelingService {
   private launch:(id:number)=>void=()=>{};
   private wake:(id:number)=>void=()=>{};
-  constructor(readonly pool:Pool,readonly options:{timeoutSeconds?:number}={}){}
+  constructor(readonly pool:Pool,readonly options:{timeoutSeconds?:number;autoRetryMax?:number}={}){}
   /** Configurable wall clock; the old hardcoded 900s cut off slow LLM providers. */
   private get timeoutSeconds(){const value=Number(this.options.timeoutSeconds);return Number.isFinite(value)&&value>0?Math.max(60,Math.floor(value)):MODELING_DEFAULT_TIMEOUT_SECONDS;}
+  /** Configurable failure retry budget; 0 disables automatic retries. */
+  private get autoRetryMax(){const value=Number(this.options.autoRetryMax);return Number.isFinite(value)&&value>=0?Math.floor(value):MODELING_DEFAULT_AUTO_RETRY_MAX;}
   bind(launch:(id:number)=>void,wake:(id:number)=>void){this.launch=launch;this.wake=wake;}
   private async event(c:PoolClient,id:number,type:string,payload:unknown){
     await c.query("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('modeling',$1,$2,$3::jsonb)",[String(id),type,JSON.stringify(payload)]);
@@ -89,8 +96,9 @@ export class ModelingService {
         const task=(await c.query(`INSERT INTO tasks(kind,name,goal,description,agent_key,exploration_id,queued,queued_at,queue_mode,timeout_seconds,deadline_at,modeling_initialized,network_mode,network_channel_id,network_version,freescope,freescope_options)
           VALUES('modeling',$1,$2,$3,'modeler',$4,TRUE,now(),'bootstrap',$10,NULL,TRUE,$5,$6,$7,$8,$9::jsonb) RETURNING id`,[`业务建模 · ${name}`,`还原 ${target} 的业务接口、实体与关系`,[input.reason??'',...(source?[`原测试任务目标：${source.goal}`,`原测试任务说明：${source.description}`]:[])].join('\n'),exploration.id,binding.mode,binding.channelId,binding.version,policy.freescope===true,JSON.stringify(policy.freescope_options??{}),this.timeoutSeconds])).rows[0];
         id=Number(task.id);created=true;
-        await c.query(`INSERT INTO business_model_runs(task_id,system_id,trigger_kind,source_task_id,source_intent_id,source_conversation_id,base_version_id,document,entities,scope_key,execution_key)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11)`,[id,systemId,input.trigger??'manual',input.task_id??null,input.intent_id??null,input.conversation_id??null,base?.id??null,JSON.stringify(document),JSON.stringify(entities),scopeKey,executionKey]);
+        const retryAttempt=Number.isFinite(input.auto_retry_attempt)?Math.max(0,Math.floor(Number(input.auto_retry_attempt))):0;
+        await c.query(`INSERT INTO business_model_runs(task_id,system_id,trigger_kind,source_task_id,source_intent_id,source_conversation_id,base_version_id,document,entities,scope_key,execution_key,auto_retry_attempt,retry_of)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13)`,[id,systemId,input.trigger??'manual',input.task_id??null,input.intent_id??null,input.conversation_id??null,base?.id??null,JSON.stringify(document),JSON.stringify(entities),scopeKey,executionKey,retryAttempt,input.retry_of??null]);
         if(source){
           await c.query('INSERT INTO task_llm_profiles(task_id,profile_id,position) SELECT $1,profile_id,position FROM task_llm_profiles WHERE task_id=$2',[id,input.task_id]);
           await c.query('UPDATE tasks SET llm_profile_id=$2,active_llm_profile_id=$2 WHERE id=$1',[id,source.active_llm_profile_id??source.llm_profile_id]);
@@ -99,7 +107,7 @@ export class ModelingService {
           await c.query(`INSERT INTO task_scope(task_id,kind,company_id,domain,net,value,source,reason)
             SELECT $1,kind,company_id,domain,net,value,source,reason FROM task_scope WHERE task_id=$2 ON CONFLICT DO NOTHING`,[id,input.task_id]);
         }
-        await this.event(c,id,'modeling_created',{system_id:systemId,target,source_task_id:input.task_id??null,trigger:input.trigger??'manual',base_version_id:base?.id??null});
+        await this.event(c,id,'modeling_created',{system_id:systemId,target,source_task_id:input.task_id??null,trigger:input.trigger??'manual',base_version_id:base?.id??null,retry_of:input.retry_of??null,auto_retry_attempt:retryAttempt});
       }
       if(source){
         await c.query(`INSERT INTO task_business_models(task_id,system_id,modeling_task_id,initial_gate) VALUES($1,$2,$3,$4)
@@ -130,16 +138,65 @@ export class ModelingService {
   /** Compatibility query: supplemental modeling never blocks task admission. */
   async pending(taskId:number,_initialOnly=false):Promise<boolean>{return !!(await this.pool.query("SELECT 1 FROM task_business_models m JOIN tasks t ON t.id=m.modeling_task_id WHERE m.task_id=$1 AND m.version_id IS NULL AND t.status IN('created','running','paused') AND t.deleted_at IS NULL LIMIT 1",[taskId])).rowCount;}
   async fail(id:number,status:'failed'|'timeout',reason:string){
-    const c=await this.pool.connect();let parents:number[]=[];
+    const c=await this.pool.connect();let parents:number[]=[],changed=false;
     try{await c.query('BEGIN');
-      const changed=await c.query("UPDATE tasks SET status=$2,queued=false,paused=false,completed_at=now(),updated_at=now(),stopped_reason=$3 WHERE id=$1 AND kind='modeling' AND status IN('created','running') RETURNING id",[id,status,reason]);
-      if(changed.rowCount){parents=(await c.query('SELECT task_id FROM task_business_models WHERE modeling_task_id=$1',[id])).rows.map(r=>Number(r.task_id));await this.event(c,id,status==='timeout'?'modeling_timeout':'modeling_failed',{reason,draft_preserved:true,task_ids:parents});}
+      const updated=await c.query("UPDATE tasks SET status=$2,queued=false,paused=false,completed_at=now(),updated_at=now(),stopped_reason=$3 WHERE id=$1 AND kind='modeling' AND status IN('created','running') RETURNING id",[id,status,reason]);
+      changed=!!updated.rowCount;
+      if(changed){parents=(await c.query('SELECT task_id FROM task_business_models WHERE modeling_task_id=$1',[id])).rows.map(r=>Number(r.task_id));await this.event(c,id,status==='timeout'?'modeling_timeout':'modeling_failed',{reason,draft_preserved:true,task_ids:parents});}
       await c.query('COMMIT');
     }catch(error){await c.query('ROLLBACK');throw error;}finally{c.release();}
     for(const taskId of parents)this.wake(taskId);
+    if(changed)await this.autoRetryRun(id,reason).catch(error=>console.warn('[modeling] auto retry',String(error)));
+  }
+  private async markEvent(id:number,type:string,payload:unknown){
+    try{await this.pool.query("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('modeling',$1,$2,$3::jsonb)",[String(id),type,JSON.stringify(payload)]);}catch(error){console.warn('[modeling] event',type,String(error));}
+  }
+  /** Retry a failed run from its preserved draft, bounded by autoRetryMax. */
+  private async autoRetryRun(id:number,reason:string,opts:{recovered?:boolean}={}):Promise<void>{
+    const row=(await this.pool.query(`SELECT r.*,s.name,s.target,s.environment,s.auth_context,t.network_mode,t.network_channel_id,t.network_version,t.status AS run_status
+      FROM business_model_runs r JOIN tasks t ON t.id=r.task_id JOIN business_systems s ON s.id=r.system_id WHERE r.task_id=$1`,[id])).rows[0];
+    if(!row||!['failed','timeout'].includes(String(row.run_status)))return;
+    const max=this.autoRetryMax,current=Number(row.auto_retry_attempt)||0;
+    if(current>=max){await this.markEvent(id,'modeling_retry_exhausted',{attempts:current,max_attempts:max,reason});return;}
+    if(/Agent 已禁用|HTTP 请求工具已禁用/.test(reason)){await this.markEvent(id,'modeling_retry_skipped',{reason});return;}
+    const links=(await this.pool.query(`SELECT m.task_id,m.version_id,t.status,t.paused,t.deleted_at FROM task_business_models m JOIN tasks t ON t.id=m.task_id WHERE m.modeling_task_id=$1 ORDER BY m.task_id`,[id])).rows;
+    const pending=links.filter((l:any)=>l.version_id===null&&!l.deleted_at&&['created','running','paused'].includes(String(l.status))&&!l.paused);
+    if(links.length&&!pending.length){await this.markEvent(id,'modeling_retry_skipped',{reason:'source_task_inactive'});return;}
+    const attempt=current+1;
+    const sources:(number|undefined)[]=pending.length?pending.map((l:any)=>Number(l.task_id)):[undefined];
+    let scheduled=0;
+    for(const source of sources){
+      try{
+        const result=await this.request({
+          network_binding:source?undefined:{mode:String(row.network_mode||'standard'),channelId:row.network_channel_id==null?null:Number(row.network_channel_id),version:row.network_version==null?null:Number(row.network_version)},
+          target:String(row.target),name:String(row.name),environment:String(row.environment),auth_context:String(row.auth_context),
+          task_id:source,
+          intent_id:source!=null&&Number(source)===Number(row.source_task_id)&&row.source_intent_id!=null?Number(row.source_intent_id):undefined,
+          conversation_id:row.source_conversation_id==null?undefined:Number(row.source_conversation_id),
+          trigger:String(row.trigger_kind) as 'initial'|'discovery'|'manual',
+          draft_from:id,retry_of:id,auto_retry_attempt:attempt,
+          reason:`自动重试业务建模 #${id}（第 ${attempt} 次）${opts.recovered?'（启动恢复）':''}：${reason}`.slice(0,2000),
+        });
+        scheduled++;
+        await this.markEvent(id,'modeling_retry_scheduled',{retry_task_id:result.task_id,attempt,recovered:!!opts.recovered,source_task_id:source??null});
+      }catch(error){
+        await this.markEvent(id,'modeling_retry_failed',{attempt,source_task_id:source??null,error:String(error).slice(0,500)});
+      }
+    }
+    if(!scheduled)await this.markEvent(id,'modeling_retry_failed',{attempt,error:'未能创建重试任务'});
+  }
+  /** Startup recovery: retry the current failed modeling task of an active parent test. */
+  async retryFailed():Promise<void>{
+    if(this.autoRetryMax<=0)return;
+    const rows=(await this.pool.query(`SELECT DISTINCT m.modeling_task_id AS id
+      FROM task_business_models m JOIN tasks p ON p.id=m.task_id JOIN tasks mt ON mt.id=m.modeling_task_id JOIN business_model_runs r ON r.task_id=m.modeling_task_id
+      WHERE m.version_id IS NULL AND p.deleted_at IS NULL AND p.status IN ('created','running') AND NOT p.paused
+        AND mt.deleted_at IS NULL AND mt.status IN ('failed','timeout') AND COALESCE(mt.stopped_reason,'')<>'manual'
+        AND r.auto_retry_attempt < $1 ORDER BY m.modeling_task_id`,[this.autoRetryMax])).rows;
+    for(const row of rows)await this.autoRetryRun(Number(row.id),'上次建模失败且任务仍需该模型',{recovered:true}).catch(error=>console.warn('[modeling] retry failed recovery run',String(error)));
   }
   async list(taskId?:number){
-    const rows=await this.pool.query(`SELECT r.task_id,r.system_id,r.trigger_kind,r.source_task_id,r.source_intent_id,r.base_version_id,r.submissions,r.summary,r.updated_at,
+    const rows=await this.pool.query(`SELECT r.task_id,r.system_id,r.trigger_kind,r.source_task_id,r.source_intent_id,r.base_version_id,r.submissions,r.summary,r.updated_at,r.auto_retry_attempt,r.retry_of,
       s.name,s.target,s.environment,s.auth_context,CASE WHEN t.paused AND t.status NOT IN ('done','failed','timeout') THEN 'paused' ELSE t.status END AS status,t.paused,t.queued,t.stopped_reason,t.created_at,t.completed_at,
       (SELECT count(*)::int FROM business_model_versions v WHERE v.system_id=r.system_id AND v.scope_key=r.scope_key) AS version_count,
       jsonb_array_length(r.entities) AS entity_count,(SELECT count(*)::int FROM jsonb_object_keys(r.document->'paths')) AS path_count,
@@ -268,7 +325,7 @@ export class ModelingService {
     const retained={mode:original.network_mode,channelId:original.network_channel_id,version:original.network_version};
     const inputs=sources.length?sources:[undefined];
     const results=[];
-    for(const source of inputs)results.push(await this.request({network_binding:source?undefined:retained,target:record.target,name:record.name,environment:record.environment,auth_context:record.auth_context,task_id:source,draft_from:record.status==='done'?undefined:id,trigger:'manual',reason:`继续建模 #${id}，核验已有结果并补齐缺口`}));
+    for(const source of inputs)results.push(await this.request({network_binding:source?undefined:retained,target:record.target,name:record.name,environment:record.environment,auth_context:record.auth_context,task_id:source,draft_from:record.status==='done'?undefined:id,trigger:'manual',reason:`继续建模 #${id}，核验已有结果并补齐缺口`,retry_of:id,auto_retry_attempt:0}));
     return results[0]!;
   }
 }
