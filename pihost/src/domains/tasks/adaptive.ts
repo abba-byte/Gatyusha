@@ -129,16 +129,16 @@ export class AdaptiveOrchestration{
  }
  async verificationContext(ctx:ToolContext){
   return this.transact(ctx,async(c,t)=>{
-   const row=(await c.query("SELECT v.*,to_jsonb(f) finding FROM finding_verifications v JOIN findings f ON f.id=v.finding_id WHERE v.task_id=$1 AND v.review_intent_id=$2 AND v.state IN('pending','running') AND v.evidence_version=f.evidence_version FOR UPDATE OF v",[t.id,ctx.intentId])).rows[0];
+   const row=(await c.query("SELECT v.*,to_jsonb(f) finding FROM finding_verifications v JOIN findings f ON f.id=v.finding_id WHERE v.task_id=$1 AND v.review_intent_id=$2 AND v.state IN('pending','running','needs_evidence') AND v.evidence_version=f.evidence_version FOR UPDATE OF v",[t.id,ctx.intentId])).rows[0];
    if(!row||Number(row.source_intent_id)===ctx.intentId)throw Error('需要独立且当前有效的复核作业');
-   await c.query("UPDATE finding_verifications SET state='running' WHERE id=$1",[row.id]);
+   await c.query("UPDATE finding_verifications SET state='running',finished_at=NULL WHERE id=$1",[row.id]);
    await c.query("UPDATE findings SET verification_status='running' WHERE id=$1 AND evidence_version=$2",[row.finding_id,row.evidence_version]);
    return {...row,instructions:'本会话独立验证；新证据用record_fact，verified分别提供baseline_id/proof_id/control_id，并实际完成基线、证明、负对照三次执行：可在execution_ids按baseline、proof、control顺序提供对应tool_call_id（省略时按事实取得时间自动匹配当前attempt完成的三条执行回执）。每条事实须在其对应执行回执完成后取得；不能用原发现证据自证。无法安全验证用needs_evidence；not_reproduced不等于已修复。'};
   });
  }
  async submitVerification(ctx:ToolContext,p:Record<string,unknown>){
   return this.transact(ctx,async(c,t)=>{
-   const row=(await c.query("SELECT v.*,f.evidence_version current_version,n.attempts::int AS review_attempts,n.claimed_at::text AS review_claimed_at FROM finding_verifications v JOIN findings f ON f.id=v.finding_id JOIN exploration_nodes n ON n.id=v.review_intent_id AND n.task_id=v.task_id WHERE v.task_id=$1 AND v.review_intent_id=$2 AND v.state IN('pending','running') FOR UPDATE OF v",[t.id,ctx.intentId])).rows[0];
+   const row=(await c.query("SELECT v.*,f.evidence_version current_version,n.attempts::int AS review_attempts,n.claimed_at::text AS review_claimed_at FROM finding_verifications v JOIN findings f ON f.id=v.finding_id JOIN exploration_nodes n ON n.id=v.review_intent_id AND n.task_id=v.task_id WHERE v.task_id=$1 AND v.review_intent_id=$2 AND v.state IN('pending','running','needs_evidence') FOR UPDATE OF v",[t.id,ctx.intentId])).rows[0];
    if(!row||Number(row.evidence_version)!==Number(row.current_version)||Number(row.source_intent_id)===ctx.intentId)throw Error('复核已结束、证据已变化或复核会话不独立');
    const roles={baseline_id:Number(p.baseline_id)||null,proof_id:Number(p.proof_id)||null,control_id:Number(p.control_id)||null};
    const proof=ids([...(Array.isArray(p.proof_ids)?p.proof_ids:[]),...Object.values(roles)]),verdict=String(p.verdict),summary=String(p.summary??'').trim();

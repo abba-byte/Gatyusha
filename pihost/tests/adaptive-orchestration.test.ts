@@ -150,6 +150,30 @@ test('stop settles pending reviews without confirming findings, and adaptive evi
  }finally{await rm(dir,{recursive:true,force:true});}
 });
 
+test('settled verification review can be revived and submitted on a later attempt of the same intent',async()=>{
+ const {tid,source,ctx}=await setup();
+ const f=await new FindingsService(pool,'/tmp/gatyusha-adaptive-fixture-dlq').record({task_id:tid,intent_id:source,name:'retry fixture flaw',vulnclass:'authorization',severity:'medium',summary:'source observation',evidence:'local fixture response'});
+ const job=(await pool.query('SELECT * FROM finding_verifications WHERE finding_id=$1',[f.finding_id])).rows[0];
+ const review=Number(job.review_intent_id);
+ await pool.query("UPDATE exploration_nodes SET state='running',attempts=1,claimed_at=clock_timestamp() WHERE id=$1",[review]);
+ // 首次尝试被提前收口：触发器把复核结算为 needs_evidence。
+ await pool.query("UPDATE exploration_nodes SET state='blocked',blocked_reason='worker_partial',completed_at=now() WHERE id=$1",[review]);
+ assert.equal((await pool.query('SELECT state FROM finding_verifications WHERE id=$1',[job.id])).rows[0].state,'needs_evidence');
+ assert.equal((await pool.query('SELECT verification_status FROM findings WHERE id=$1',[f.finding_id])).rows[0].verification_status,'needs_evidence');
+ // 规划者重试同一复核意图（attempt 2），应可恢复复核作业并提交 verified。
+ await pool.query("UPDATE exploration_nodes SET state='running',attempts=2,claimed_at=clock_timestamp(),blocked_reason=NULL,completed_at=NULL WHERE id=$1",[review]);
+ const reviewCtx={...ctx,intentId:review};
+ const revived:any=await adaptive.verificationContext(reviewCtx);
+ assert.equal(Number(revived.id),Number(job.id));
+ const receipt=async()=>Number((await pool.query(`INSERT INTO tool_calls(business_kind,business_id,tool_key,params,result,is_error,execution_ms,finished_at)
+  VALUES('worker',$1,'http_request',$2::jsonb,$3::jsonb,false,15,clock_timestamp()) RETURNING id`,[`task-${tid}-intent-${review}`,JSON.stringify({url:'http://fixture.invalid/probe'}),JSON.stringify({ok:true,status:200,body:'fixture'})])).rows[0].id);
+ const refs:number[]=[];
+ for(const part of ['baseline','proof','negative control']){await receipt();refs.push(await graph.recordFact(tid,{summary:'retry '+part,confidence:'observed',evidence:'controlled '+part},'worker',review));}
+ await adaptive.submitVerification(reviewCtx,{verdict:'verified',summary:'retry attempt reproduces finding with controls',proof_ids:refs,baseline_id:refs[0],proof_id:refs[1],control_id:refs[2]});
+ assert.equal((await pool.query('SELECT verification_status FROM findings WHERE id=$1',[f.finding_id])).rows[0].verification_status,'verified');
+ assert.equal((await pool.query('SELECT state FROM finding_verifications WHERE id=$1',[job.id])).rows[0].state,'verified');
+});
+
 test('legacy orphan/global finding creation does not enqueue task-bound verification',async()=>{
  const service=new FindingsService(pool,'/tmp/gatyusha-adaptive-fixture-dlq');
  for(const input of [{name:'global legacy record',vulnclass:'fixture',severity:'low'},{task_id:999999,name:'orphan legacy record',vulnclass:'fixture',severity:'low'}]){

@@ -2,6 +2,9 @@
 
 ## 未发布
 
+- **修复独立复核重试后无法提交结论**：复核意图某次 attempt 以 partial/blocked 收口时，数据库触发器会把对应 `finding_verifications` 结算为 `needs_evidence`；规划者随后重试同一复核意图的新 attempt 调 `verification_context` / `submit_finding_verification` 会被拒（“复核已结束、证据已变化或复核会话不独立”），复核永久卡在待补证。
+  - `AdaptiveOrchestration.verificationContext` / `submitVerification` 现在允许同一复核意图在证据版本未变化时恢复 `needs_evidence` 的复核作业（恢复为 `running` 并清空 `finished_at`），重试 attempt 新取得的基线/证明/负对照与执行回执仍按原规则严格校验。
+  - 新增回归测试 `adaptive-orchestration.test.ts` 覆盖“结算后重试 attempt 恢复并提交 verified”。
 - **修复发现列表「处置」下拉无法展开**：发现列表行的处置状态选择框使用 Radix `Select` 默认的 `item-aligned` 定位且未渲染 `SelectValue`，点击后菜单不显示；任务详情发现页同样受影响。改为 `position="popper"` + `SelectValue`，与发现详情页的处理状态下拉保持一致。
 - **修复部分发现证据未绑定流量**：根因是 `http_request` 返回 `capture_id`/`wire_capture_id`，而 `report_finding.traffic_refs` 要求 `traffic_id`，Worker 误以为没有可引用的流量 ID 而留空（发现 #2 证据中明确写「仅有 capture_id 而无 traffic_id」）。
   - `http_request` 返回新增 `traffic_id`（与 `capture_id` 同值）；`report_finding` / `add_hint` / `bind_finding_traffic` 的工具说明、证据指南及 Worker 提示均明确 `http_request` 的 `traffic_id`/`capture_id` 可直接作为 `traffic_refs[].traffic_id`。
