@@ -379,7 +379,7 @@ export function BusinessModelingPanel({ taskId, initialId }: { taskId?: string; 
                     <DownloadIcon />
                     {"YAML"}</Button>
                   <Button size="sm" variant="outline" asChild>
-                    <Link href={`/function/tasks/detail?id=${detail.task_id}&tab=sessions`}>
+                    <Link href={`/function/tasks/detail?id=${detail.source_task_id ?? detail.task_id}&tab=studio`}>
                       {tr("执行过程")}<ArrowUpRightIcon />
                     </Link>
                   </Button>
