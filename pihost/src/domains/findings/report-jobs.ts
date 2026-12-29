@@ -76,11 +76,13 @@ export class FindingReports {
      AND f.verification_status='verified' AND finding_report_verification_passed(f.id,f.evidence_version)
      AND NOT finding_report_has_pending_gaps(f.id,f.evidence_version)
      AND (f.task_id IS NULL OR (t.deleted_at IS NULL AND NOT t.archived))
-     AND EXISTS(SELECT 1 FROM exploration_nodes n WHERE n.kind='fact' AND n.assessment_state='active'
+     AND (EXISTS(SELECT 1 FROM exploration_nodes n WHERE n.kind='fact' AND n.assessment_state='active'
       AND n.payload#>>'{report_gap,finding_id}'=f.id::text AND n.payload#>>'{report_gap,evidence_version}'=f.evidence_version::text
       AND n.payload#>>'{follow_up,state}'='resolved'
       AND (j.checks->'report_gap_revisions' IS NULL OR EXISTS(SELECT 1 FROM jsonb_array_elements(j.checks->'report_gap_revisions') r
        WHERE r->>'id'=n.id::text AND r->>'content_version' IS DISTINCT FROM n.content_version::text)))
+      OR (f.task_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM exploration_nodes n WHERE n.kind='fact' AND n.assessment_state='active'
+       AND n.payload#>>'{report_gap,finding_id}'=f.id::text AND n.payload#>>'{report_gap,evidence_version}'=f.evidence_version::text)))
     ORDER BY j.id FOR UPDATE OF f SKIP LOCKED LIMIT 20`)).rows;
    for(const row of ready){
     const changed=await c.query("UPDATE finding_report_jobs SET state='pending',attempts=0,next_attempt_at=now(),error='',progress='核心证据问题已回答，等待重新读取证据',finished_at=NULL,updated_at=now() WHERE id=$1 AND state='needs_evidence' RETURNING id",[row.id]);

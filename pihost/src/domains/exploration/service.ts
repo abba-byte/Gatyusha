@@ -285,6 +285,10 @@ export class ExplorationService {
       if(task.status!=='running'||task.paused||task.queued)throw new Error('仅能在正在执行的任务内续作；不能自动恢复人工暂停或终态任务');
       const node=(await c.query("SELECT * FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='intent' FOR UPDATE",[intentId,taskId])).rows[0];
       if(!node||(node.assessment_state??'active')!=='active')throw new Error('续作意图不存在或依据已失效');
+      if(/^[0-9]+$/.test(String(node.payload?.verification_id??''))){
+        const reviewable=(await c.query("SELECT 1 FROM finding_verifications v JOIN findings f ON f.id=v.finding_id WHERE v.id=$1 AND v.review_intent_id=$2 AND v.state IN('pending','running','needs_evidence') AND v.evidence_version=f.evidence_version",[Number(node.payload.verification_id),intentId])).rows[0];
+        if(!reviewable)throw new Error('该复核意图对应的复核作业已完成、作废或已被新证据版本替代，无需续作；请直接核对最新发现与复核状态');
+      }
       if(['open','running'].includes(node.state)){await this.dispatchFollowUps(c,taskId,ids(input.follow_up_ids),intentId);return {id:intentId,outcome:'already_active' as const,state:node.state};}
       const partial=node.state==='done'&&['partial','blocked','budget_limited','incomplete'].includes(node.payload?.worker_result?.outcome??node.payload?.worker_completion?.outcome);
       if(!['blocked','exhausted','stopped'].includes(node.state)&&!partial)throw new Error('仅能续作未完成意图；已验收完成的方向重新执行应使用add_intent并提供新增依据或明确recheck');

@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- **修复独立复核通过后报告仍卡在「待补证」**：报告草稿曾把「证据版本 vN 的独立复核尚未通过」列为缺口，该缺口事实在证据版本变更后被标记 `superseded`；复核通过后，`releaseResolvedGaps` 只认「存在已回答（resolved）的有效缺口事实」，导致这类已无任何有效缺口的 `needs_evidence` 报告作业永远不会重新排队。现在当复核已通过、验证回执齐全且当前证据版本已无有效缺口事实时，报告作业会重新排队并受发布门保护地重写。
+- **失效的复核意图不再被重跑/续作**：发现证据版本更新后，旧复核作业会被标记 `superseded`，但对应的复核意图仍可能被「重跑阻塞意图」或 `resume_intent` 重新打开，Worker 领取后 `verification_context` 找不到有效复核而空跑。`rerun-blocked`、单条重跑接口与 `resume_intent` 现在会跳过/拒绝复核作业已完成、作废或已被新版本替代的复核意图。
 - **修复独立复核重试后无法提交结论**：复核意图某次 attempt 以 partial/blocked 收口时，数据库触发器会把对应 `finding_verifications` 结算为 `needs_evidence`；规划者随后重试同一复核意图的新 attempt 调 `verification_context` / `submit_finding_verification` 会被拒（“复核已结束、证据已变化或复核会话不独立”），复核永久卡在待补证。
   - `AdaptiveOrchestration.verificationContext` / `submitVerification` 现在允许同一复核意图在证据版本未变化时恢复 `needs_evidence` 的复核作业（恢复为 `running` 并清空 `finished_at`），重试 attempt 新取得的基线/证明/负对照与执行回执仍按原规则严格校验。
   - 新增回归测试 `adaptive-orchestration.test.ts` 覆盖“结算后重试 attempt 恢复并提交 verified”。

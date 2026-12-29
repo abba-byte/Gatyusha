@@ -951,7 +951,7 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
         // 快照（回滚用）→ 批量重开 blocked → 复活任务；失败回滚每条
         const before = await ctx.pool.query("SELECT id, state, blocked_reason FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND state='blocked'", [id]);
         const reopened = await ctx.pool.query(
-          "UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, updated_at=now() WHERE task_id=$1 AND kind='intent' AND state='blocked' RETURNING id",
+          "UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, updated_at=now() WHERE task_id=$1 AND kind='intent' AND state='blocked' AND (COALESCE(payload->>'verification_id','') !~ '^[0-9]+$' OR EXISTS(SELECT 1 FROM finding_verifications v JOIN findings f ON f.id=v.finding_id WHERE v.id=(payload->>'verification_id')::bigint AND v.review_intent_id=exploration_nodes.id AND v.state IN('pending','running','needs_evidence') AND v.evidence_version=f.evidence_version)) RETURNING id",
           [id],
         );
         const n = reopened.rowCount ?? 0;
@@ -974,6 +974,11 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
         if (ctx.taskEngine.isDeleting(id)) return json(res, 409, { error: "任务正在删除，无法重跑意图" });
         const before = (await ctx.pool.query("SELECT id, state, blocked_reason FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='intent'", [iid, id])).rows[0] as { id: number; state: string; blocked_reason: string | null } | undefined;
         if (!before) return json(res, 404, { error: "意图不存在" });
+        const staleReview = await ctx.pool.query(
+          "SELECT 1 WHERE EXISTS(SELECT 1 FROM exploration_nodes n WHERE n.id=$1 AND n.task_id=$2 AND n.kind='intent' AND n.payload->>'verification_id' ~ '^[0-9]+$') AND NOT EXISTS(SELECT 1 FROM exploration_nodes n JOIN finding_verifications v ON v.id=(n.payload->>'verification_id')::bigint AND v.review_intent_id=n.id JOIN findings f ON f.id=v.finding_id WHERE n.id=$1 AND n.task_id=$2 AND v.state IN('pending','running','needs_evidence') AND v.evidence_version=f.evidence_version)",
+          [iid, id],
+        );
+        if (staleReview.rowCount) return json(res, 409, { error: "该意图对应的独立复核已完成或已被新证据版本替代，无需重跑" });
         const reopened = await ctx.pool.query(
           "UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, updated_at=now() WHERE id=$1 AND task_id=$2 AND kind='intent' AND state IN ('blocked','exhausted','stopped') RETURNING id",
           [iid, id],
