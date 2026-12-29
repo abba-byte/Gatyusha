@@ -15,6 +15,7 @@ export interface DeliveryContract {
   method:'POST';
   content_type:'application/json';
   range_code?:string;
+  submit_paths?:string[];
   note:string;
 }
 export interface DeliverySource {
@@ -75,8 +76,12 @@ export function deliveryContract(task:DeliverySource):DeliveryContract{
   const required=!!(submitUrl||path);
   if(!required)return empty;
   const rangeCode=extractRangeCode(text);
+  const submitPaths=[...new Set([path,...[...text.matchAll(SUBMIT_URL_RE)].flatMap(match=>{
+    try{const u=new URL(match[0].replace(/[.,;:]+$/,''));return /(?:vuln|submit|validate|report)/i.test(u.pathname)?[u.pathname.replace(/\/+$/,'')||'/']:[];}catch{return [];}
+  })].filter(Boolean).map(v=>String(v).toLowerCase()))];
   return {
     required:true,kind:'vuln_submission',...(submitUrl?{submit_url:submitUrl}:{}),path,method:'POST',content_type:'application/json',
+    ...(submitPaths.length?{submit_paths:submitPaths}:{}),
     ...(rangeCode?{range_code:rangeCode}:{}),
     note:'提交接口通常只接受 POST + JSON 请求体（Content-Type: application/json）并需要正确的靶场标识（range_code）；GET 请求返回的“操作失败/靶场标识不匹配”是通用响应，不代表接口不可用。提交前先核对方法、JSON 字段与 range_code；成功响应通常包含 success:true。',
   };
@@ -102,33 +107,84 @@ export function submissionResponseSucceeded(result:unknown):boolean{
 }
 
 export interface DeliveryStatus {submitted:boolean;evidence_ids:number[];attempts:number;post_urls:string[];detail:string}
+function contractPaths(contract:DeliveryContract):string[]{
+  return [...new Set([contract.path,...(contract.submit_paths??[])].filter(Boolean).map(v=>String(v).toLowerCase()))];
+}
+/** A declared submission page and the endpoint that accepts the POST are both
+ * part of the same host-derived contract, regardless of the range's URL shape. */
 function matchesContract(url:string,contract:DeliveryContract):boolean{
   if(!url)return false;
-  if(contract.submit_url)return matchesSurface({url},contract.submit_url);
-  try{return new URL(url).pathname.toLowerCase().startsWith(contract.path.toLowerCase());}catch{return false;}
+  if(contract.submit_url&&matchesSurface({url},contract.submit_url))return true;
+  let path:string;try{path=new URL(url).pathname.toLowerCase();}catch{return false;}
+  const paths=contractPaths(contract);
+  if(paths.some(base=>path===base||path.startsWith(base.endsWith('/')?base:base+'/')))return true;
+  // Read-only endpoints sharing the contract's path segment are not submissions.
+  if(/\/(?:records|list|detail|page|status|score|info|history)(?:\/|$)/i.test(path))return false;
+  return paths.some(base=>{
+    const segment=base.split('/').filter(Boolean).find(part=>/(?:vuln|submit|validate|report)/.test(part));
+    return !!segment&&path.includes(segment);
+  });
 }
-/** Scan worker tool receipts for POST submissions to the contract endpoint. */
+function receiptText(result:unknown):string{
+  if(typeof result==='string')return result;
+  if(!result||typeof result!=='object')return '';
+  const row=result as Record<string,unknown>,parts:string[]=[];
+  if(Array.isArray(row.content))for(const block of row.content)if(block&&typeof block==='object'&&typeof (block as Row).text==='string')parts.push(String((block as Row).text));
+  for(const key of ['stdout','output','body','text'])if(typeof row[key]==='string')parts.push(String(row[key]));
+  return parts.join('\n');
+}
+/** A shell curl POST is as valid a submission receipt as a native http_request. */
+function bashSubmission(params:Row,result:unknown,contract:DeliveryContract):{url:string;succeeded:boolean}|null{
+  const command=String(params.command??'');
+  if(!/\bcurl\b/.test(command)||!/-X\s*POST\b|--request\s+POST\b|(?:-d|--data|--data-raw|--data-binary)\b/i.test(command))return null;
+  const vars=new Map<string,string>();
+  for(const match of command.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)=(https?:\/\/[^\s"'`;]+)/g))vars.set(match[1]!,match[2]!.replace(/[.,;:]+$/,''));
+  const urls=[...command.matchAll(SUBMIT_URL_RE)].map(match=>match[0].replace(/[.,;:]+$/,''));
+  for(const match of command.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?(\/[^\s"'`;]*)/g)){
+    const base=vars.get(match[1]!);if(base)urls.push(base.replace(/\/$/,'')+match[2]);
+  }
+  const url=urls.find(candidate=>matchesContract(candidate,contract));
+  if(!url)return null;
+  const text=receiptText(result);
+  return {url,succeeded:/["']?success["']?\s*[:=]\s*true/i.test(text)||/漏洞验证成功|提交成功/.test(text)};
+}
+/** Scan worker receipts for POST submissions to the contract endpoint. */
 export async function submissionEvidence(db:Pick<Pool,'query'>,taskId:number,contract:DeliveryContract):Promise<DeliveryStatus>{
   if(!contract.required)return {submitted:false,evidence_ids:[],attempts:0,post_urls:[],detail:''};
-  const rows=(await db.query(`SELECT id,params,result,is_error,finished_at FROM tool_calls
+  const rows=(await db.query(`SELECT id,tool_key,params,result,is_error,finished_at FROM tool_calls
     WHERE business_kind='worker' AND business_id LIKE 'task-'||$1::text||'-intent-%'
-      AND tool_key='http_request' AND finished_at IS NOT NULL ORDER BY id`,[taskId])).rows;
+      AND tool_key IN('http_request','Bash') AND finished_at IS NOT NULL ORDER BY id`,[taskId])).rows;
   let attempts=0;const ids:number[]=[],postUrls:string[]=[];
   for(const row of rows){
-    const params=row.params??{},url=String(params.url??'');
-    if(!url||!matchesContract(url,contract))continue;
-    if(String(params.method??'GET').toUpperCase()!=='POST')continue;
+    const params=row.params??{};
+    const native=row.tool_key==='http_request';
+    const url=native?String(params.url??''):bashSubmission(params,row.result,contract)?.url??'';
+    if(!url||native&&!matchesContract(url,contract))continue;
+    if(native&&String(params.method??'GET').toUpperCase()!=='POST')continue;
     attempts++;if(!postUrls.includes(url))postUrls.push(url);
     if(row.is_error)continue;
-    if(submissionResponseSucceeded(row.result))ids.push(Number(row.id));
+    const succeeded=native?submissionResponseSucceeded(row.result):bashSubmission(params,row.result,contract)?.succeeded===true;
+    if(succeeded)ids.push(Number(row.id));
   }
   return {submitted:ids.length>0,evidence_ids:ids,attempts,post_urls:postUrls,
     detail:ids.length?`已有 ${ids.length} 次成功提交回执（#${ids.join(',#')}）`:attempts?`已有 ${attempts} 次 POST 尝试但没有成功响应`:'尚无提交接口的 POST 尝试'};
 }
 
+export interface FindingRegistrationGap {submissions:number;evidence_ids:number[];detail:string}
+/** Platform findings are the canonical record of reproduced vulnerabilities.
+ * Delivering to any external endpoint or scoreboard never replaces them. */
+export async function findingRegistrationGap(db:Pick<Pool,'query'>,taskId:number,evidenceIds:number[]):Promise<FindingRegistrationGap|null>{
+  if(!evidenceIds.length)return null;
+  const row=(await db.query(`SELECT count(*)::int AS n FROM findings
+    WHERE task_id=$1 AND COALESCE(status,'') NOT IN('false_positive','duplicate')`,[taskId])).rows[0];
+  if(Number(row?.n??0)>0)return null;
+  return {submissions:evidenceIds.length,evidence_ids:evidenceIds,
+    detail:`已有 ${evidenceIds.length} 次成功交付提交回执，但平台尚无 report_finding 登记的有效发现`};
+}
+
 export function deliveryGuidance(contract:DeliveryContract):string{
   if(!contract.required)return '';
-  return `\n【交付提交契约】任务要求把已验证结果提交到 ${contract.submit_url??contract.path}。必须使用 POST（Content-Type: application/json）${contract.range_code?`，并携带 range_code=${contract.range_code}`:''}。GET 或字段缺失时接口返回的“操作失败/靶场标识不匹配”是通用响应，不代表接口不可用；先核对请求方法、JSON 字段与 range_code，提交成功后把实际回执与响应结果写入事实。宿主会在存在已验证发现后把提交意图提升为 unlock 优先级，并在尚无成功提交回执前拒绝结案。`;
+  return `\n【交付提交契约】任务要求把已验证结果提交到 ${contract.submit_url??contract.path}。必须使用 POST（Content-Type: application/json）${contract.range_code?`，并携带 range_code=${contract.range_code}`:''}。GET 或字段缺失时接口返回的“操作失败/靶场标识不匹配”是通用响应，不代表接口不可用；先核对请求方法、JSON 字段与 range_code，提交成功后把实际回执与响应结果写入事实。宿主会在存在已验证发现后把提交意图提升为 unlock 优先级，并在尚无成功提交回执前拒绝结案。向任何外部接口或记分板提交成功都不替代平台的 report_finding 登记：每条已复现漏洞都要登记为发现，存在成功提交回执却没有有效发现时结案会被拒绝。`;
 }
 
 /** Create or promote a host-owned delivery intent after a finding is verified.
