@@ -63,6 +63,10 @@ test('task scene is a read-only projection of owned sessions, durable evidence a
   const degraded=(await new StudioService(pool).read(aid))!.actors.find(a=>a.source_worker==='business_logic')!;
   assert.equal(degraded.state,'stopped','降级的专项岗位不能显示为待命');
   assert.match(degraded.current_work,/^执行异常：专项规划本轮时间已用完$/);
+  await pool.query("UPDATE task_planning_roles SET rounds=24 WHERE task_id=$1 AND role='business_logic'",[aid]);
+  const exhausted=(await new StudioService(pool).read(aid))!.actors.find(a=>a.source_worker==='business_logic')!;
+  assert.equal(exhausted.state,'stopped');
+  assert.equal(exhausted.current_work,'专项研判轮次已用完（24/24）');
   const offConfig={...strategicDefaults,enabled:false};
   await pool.query("INSERT INTO strategic_settings(id,config) VALUES(true,$1::jsonb) ON CONFLICT(id) DO UPDATE SET config=EXCLUDED.config",[JSON.stringify(offConfig)]);
   const offSpecialist=(await new StudioService(pool).read(aid))!.actors.find(a=>a.source_worker==='business_logic')!;
