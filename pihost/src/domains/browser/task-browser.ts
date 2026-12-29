@@ -410,6 +410,7 @@ export class TaskBrowsers {
     const s=this.find(ctx.taskId,id),url=webUrl(address);await this.allowed(ctx.taskId,url.origin);
     if(!s.shared||s.authLocked)throw new Error('浏览器环境尚未交给 Agent，或正在人工登录');
     if(![...s.tabs.values()].some(t=>{try{return new URL(t.page.url()).origin===url.origin;}catch{return false;}}))throw new Error('请先在该环境访问目标站点');
+    this.refreshIdle(s);
     const cookies=await s.context.cookies(address),headers:Record<string,string>={};
     if(cookies.length)headers.cookie=cookies.map(c=>c.name+'='+c.value).join('; ');
     const auth=s.headers.get(url.origin),hash=this.cookieHash(cookies);
@@ -418,6 +419,7 @@ export class TaskBrowsers {
     return {headers,receipt:{environment_id:s.id,name:s.name,revision:createHash('sha256').update(hash+'\0'+(headers.authorization??'')).digest('hex').slice(0,12),authorization_observed:!!headers.authorization},
       acceptResponse:async(response:Record<string,unknown>)=>{
         if(!this.sessions.has(s.id))return;
+        this.refreshIdle(s);
         await this.task(ctx.taskId!);
         if(this.cookieHash(await s.context.cookies(address))!==hash)return;
         const values=response['set-cookie'];if(!values)return;

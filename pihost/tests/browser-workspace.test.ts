@@ -99,6 +99,11 @@ test('real Chromium workspace: human login, isolated environments, tabs, Worker/
   const authA=await browsers.authHeaders(ctx,a.environment_id,origin+'/who'),authB=await browsers.authHeaders(ctx,b.environment_id,origin+'/who');
   assert.match(authA.headers.cookie,/sid=alice/);assert.match(authB.headers.cookie,/sid=bob/);
   assert.equal(authA.headers.authorization,'Bearer-alice');assert.equal(authB.headers.authorization,'Bearer-bob');
+  {
+   const sessionA=(browsers as any).sessions.get(a.environment_id),idleBefore=sessionA.idle;
+   await browsers.authHeaders(ctx,a.environment_id,origin+'/who');
+   assert.notEqual(sessionA.idle,idleBefore,'HTTP auth reuse refreshes the environment idle timer');
+  }
   const snapshot=await browsers.execute(ctx,{action:'snapshot',environment_id:a.environment_id,tab_id:a.tab_id});assert.match(JSON.stringify(snapshot),/Signed alice/);
   const tab=await browsers.execute(ctx,{action:'new_tab',environment_id:a.environment_id,url:origin+'/session'}) as any;
   assert.notEqual(tab.tab_id,a.tab_id);assert.match(tab.snapshot,/Session blank Local alice/);
