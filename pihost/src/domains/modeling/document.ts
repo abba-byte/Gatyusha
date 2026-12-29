@@ -49,6 +49,57 @@ export function mergeDocument(base: JsonObject, patch: JsonObject): JsonObject {
   }
   return next;
 }
+/** LLMs occasionally mis-shape `paths` with one obvious intent: a JSON-encoded
+ * string, an extra {paths:{…}} wrapper, same-target absolute URLs, or empty /
+ * placeholder keys that carry no operations. Recover those before validation so
+ * a modeling run does not spend its budget resending the same structural
+ * mistake; anything ambiguous is kept as-is for validateDocument to reject. */
+export function normalizeSubmissionPaths(raw: unknown, target?: string): { paths: JsonObject; adjustments: string[] } {
+  const adjustments: string[] = [];
+  let parsed: unknown = raw;
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed); }
+    catch { throw new Error('paths 必须是 JSON 对象（不能是字符串）。示例：{"paths":{"/health":{"get":{"responses":{"200":{"description":"成功"}}}}}}'); }
+    if (!object(parsed)) throw new Error('paths 必须是 JSON 对象（不能是字符串、数组或数字）。示例：{"paths":{"/health":{"get":{"responses":{"200":{"description":"成功"}}}}}}');
+    adjustments.push('paths 由 JSON 字符串解析为对象');
+  }
+  if (!object(parsed)) throw new Error('paths 必须是 JSON 对象');
+  let map: JsonObject = parsed;
+  let targetOrigin = '';
+  if (target) { try { targetOrigin = new URL(normalizeTarget(target)).origin; } catch { targetOrigin = ''; } }
+  // Unwrap accidental { paths: { … } } nesting (possibly repeated).
+  for (let depth = 0; depth < 2; depth++) {
+    const keys = Object.keys(map);
+    if (keys.length === 1 && keys[0] === 'paths' && object(map.paths)) {
+      map = map.paths; adjustments.push('已解包多余的 paths 外层'); continue;
+    }
+    break;
+  }
+  const paths: JsonObject = {};
+  for (const [rawKey, item] of Object.entries(map)) {
+    let key = rawKey.trim();
+    const empty = item === null || item === undefined || (object(item) && Object.keys(item).length === 0);
+    if (key === '') {
+      if (empty) { adjustments.push('已忽略空路径键'); continue; }
+      key = '/'; adjustments.push('空路径键已归一为 /');
+    } else if (/^https?:\/\//i.test(key)) {
+      try {
+        const url = new URL(key);
+        if (targetOrigin && url.origin === targetOrigin) {
+          const pathname = url.pathname || '/';
+          adjustments.push(`已将同目标完整 URL 归一为路径：${rawKey} → ${pathname}`);
+          key = pathname;
+        }
+      } catch { /* leave for validation */ }
+    }
+    if (!key.startsWith('/') && empty) { adjustments.push(`已忽略无内容的占位键：${rawKey}`); continue; }
+    if (!(key in paths)) { paths[key] = item; continue; }
+    const existing = paths[key];
+    if (object(existing) && object(item)) paths[key] = { ...existing, ...item };
+    else if (object(item)) paths[key] = item;
+  }
+  return { paths, adjustments };
+}
 export function endpointIndex(doc: JsonObject) {
   const result: {method:string;path:string;summary:string}[]=[];
   for(const [path,item] of Object.entries(object(doc.paths)?doc.paths:{})) {
@@ -66,7 +117,7 @@ export function validateDocument(doc: unknown, final=false): string[] {
   else {
     if(Object.keys(doc.paths).length>5000)errors.push('路径数不能超过 5000');
     for(const [path,item] of Object.entries(doc.paths)) {
-      if(!path.startsWith('/')||!object(item)){errors.push(`无效路径项：${path}`);continue;}
+      if(!path.startsWith('/')||!object(item)){errors.push(`无效路径项：${JSON.stringify(path)}（键必须是非空且以 / 开头的路径，如 "/"、"/admin/login"；值必须是对象）`);continue;}
       for(const method of HTTP_METHODS)if(method in item) {
         const operation=item[method];
         if(!object(operation)||!object(operation.responses)||!Object.keys(operation.responses).length)errors.push(`${method.toUpperCase()} ${path} 缺少 responses`);

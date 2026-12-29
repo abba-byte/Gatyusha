@@ -116,6 +116,23 @@ test('invalid submission is atomic, terminal writes fail, and drafts survive can
   await assert.rejects(service.publish(job.task_id));assert.deepEqual((await service.get(job.task_id)).document,before.document);
   const retried=await service.retry(job.task_id);assert.deepEqual((await service.get(retried.task_id)).document,before.document);
 });
+test('modeler path shape mistakes are normalized instead of looping on validation errors',async()=>{
+  const job=await service.request({target:'https://shape-fix.test/admin/login',queued:true});await running(job.task_id);
+  const first=await service.submit(job.task_id,{paths:JSON.stringify({'https://shape-fix.test/orders':{get:operation},'':{}}) as unknown as Record<string,unknown>});
+  assert.equal(first.path_count,1);assert.equal(first.operation_count,1);
+  assert.ok(first.adjusted_paths?.some(v=>v.includes('JSON 字符串')));assert.ok(first.adjusted_paths?.some(v=>v.includes('完整 URL 归一')));
+  const second=await service.submit(job.task_id,{paths:{paths:{'/orders':{post:operation}}}});
+  assert.equal(second.operation_count,2);assert.ok(second.adjusted_paths?.some(v=>v.includes('解包')));
+  const saved=await service.get(job.task_id);
+  assert.deepEqual(Object.keys(saved.document.paths),['/orders']);
+  assert.deepEqual(Object.keys(saved.document.paths['/orders'] as Record<string,unknown>).sort(),['get','post']);
+  registerModelingTools(service);
+  const viaTool=await runTool(pool,'api_model_submit',{paths:JSON.stringify({'/health':{get:operation}})},{businessKind:'worker',businessId:`task-${job.task_id}-modeling`,agentKey:'modeler',taskId:job.task_id});
+  assert.equal(viaTool.status,'executed');
+  await assert.rejects(service.submit(job.task_id,{paths:'not json' as unknown as Record<string,unknown>}),/paths 必须是 JSON 对象/);
+  await assert.rejects(service.submit(job.task_id,{paths:{'':{get:operation},bad:{get:operation}}}),/无效路径项："bad"/);
+  const after=await service.get(job.task_id);assert.deepEqual(Object.keys(after.document.paths).sort(),['/health','/orders']);
+});
 test('scope constraints separate shared jobs and original user instructions reach modeling',async()=>{
   const p=await parent('只读取公开接口，不访问管理后台'),q=await parent('允许核验管理接口');
   await pool.query("INSERT INTO task_constraints(task_id,text,kind) VALUES($1,'不访问管理后台','deny')",[p]);

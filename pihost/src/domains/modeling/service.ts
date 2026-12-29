@@ -3,7 +3,7 @@ import {initialModelingTargets,discoveryModelingTarget} from '../tasks/targets.t
 import {networkBinding} from '../network/binding.ts';
 import type {Pool,PoolClient} from 'pg';
 import {createHash} from 'node:crypto';
-import {endpointIndex,mergeDocument,normalizeTarget,object,skeleton,validateDocument,validateEntities,type JsonObject} from './document.ts';
+import {endpointIndex,mergeDocument,normalizeSubmissionPaths,normalizeTarget,object,skeleton,validateDocument,validateEntities,type JsonObject} from './document.ts';
 
 export class ModelingError extends Error {
   constructor(message:string,readonly status=400){super(message);}
@@ -164,12 +164,19 @@ export class ModelingService {
     const c=await this.pool.connect();try{
       await c.query('BEGIN');const run=await this.lockRun(c,id);
       if(input.openapi!==undefined&&!object(input.openapi))throw new ModelingError('openapi 必须是文档对象');
-      for(const key of ['paths','components'] as const)if(input[key]!==undefined&&!object(input[key]))throw new ModelingError(`${key} 必须是对象`);
-      const doc=mergeDocument((input.openapi??run.document) as JsonObject,{...(input.paths!==undefined?{paths:input.paths}:{}),...(input.components!==undefined?{components:input.components}:{})});
-      const errors=validateDocument(doc);if(errors.length)throw new ModelingError(errors.join('；')+'。提交格式：paths 只含 / 开头的路径；responses 只含状态码；文档头放 openapi，实体放最外层 entities。只修正本批错误，不必重发全部已保存内容。');
+      if(input.components!==undefined&&!object(input.components))throw new ModelingError('components 必须是对象');
+      let paths:JsonObject|undefined,adjustments:string[]=[];
+      if(input.paths!==undefined){
+        const target=(await c.query('SELECT target FROM business_systems WHERE id=$1',[run.system_id])).rows[0]?.target as string|undefined;
+        let normalized:{paths:JsonObject;adjustments:string[]};
+        try{normalized=normalizeSubmissionPaths(input.paths,target);}catch(e){throw new ModelingError((e as Error).message);}
+        paths=normalized.paths;adjustments=normalized.adjustments;
+      }
+      const doc=mergeDocument((input.openapi??run.document) as JsonObject,{...(paths!==undefined?{paths}:{}),...(input.components!==undefined?{components:input.components}:{})});
+      const errors=validateDocument(doc);if(errors.length)throw new ModelingError(errors.join('；')+'。提交格式：paths 必须是对象，键只用 / 开头的路径（如 "/admin/login"），不能是字符串、空字符串、完整 URL 或占位名；responses 只放状态码；文档头放 openapi，实体放最外层 entities。只修正本批错误，不必重发全部已保存内容。');
       const entities=input.entities===undefined?run.entities:validateEntities(input.entities);
       await c.query('UPDATE business_model_runs SET document=$2::jsonb,entities=$3::jsonb,submissions=submissions+1,finish_requested=FALSE,updated_at=now() WHERE task_id=$1',[id,JSON.stringify(doc),JSON.stringify(entities)]);
-      const counters={path_count:Object.keys(doc.paths as JsonObject).length,operation_count:endpointIndex(doc).length,entity_count:entities.length};
+      const counters={path_count:Object.keys(doc.paths as JsonObject).length,operation_count:endpointIndex(doc).length,entity_count:entities.length,...(adjustments.length?{adjusted_paths:adjustments}:{})};
       await this.event(c,id,'modeling_submitted',{...counters,note:input.note??''});await c.query('COMMIT');return counters;
     }catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}
   }

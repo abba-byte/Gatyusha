@@ -26,7 +26,7 @@ export const MODELING_EXECUTION_GUIDANCE=`
 建模执行策略：先交付可复用的精简首版，再通过增量建模深化。复用宿主提供的入口响应，避免重复请求同一入口。抓取页面、JS、API 时优先并行获取少量关键证据；同一入口连续失败两次就停止重试，不做跨站网络排查，不用 curl --retry 或长时间 TaskOutput 等待。
 先保存 2～3 个已识别接口及核心实体，再按模块补充。每次提交控制在约 2000 输出 token 内；省略大段示例、重复响应和无依据的字段枚举。同一路径和 HTTP 方法只有一个 operation，多 action 用参数枚举或 x-gatyusha-actions 概括，不重写整份已提交内容。已覆盖主要模块（约 20 个以上路径或核心业务模块）后立即 api_model_done，说明覆盖范围与缺口，不要求穷举全部功能；禁止为逐条比对 /actuator/mappings 等超过 30 条的大清单或补齐细枝末节差异而反复提交，缺口写入 summary 即可，避免耗尽执行预算导致草稿无法发布。
 api_model_submit 最小合法分片示例：{"paths":{"/health":{"get":{"responses":{"200":{"description":"成功"}}}}}}。每个状态码响应对象都需要 description 字符串；operation.description 不能替代 responses["200"].description。原有 content/schema 可以保留，不必为修 description 删除响应结构。
-api_model_submit 的 paths 只放以 / 开头的路径；responses 只放状态码，summary/tags 放在 operation 层。文档头放 openapi 文档对象，实体放最外层 entities。不要把 openapi/info/entities 塞进 paths，也不要把整个公开框架的记忆当作目标站证据。没有实际证据的部分明确留为缺口。`;
+api_model_submit 的 paths 必须是 JSON 对象（不要传转义后的字符串），键只放以 / 开头的路径（如 "/admin/login"），不要空字符串、完整 URL、占位名或再嵌套一层 paths；responses 只放状态码，summary/tags 放在 operation 层。文档头放 openapi 文档对象，实体放最外层 entities。每次只提交当前修正或新增的少量路径分片；校验报错后只改报错项，不要重发整份文档。不要把 openapi/info/entities 塞进 paths，也不要把整个公开框架的记忆当作目标站证据。没有实际证据的部分明确留为缺口。`;
 
 export const MODELING_SETTLEMENT_PROMPT='收尾最后一步：立即调用 api_model_done，summary 简述已覆盖模块、未覆盖缺口和推断内容。禁止再次提交草稿、读取或扩展建模范围；这是唯一允许的收尾动作。';
 
