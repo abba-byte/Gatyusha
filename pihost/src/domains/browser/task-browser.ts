@@ -106,7 +106,7 @@ export class TaskBrowsers {
   private async allowed(taskId:number,origin:string,human=false,sameSite=false){
     const task=await this.task(taskId,human);
     if(!browserOriginAllowed(taskWebTargets(task),origin,sameSite))
-      throw new BrowserTargetError("浏览器目标未在任务中登记，请在任务范围内操作");
+      throw new BrowserTargetError(`浏览器目标未在任务中登记，请在任务范围内操作（task=${taskId}，origin=${origin}，same_site=${sameSite}，targets=${JSON.stringify(taskWebTargets(task))}）`);
   }
   private find(taskId:number,id:string){
     const s=this.sessions.get(id);if(!s||s.taskId!==taskId)throw new Error("浏览器环境已结束");return s;

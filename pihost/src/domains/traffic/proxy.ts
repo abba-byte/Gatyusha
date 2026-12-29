@@ -98,12 +98,13 @@ export class TrafficProxy {
       if(!this.authenticated(req)){socket.end('HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\n\r\n');return;}
       const u=new URL('https://'+req.url);if(u.username||u.password||u.pathname!=='/'||u.search||u.hash)throw new Error('invalid CONNECT authority');
       if (this.scoped && !await this.scoped.authorize(u, "CONNECT", true)) {
+        console.warn('[traffic] CONNECT blocked:',u.host);
         socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
       }
       const host=u.hostname.replace(/^\[|\]$/g,''),server=this.leaf(host,u.host);
       socket.write('HTTP/1.1 200 Connection Established\r\n\r\n',()=>{if(head.length)socket.unshift(head);server.emit('connection',socket);});
-    }catch(e){console.warn('[traffic] CONNECT:',String(e));socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');}
+    }catch(e){console.warn('[traffic] CONNECT:',String(req.url??''),String(e));socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');}
   }
   private async forward(req:IncomingMessage,res:ServerResponse,authority?:string){
     if(!this.authenticated(req,authority)){res.writeHead(407,{'Proxy-Authenticate':'Basic realm="Gatyusha task"'});res.end();return;}

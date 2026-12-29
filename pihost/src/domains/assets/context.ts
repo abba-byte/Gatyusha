@@ -13,7 +13,7 @@ export class AssetContextService{
  constructor(private readonly pool:Pool){}
  async list(taskId:number,p:{dsl?:string;type?:string;id?:number;ids?:number[];limit?:number;offset?:number}){
   const ids=(p.id??0)>0?[p.id!]:p.ids?.length?p.ids:null;
-  if(!ids&&!p.dsl)throw new Error('未传 id/ids 时 dsl 不能为空：不允许无条件查询全部资产，请提供查询条件');
+  if(!ids&&!p.dsl)throw new Error('未传 id/ids 时 dsl 不能为空：不允许无条件查询全部资产，请提供查询条件；例如 dsl="ip=172.21.0.1" 或 dsl="url=/api" 或 type=service 配合 dsl，也可用 id/ids 直取已知资产 id');
   const args:unknown[]=taskId>0?[taskId]:[],add=(v:unknown)=>{args.push(v);return `$${args.length}`;};
   let condition:string;
   if(ids)condition=`id=ANY(${add(ids)}::bigint[])`;

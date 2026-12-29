@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **提升工具拒绝与浏览器目标拦截的可诊断性**：Worker 调用未装配的 `list_facts`、`list_assets` 空 `dsl`、`record_strategy_review` 误引用 goal 节点等报错本质是岗位工具集与参数/证据护栏按设计生效，并非功能缺陷，因此不放宽护栏；改为在拒绝信息中给出可操作纠正：`list_assets` 拒绝时附 `dsl`/`id`/`ids` 示例，`BrowserTargetError` 附带 `task`、`origin`、`same_site` 与已登记 `targets`，`TrafficProxy` 的 CONNECT 拒绝/异常日志附带 authority。这样后续可直接判定被拦截的具体主机，无需依赖时间相关性推断。回归测试 15/15 通过。
 - **修复 IP 字面量目标不写 `ip` 且被误记为 `root_domain`**：任务目标或 `insert_assets` 传入纯 IP 地址（如 `http://172.21.0.1:8081`）时，`resolveAssetHostIP` 会跳过 IP 字面量，导致 `service` / `endpoint` 的 `ip` 字段为空，同时写入逻辑把 IP 当作根域生成一条 `root_domain` 资产，IP 派生资产的 `bound_domains` 也错误包含该 IP。现在 `service` / `endpoint` 的 IP 字面量目标直接写入 `ip` 并派生 `ip` 资产（不再写 `root_domain` 字段与 `root_domain` 资产，`bound_domains` 只记录真实域名），显式登记 `root_domain` / `subdomain` 为 IP 时返回明确错误；补充回归测试（`assets.test.ts` + `asset-alias-dedup.test.ts` 8/8 通过）。任务 #12 的存量服务/端点已回填 IP 并清理误建的 `root_domain` 资产。
 - **自动补全 IP 资产并引导登记应用资产**：`insert_assets` 写入 `service` / `endpoint` 时若未填 `ip`，后端会解析域名（IPv4、1.5 秒超时、10 分钟缓存，失败静默跳过不阻塞入库）并把 IP 回填到资产、自动派生一条 `ip` 资产（带绑定域名、开放端口并关联任务）；`insert_assets` 对 `endpoint` 也不再丢弃显式传入的 `ip`。同时 Worker 资产指引与 `insert_assets` 说明补充要求：识别出独立业务系统或 Web 应用时登记 `type=app`（`app_name` 必填），否则「业务资产 → 应用」始终为空。补充回归测试（`assets.test.ts` 5/5 通过）。
 - **修复「业务资产 → 系统与业务 → 执行过程」打开后出现异常**：建模面板的「执行过程」按钮原指向建模子任务自身（如任务 #11）的会话页；建模子任务按设计不是独立任务房间，`/api/tasks/:id/studio` 对建模任务返回 404，页面因此显示「成员状态暂未更新。重试」并弹出空的「群聊会话操作」抽屉。现在按钮改为跳转到来源测试任务（`source_task_id`）的工作台，可在其中查看业务建模研究员等成员与执行记录。
