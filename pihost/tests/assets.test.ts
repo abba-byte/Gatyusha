@@ -143,6 +143,25 @@ test("service/endpoint 未填 ip 时自动解析域名并派生 ip 资产", asyn
   assert.equal(explicit.asset?.ip, "198.51.100.7", "显式 ip 优先于解析结果");
 });
 
+test("IP 字面量目标直接写入 ip，不派生 root_domain", async () => {
+  const resolver = async () => { throw new Error("不应解析 IP 字面量"); };
+  const auto = new AssetsService(pool, path.join(TMP, "dlq.jsonl"), resolver);
+  const svc = await auto.upsertSource({ type: "service", url: "http://198.51.100.9:8080/", task_id: 1, source: "agent" });
+  assert.equal(svc.ok, true);
+  assert.equal(svc.asset?.ip, "198.51.100.9", "IP 字面量直接写入 service.ip");
+  assert.equal(svc.asset?.root_domain ?? null, null, "IP 目标不写 root_domain 字段");
+  const ipRows = await pool.query("SELECT * FROM assets WHERE type='ip' AND ip='198.51.100.9'");
+  assert.equal(ipRows.rowCount, 1, "派生一条 ip 资产");
+  assert.ok((ipRows.rows[0].bound_domains ?? []).length === 0);
+  const roots = await pool.query("SELECT 1 FROM assets WHERE type='root_domain' AND domain='198.51.100.9'");
+  assert.equal(roots.rowCount, 0, "IP 目标不生成 root_domain 资产");
+  const ep = await auto.upsertSource({ type: "endpoint", url: "http://198.51.100.9:8080/api/x", method: "GET", task_id: 1, source: "agent" });
+  assert.equal(ep.ok, true);
+  assert.equal(ep.asset?.ip, "198.51.100.9", "endpoint 继承 IP 字面量");
+  const badRoot = await auto.upsertSource({ type: "root_domain", domain: "198.51.100.9" });
+  assert.equal(badRoot.ok, false, "root_domain 拒绝 IP 字面量");
+});
+
 after(async()=>{
  server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));
  await pool.end();await admin.query('DROP SCHEMA '+schema+' CASCADE');await admin.end();await rm(TMP,{recursive:true,force:true});
