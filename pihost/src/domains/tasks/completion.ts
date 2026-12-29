@@ -27,6 +27,7 @@ export async function finishAchievedTask(c:PoolClient,taskId:number):Promise<boo
  if(!review||review.outcome!=='achieved')return false;
  if((await c.query("SELECT 1 FROM finding_verifications WHERE task_id=$1 AND state IN('pending','running') LIMIT 1",[taskId])).rowCount)return false;
  if(!await capabilityCompletionReady(c,taskId))return false;
+ await normalizeFindingsForClosure(c,taskId,'任务目标达成');
  await saveTaskReport(c,taskId,'final','任务目标达成');
  const changed=await c.query(`UPDATE tasks SET status='done',paused=FALSE,queued=FALSE,queued_at=NULL,
    completed_at=COALESCE(completed_at,now()),updated_at=now()
@@ -36,6 +37,53 @@ export async function finishAchievedTask(c:PoolClient,taskId:number):Promise<boo
  await c.query("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('task',$1,'task_done',$2)",[String(taskId),JSON.stringify({reason:'goals_achieved',review})]);
  return true;
 }
+/** Terminalize finding verification/report state before a final report snapshot.
+ * A closed task must not keep process states such as running/pending, stale
+ * verification-running gaps, or open report-gap questions. */
+export async function normalizeFindingsForClosure(c:PoolClient,taskId:number,reason:string):Promise<void>{
+ await c.query(`UPDATE findings SET verification_status='needs_evidence',updated_at=now()
+  WHERE task_id=$1 AND verification_status IN('pending','running')`,[taskId]);
+ const gapRows=(await c.query(`SELECT id,payload#>>'{report_gap,finding_id}' AS finding_id,
+   payload#>>'{follow_up,question}' AS question,assessment_state,payload#>>'{follow_up,state}' AS follow_state
+  FROM exploration_nodes WHERE task_id=$1 AND kind='fact' AND payload#>>'{report_gap,finding_id}' IS NOT NULL`,[taskId])).rows;
+ const normalize=(value:unknown)=>String(value??'').normalize('NFKC').trim().replace(/\s+/g,' ');
+ const resolved=new Map<number,Set<string>>();
+ for(const gap of gapRows){
+  if(gap.assessment_state==='active'&&['pending','dispatched'].includes(String(gap.follow_state)))continue;
+  const id=Number(gap.finding_id),set=resolved.get(id)??new Set<string>();set.add(normalize(gap.question));resolved.set(id,set);
+ }
+ await c.query(`UPDATE exploration_nodes SET assessment_state='superseded',
+  payload=jsonb_set(jsonb_set(payload,'{follow_up,state}','"superseded"'::jsonb),'{follow_up,reason}',$2::jsonb),
+  content_version=content_version+1,updated_at=now()
+  WHERE task_id=$1 AND kind='fact' AND assessment_state='active'
+   AND payload#>>'{report_gap,finding_id}' IS NOT NULL AND payload#>>'{follow_up,state}' IN('pending','dispatched')`,
+  [taskId,JSON.stringify(reason)]);
+ const rows=(await c.query(`SELECT id,report_status,report_quality,verification_status FROM findings WHERE task_id=$1 ORDER BY id`,[taskId])).rows;
+ for(const row of rows){
+  let status=String(row.report_status??'basic');
+  if(['pending','running','awaiting_verification'].includes(status))status='needs_evidence';
+  const quality=row.report_quality&&typeof row.report_quality==='object'?{...row.report_quality}:{};
+  if(Array.isArray(quality.gaps)){
+   const resolvedQuestions=resolved.get(Number(row.id))??new Set<string>();
+   quality.gaps=quality.gaps.filter((gap:unknown)=>{
+    if(typeof gap!=='string')return false;
+    if(resolvedQuestions.has(normalize(gap)))return false;
+    if(String(row.verification_status)==='verified'&&(/verification:\d+:(?:pending|running)/i.test(gap)||/(独立复核|独立验证)[^。\n]*(running|pending|待复核|复核中|尚无复核结论)/i.test(gap)))return false;
+    return true;
+   });
+   if(!quality.gaps.length)delete quality.gaps;
+  }
+  if(String(row.verification_status)==='verified'){
+   const gate=quality.publication_gate&&typeof quality.publication_gate==='object'?{...quality.publication_gate}:{};
+   gate.independently_verified=true;
+   gate.unresolved_core_gaps=Array.isArray(quality.gaps)&&quality.gaps.length>0;
+   quality.publication_gate=gate;
+  }
+  quality.task_closed=true;quality.closure_reason=reason;
+  await c.query('UPDATE findings SET report_status=$2,report_quality=$3::jsonb,updated_at=now() WHERE id=$1',[row.id,status,JSON.stringify(quality)]);
+ }
+}
+
 /** Generic host auto-close: once every goal node is met, stop remaining work and finalize immediately. */
 export async function autoFinishAchievedTask(pool:Pool,taskId:number):Promise<boolean>{
  const c=await pool.connect();
@@ -54,6 +102,7 @@ export async function autoFinishAchievedTask(pool:Pool,taskId:number):Promise<bo
   }
   await c.query("UPDATE finding_verifications SET state='superseded',finished_at=COALESCE(finished_at,now()) WHERE task_id=$1 AND state IN('pending','running')",[taskId]);
   await c.query("UPDATE finding_report_jobs SET state='superseded',finished_at=COALESCE(finished_at,now()),updated_at=now() WHERE finding_id IN(SELECT id FROM findings WHERE task_id=$1) AND state IN('pending','running','awaiting_verification','needs_evidence')",[taskId]);
+  await normalizeFindingsForClosure(c,taskId,reason);
   await c.query("UPDATE explorations SET status='achieved',updated_at=now() WHERE id=$1",[task.exploration_id]);
   const done=await c.query("UPDATE tasks SET status='done',paused=FALSE,queued=FALSE,queued_at=NULL,stopped_reason=$2,completed_at=COALESCE(completed_at,now()),updated_at=now() WHERE id=$1 AND status='running' RETURNING id",[taskId,reason]);
   if(!done.rowCount){await c.query('ROLLBACK');return false;}

@@ -26,7 +26,11 @@ export async function taskMarkdown(db:DB,taskId:number,now=new Date(),context?:{
  if(!rows.length)out+='本次未登记漏洞；这不代表目标不存在安全问题。\n\n';
  for(const [i,f] of rows.entries()){
   out+=`### ${i+1}. [${String(f.severity).toUpperCase()}] ${f.name||f.vulnclass||'未分类'}\n\n${f.summary||''}\n\n`;
-  out+='- 报告整理：'+reportStatusLabel(f.report_status)+'\n';
+  const unfinishedReport=phase==='final'&&['pending','running','awaiting_verification','needs_evidence'].includes(String(f.report_status??''));
+  const reportLabel=unfinishedReport
+   ?(String(f.verification_status)==='verified'?'待更新（已独立验证，报告未完成整理）':'未完成整理（任务已收尾，待补证）')
+   :reportStatusLabel(f.report_status);
+  out+='- 报告整理：'+reportLabel+'\n';
   out+='- 独立复核：'+({verified:'已独立验证',pending:'待复核',running:'复核中',not_reproduced:'本轮未复现（不等同已修复）',needs_evidence:'待补证',not_reviewed:'未独立复核'}[String(f.verification_status??'not_reviewed')]??'未独立复核')+'\n';
   if(f.node_id)out+='- 发现路径节点：#'+f.node_id+'\n';
   if(f.id)out+='- [查看发现及链路](/function/findings/detail?id='+f.id+')\n';
