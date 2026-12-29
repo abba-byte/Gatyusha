@@ -33,6 +33,9 @@ export function skeleton(title: string, target: string): JsonObject {
 }
 export function mergeDocument(base: JsonObject, patch: JsonObject): JsonObject {
   const next = {...base,...patch};
+  // Incremental openapi metadata updates (for example only info.version) must
+  // not discard the existing document title or description.
+  if (object(base.info) && object(patch.info)) next.info = {...base.info,...patch.info};
   if (object(patch.paths)) {
     const paths: JsonObject = {...(object(base.paths)?base.paths:{})};
     for (const [path,item] of Object.entries(patch.paths)) {

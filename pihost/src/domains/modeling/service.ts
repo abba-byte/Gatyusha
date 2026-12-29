@@ -172,7 +172,10 @@ export class ModelingService {
         try{normalized=normalizeSubmissionPaths(input.paths,target);}catch(e){throw new ModelingError((e as Error).message);}
         paths=normalized.paths;adjustments=normalized.adjustments;
       }
-      const doc=mergeDocument((input.openapi??run.document) as JsonObject,{...(paths!==undefined?{paths}:{}),...(input.components!==undefined?{components:input.components}:{})});
+      // openapi can be a full document or only metadata; merge it as a patch so
+      // an incremental update never wipes previously submitted paths/components.
+      const base=input.openapi===undefined?run.document as JsonObject:mergeDocument(run.document as JsonObject,input.openapi as JsonObject);
+      const doc=mergeDocument(base,{...(paths!==undefined?{paths}:{}),...(input.components!==undefined?{components:input.components}:{})});
       const errors=validateDocument(doc);if(errors.length)throw new ModelingError(errors.join('；')+'。提交格式：paths 必须是对象，键只用 / 开头的路径（如 "/admin/login"），不能是字符串、空字符串、完整 URL 或占位名；responses 只放状态码；文档头放 openapi，实体放最外层 entities。只修正本批错误，不必重发全部已保存内容。');
       const entities=input.entities===undefined?run.entities:validateEntities(input.entities);
       await c.query('UPDATE business_model_runs SET document=$2::jsonb,entities=$3::jsonb,submissions=submissions+1,finish_requested=FALSE,updated_at=now() WHERE task_id=$1',[id,JSON.stringify(doc),JSON.stringify(entities)]);

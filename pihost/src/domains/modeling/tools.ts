@@ -31,7 +31,7 @@ export function registerModelingTools(service:ModelingService){
   // Models sometimes send paths/openapi/components as a JSON string; let those
   // reach the service so it can parse or explain the shape instead of failing with a raw schema dump.
   const objectOrJsonString={anyOf:[{type:'object',additionalProperties:true},{type:'string'}]};
-  registerTool({key:'api_model_submit',description:'分批保存当前建模任务的 OpenAPI 3.0 草稿及业务实体。支持 openapi 整份文档或 paths/components 分片；paths 是对象，键必须是 / 开头的路径（如 "/admin/login"），同路径按 HTTP 方法合并。',params:{},required:[],
+  registerTool({key:'api_model_submit',description:'分批保存当前建模任务的 OpenAPI 3.0 草稿及业务实体。支持 openapi 文档/元数据或 paths/components 分片，均增量合并到已有草稿（不传 paths 不会清空已有接口）；paths 是对象，键必须是 / 开头的路径（如 "/admin/login"），同路径按 HTTP 方法合并。',params:{},required:[],
     schema:{type:'object',properties:{openapi:objectOrJsonString,paths:objectOrJsonString,components:objectOrJsonString,entities:{type:'array',items:{type:'object',additionalProperties:true}},note:string}},
     execute:(p,ctx)=>{if(ctx.agentKey!=='modeler')throw new Error('仅建模任务可写入模型');return service.submit(task(ctx),p);}});
   registerTool({key:'api_model_done',description:'提交本次建模交付，必须先保存接口。summary 说明已覆盖模块、未覆盖内容及推断部分。当前运行成功结束后发布版本。',params:{},required:[],

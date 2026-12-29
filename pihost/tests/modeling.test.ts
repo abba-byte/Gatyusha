@@ -133,6 +133,23 @@ test('modeler path shape mistakes are normalized instead of looping on validatio
   await assert.rejects(service.submit(job.task_id,{paths:{'':{get:operation},bad:{get:operation}}}),/无效路径项："bad"/);
   const after=await service.get(job.task_id);assert.deepEqual(Object.keys(after.document.paths).sort(),['/health','/orders']);
 });
+test('incremental openapi metadata patches preserve submitted draft paths and components',async()=>{
+  const job=await service.request({target:'https://openapi-patch.test',queued:true});await running(job.task_id);
+  await service.submit(job.task_id,{paths:{'/orders':{get:operation},'/orders/{id}':{get:operation}},components:{schemas:{Order:{type:'object'}}}});
+  const patched=await service.submit(job.task_id,{openapi:{openapi:'3.0.3',info:{version:'0.1.1'}},paths:{'/admin/login':{get:operation}}});
+  assert.equal(patched.path_count,3);assert.equal(patched.operation_count,3);
+  const merged=await service.submit(job.task_id,{openapi:{info:{description:'增量说明'},paths:{'/orders':{post:operation}}}});
+  assert.equal(merged.path_count,3);assert.equal(merged.operation_count,4);
+  const saved=await service.get(job.task_id);
+  assert.deepEqual(Object.keys(saved.document.paths as object).sort(),['/admin/login','/orders','/orders/{id}']);
+  assert.deepEqual(Object.keys((saved.document.paths as any)['/orders']).sort(),['get','post']);
+  const info=saved.document.info as Record<string,unknown>;
+  assert.equal(info.title,'https://openapi-patch.test');assert.equal(info.version,'0.1.1');assert.equal(info.description,'增量说明');
+  assert.ok((saved.document.components as any).schemas.Order);
+  assert.deepEqual(validateDocument(saved.document,true),[]);
+  await service.requestFinish(job.task_id,'已覆盖增量补丁合并；无其他模块。合成测试数据，无真实目标验证。');await service.publish(job.task_id);
+  assert.equal((await service.get(job.task_id)).versions[0]!.path_count,3);
+});
 test('scope constraints separate shared jobs and original user instructions reach modeling',async()=>{
   const p=await parent('只读取公开接口，不访问管理后台'),q=await parent('允许核验管理接口');
   await pool.query("INSERT INTO task_constraints(task_id,text,kind) VALUES($1,'不访问管理后台','deny')",[p]);

@@ -1,6 +1,17 @@
 import assert from'node:assert/strict';
 import{test}from'node:test';
-import{validateDocument,skeleton,normalizeSubmissionPaths}from'../src/domains/modeling/document.ts';
+import{mergeDocument,validateDocument,skeleton,normalizeSubmissionPaths}from'../src/domains/modeling/document.ts';
+test('modeling document merge treats openapi metadata as an incremental patch',()=>{
+ const base={...skeleton('商城','https://shop.test'),info:{title:'商城',version:'0.1.0',description:'保留说明'},paths:{'/orders':{get:{summary:'读取',responses:{'200':{description:'成功'}}}}},components:{schemas:{Order:{type:'object'}}}};
+ const meta=mergeDocument(base,{openapi:'3.0.3',info:{version:'0.1.1'}});
+ assert.deepEqual(meta.info,{title:'商城',version:'0.1.1',description:'保留说明'});
+ assert.deepEqual(Object.keys(meta.paths as object),['/orders']);
+ assert.ok((meta.components as any).schemas.Order);
+ const next=mergeDocument(meta,{paths:{'/admin':{get:{responses:{'200':{description:'成功'}}}}}});
+ assert.deepEqual(Object.keys(next.paths as object).sort(),['/admin','/orders']);
+ assert.deepEqual(validateDocument(next,true),[]);
+});
+
 test('modeling validation points to the missing response description without discarding content',()=>{
  const document={...skeleton('fixture','http://fixture.test'),paths:{'/health':{get:{
    description:'operation description is not a response description',
