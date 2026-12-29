@@ -125,6 +125,21 @@ test("legacy deepseek search backend is normalized to ddgs", async () => {
   assert.equal(saved.json.web_search_backend, "ddgs");
 });
 
+test("browser login handoff wait is configurable and bounded", async () => {
+  const initial = await call("GET", "/api/settings", undefined, TOKEN);
+  assert.equal(initial.status, 200);
+  assert.equal(initial.json.browser_login_wait_seconds, 300);
+  const saved = await call("PUT", "/api/settings", { browser_login_wait_seconds: 600 }, TOKEN);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.json.browser_login_wait_seconds, 600);
+  const tooLow = await call("PUT", "/api/settings", { browser_login_wait_seconds: 10 }, TOKEN);
+  assert.equal(tooLow.status, 400);
+  const tooHigh = await call("PUT", "/api/settings", { browser_login_wait_seconds: 2000 }, TOKEN);
+  assert.equal(tooHigh.status, 400);
+  const persisted = await call("GET", "/api/settings", undefined, TOKEN);
+  assert.equal(persisted.json.browser_login_wait_seconds, 600);
+});
+
 test("teardown", async () => {
   await pool.query("DELETE FROM app_settings WHERE key LIKE 'settings.%' OR key LIKE 'secret.%'");
   server.close();

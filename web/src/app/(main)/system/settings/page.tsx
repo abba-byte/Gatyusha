@@ -17,7 +17,7 @@ import type { Settings } from "@/lib/types";
 import { TaskBudgetSettings } from "./_components/task-budget-settings";
 import { UpdateCard } from "./_components/update-card";
 const groups = {
-  execution: ["workers", "task_concurrency_enabled", "task_concurrency_limit"],
+  execution: ["workers", "browser_login_wait_seconds", "task_concurrency_enabled", "task_concurrency_limit"],
   network: ["global_proxy"],
   evidence: ["traffic_capture", "agent_traffic_binding"],
   search: ["web_search_enabled", "web_search_backend", "web_search_proxy"],
@@ -81,6 +81,15 @@ export default function SystemSettingsPage() {
     if (!base || !form || pending) return;
     if (group === "execution" && (!Number.isInteger(Number(form.workers)) || Number(form.workers) < 1)) {
       toast.error(tr("每个任务的并行测试成员数必须是正整数"));
+      return;
+    }
+    if (
+      group === "execution" &&
+      (!Number.isInteger(Number(form.browser_login_wait_seconds ?? 300)) ||
+        Number(form.browser_login_wait_seconds ?? 300) < 30 ||
+        Number(form.browser_login_wait_seconds ?? 300) > 1800)
+    ) {
+      toast.error(tr("人工接管等待时长需为 30–1800 秒的整数"));
       return;
     }
     if (
@@ -214,6 +223,25 @@ export default function SystemSettingsPage() {
                   }
                 />
                 <span className="text-xs text-muted-foreground">{tr("名成员 / 任务")}</span>
+              </SettingsRow>
+              <SettingsRow
+                title={tr("人工接管等待时长")}
+                htmlFor="browser-login-wait"
+                description={tr("Worker 调用 request_login 请求人工接管时，等待用户在浏览器内完成登录或操作的最长时间；超时后返回 timed_out。")}
+              >
+                <Input
+                  id="browser-login-wait"
+                  type="number"
+                  min={30}
+                  max={1800}
+                  className="w-28"
+                  value={Number.isNaN(form.browser_login_wait_seconds) ? "" : (form.browser_login_wait_seconds ?? 300)}
+                  disabled={!!pending}
+                  onChange={(event) =>
+                    set("browser_login_wait_seconds", event.target.value === "" ? Number.NaN : Number(event.target.value))
+                  }
+                />
+                <span className="text-xs text-muted-foreground">{tr("秒 / 次（默认 300 秒）")}</span>
               </SettingsRow>
             </SettingsSection>
             {bar("execution", "并发限制与单任务成员数量分别生效")}

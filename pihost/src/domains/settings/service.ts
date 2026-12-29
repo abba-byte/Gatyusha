@@ -30,6 +30,7 @@ const K = {
   globalProxy: "settings.global_proxy",
   pythonInterpreter: "settings.python_interpreter",
   workers: "settings.workers",
+  browserLoginWait: "settings.browser_login_wait_seconds",
   taskConcEnabled: "settings.task_concurrency_enabled",
   taskConcLimit: "settings.task_concurrency_limit",
   llmPoolEnabled: "settings.llm_pool_enabled",
@@ -57,6 +58,7 @@ const DEFS: Record<string, Def> = {
   global_proxy: { kind: "str", key: K.globalProxy, def: "" },
   python_interpreter: { kind: "str", key: K.pythonInterpreter, def: "" },
   workers: { kind: "int", key: K.workers, def: 6, min: 1 },
+  browser_login_wait_seconds: { kind: "int", key: K.browserLoginWait, def: 300, min: 30 },
   task_concurrency_enabled: { kind: "bool", key: K.taskConcEnabled, def: false },
   task_concurrency_limit: { kind: "int", key: K.taskConcLimit, def: DEFAULT_TASK_CONCURRENCY, min: 1 },
   batch_task_timeout_seconds:{kind:'int',key:'settings.batch_task_timeout_seconds',def:1800,min:60},
@@ -196,6 +198,7 @@ export class SettingsService {
         }
         case "network_channel_id":
         case "workers":
+        case "browser_login_wait_seconds":
         case "batch_task_timeout_seconds":
         case "task_concurrency_limit":
         case "notify_digest_interval_min":
@@ -205,6 +208,7 @@ export class SettingsService {
           const def = DEFS[field] as { kind: "int"; key: string; min: number };
           const n = Number(v);
           if(field==='batch_task_timeout_seconds'&&n>86400)return {ok:false,status:400,error:'批量任务超时最多 1440 分钟'};
+          if(field==='browser_login_wait_seconds'&&n>1800)return {ok:false,status:400,error:'人工接管等待时长最多 1800 秒'};
           if(field==='resource_lock_max_per_host'&&n>64)return {ok:false,status:400,error:'每 host 并发上限最多 64'};
           if((field==='resource_lock_wait_seconds'||field==='resource_lock_ttl_seconds')&&n>3600)return {ok:false,status:400,error:'资源锁时间设置最多 3600 秒'};
           if (!Number.isInteger(n) || n < def.min) {

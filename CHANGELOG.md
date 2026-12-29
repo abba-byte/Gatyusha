@@ -2,6 +2,10 @@
 
 ## 未发布
 
+- **人工接管等待时长可配置**：`task_browser(request_login)` 原本固定只等 90 秒，用户常常来不及在浏览器面板完成登录或验证码就被判定超时（`timed_out`）。现在等待时长默认 300 秒，可在「系统配置 → 任务执行 → 人工接管等待时长」调整（30–1800 秒），保存后下一次 `request_login` 立即生效；工具说明同步更新。
+- **修复报告核心缺口已派单却无法被 Worker 关闭**：报告作业 `needs_evidence` 产生的缺口事实（`report_gap`）由规划者通过 `add_intent.recheck` 引用并派发新意图（如 #572 回答缺口 #550）时，未同时写入 `follow_up_ids`，缺口保持 `pending` 且没有负责人，Worker 取得新证据后调用 `resolve_follow_up` 会被“只能回答当前意图接手或产生的问题”拒绝，缺口与报告永久卡住。
+  - 创建 recheck 意图时，`recheck.evidence_ids` 引用的待解决缺口（`pending`，或已派发给已停止/结束意图的 `dispatched`）会自动交接给新意图并记为 `dispatched`。
+  - Worker 可回答当前运行意图 `recheck.evidence_ids` 引用的待跟进问题；仍要求问题提出后新取得或独立重确认的 observed 事实。
 - **修复独立复核通过后报告仍卡在「待补证」**：报告草稿曾把「证据版本 vN 的独立复核尚未通过」列为缺口，该缺口事实在证据版本变更后被标记 `superseded`；复核通过后，`releaseResolvedGaps` 只认「存在已回答（resolved）的有效缺口事实」，导致这类已无任何有效缺口的 `needs_evidence` 报告作业永远不会重新排队。现在当复核已通过、验证回执齐全且当前证据版本已无有效缺口事实时，报告作业会重新排队并受发布门保护地重写。
 - **失效的复核意图不再被重跑/续作**：发现证据版本更新后，旧复核作业会被标记 `superseded`，但对应的复核意图仍可能被「重跑阻塞意图」或 `resume_intent` 重新打开，Worker 领取后 `verification_context` 找不到有效复核而空跑。`rerun-blocked`、单条重跑接口与 `resume_intent` 现在会跳过/拒绝复核作业已完成、作废或已被新版本替代的复核意图。
 - **修复独立复核重试后无法提交结论**：复核意图某次 attempt 以 partial/blocked 收口时，数据库触发器会把对应 `finding_verifications` 结算为 `needs_evidence`；规划者随后重试同一复核意图的新 attempt 调 `verification_context` / `submit_finding_verification` 会被拒（“复核已结束、证据已变化或复核会话不独立”），复核永久卡在待补证。

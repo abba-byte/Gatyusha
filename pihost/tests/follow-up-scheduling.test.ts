@@ -64,3 +64,35 @@ test('pending and dispatched questions remain unresolved until evidenced answers
   assert.equal(await finishDiscoveryIfReady(pool,task),true);
  }finally{await pool?.end();await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');await admin.end();}
 });
+
+test('recheck intents adopt referenced pending or orphaned follow-up questions for their worker',async()=>{
+ const config=loadConfig();assert.match(config.database.dsn,/test/i);
+ const schema='recheck_follow_up_'+process.pid+'_'+Date.now(),admin=new Pool({connectionString:config.database.dsn});let pool:Pool|undefined;
+ try{
+  await admin.query('CREATE SCHEMA '+schema);pool=new Pool({connectionString:config.database.dsn,options:'-c search_path='+schema});await runMigrations(pool);
+  const result=await new TaskService(pool,'',()=>{}).create({name:'recheck fixture',goal:'Account for the fixture results'});assert.ok(result.ok);
+  const task=Number(result.task.id),graph=new ExplorationService(pool);await graph.ensure(task);await pool.query("UPDATE tasks SET status='running' WHERE id=$1",[task]);
+  const pending=await graph.recordFact(task,{summary:'Fixture report gap needs a fresh probe',confidence:'inferred',follow_up:{question:'Does the fresh probe confirm the fixture gap?',next_step:'Run one fresh fixture probe'}});
+  const probe=await graph.submitIntent(task,{summary:'Fresh probe to answer a pending report gap',test_key:'recheck-pending-gap',recheck:{kind:'validation_gap',reason:'The pending gap requires fresh observed evidence after it was raised',next_step:'Run one fresh fixture probe and resolve the referenced question',evidence_ids:[pending]}});
+  assert.equal(probe.outcome,'created');
+  let row=(await pool.query('SELECT payload->\'follow_up\' AS follow_up FROM exploration_nodes WHERE id=$1',[pending])).rows[0];
+  assert.equal(row.follow_up.state,'dispatched','a pending question cited by recheck is handed to the new intent');
+  assert.equal(Number(row.follow_up.intent_id),probe.id);
+  await pool.query("UPDATE exploration_nodes SET state='running',attempts=1,claimed_at=now() WHERE id=$1",[probe.id]);
+  const fresh=await graph.recordFact(task,{summary:'Fresh fixture probe observation',confidence:'observed',evidence:'Fresh probe output confirms the fixture behavior'},'worker',probe.id);
+  await graph.resolveFollowUp(task,pending,'The fresh probe observation answers the referenced question',[fresh],probe.id);
+  assert.equal((await pool.query("SELECT payload#>>'{follow_up,state}' AS state FROM exploration_nodes WHERE id=$1",[pending])).rows[0].state,'resolved');
+  await pool.query("UPDATE exploration_nodes SET state='done' WHERE id=$1",[probe.id]);
+
+  const orphan=await graph.recordFact(task,{summary:'Second fixture question lost its owner',confidence:'inferred',follow_up:{question:'Who can answer the orphaned fixture question?',next_step:'Reassign to a new probe'}});
+  const stale=await graph.submitIntent(task,{summary:'Old fixture owner',test_key:'recheck-orphan-owner',follow_up_ids:[orphan]});
+  await graph.stopQueuedIntent(task,stale.id,'The fixture dependency is unavailable');
+  assert.equal((await pool.query("SELECT payload#>>'{follow_up,state}' AS state FROM exploration_nodes WHERE id=$1",[orphan])).rows[0].state,'dispatched');
+  const takeover=await graph.submitIntent(task,{summary:'Fresh probe taking over the orphaned fixture question',test_key:'recheck-orphan-gap',recheck:{kind:'validation_gap',reason:'The previous owner stopped and the question still lacks fresh evidence',next_step:'Run one fresh fixture probe and answer the orphaned question',evidence_ids:[orphan]}});
+  assert.equal(takeover.outcome,'created');
+  row=(await pool.query('SELECT payload->\'follow_up\' AS follow_up FROM exploration_nodes WHERE id=$1',[orphan])).rows[0];
+  assert.equal(row.follow_up.state,'dispatched');
+  assert.equal(Number(row.follow_up.intent_id),takeover.id,'an orphaned question is reassigned to the recheck intent');
+  assert.equal((((row.follow_up.assignment_history??[]) as unknown[]).length),2);
+ }finally{await pool?.end();await admin.query('DROP SCHEMA IF EXISTS '+schema+' CASCADE');await admin.end();}
+});

@@ -15,6 +15,8 @@ import type { TrafficRuntime } from "../traffic/runtime.ts";
 import type { TrafficProxy } from "../traffic/proxy.ts";
 import type { ToolContext } from "../tools/gate.ts";
 
+const LOGIN_WAIT_KEY="settings.browser_login_wait_seconds",DEFAULT_LOGIN_WAIT_SECONDS=300,MIN_LOGIN_WAIT_SECONDS=30,MAX_LOGIN_WAIT_SECONDS=1800;
+
 export class BrowserTargetError extends Error {
   readonly code="BROWSER_TARGET_NOT_REGISTERED";
   readonly retryable=false;
@@ -68,6 +70,10 @@ export class TaskBrowsers {
     private readonly notify: (taskId: number, message?:string) => void|Promise<void>,
   ) {}
 
+  private async loginWaitSeconds(){
+    const raw=(await this.pool.query("SELECT value FROM app_settings WHERE key=$1",[LOGIN_WAIT_KEY])).rows[0]?.value,n=Number(raw);
+    return raw===undefined||raw===null||raw===''||!Number.isFinite(n)?DEFAULT_LOGIN_WAIT_SECONDS:Math.min(MAX_LOGIN_WAIT_SECONDS,Math.max(MIN_LOGIN_WAIT_SECONDS,Math.trunc(n)));
+  }
   private async task(taskId:number,human=false) {
     const row=(await this.pool.query("SELECT * FROM tasks WHERE id=$1 AND deleted_at IS NULL",[taskId])).rows[0];
     if(!row||row.archived||!['created','running'].includes(row.status)||!human&&(row.status!=='running'||row.paused||row.queued||row.deadline_at&&new Date(row.deadline_at).getTime()<=Date.now()))throw new Error("任务当前不可操作浏览器");
@@ -423,7 +429,7 @@ export class TaskBrowsers {
     t.worker=ctx.businessId;this.workers.set(key,{environment:s.id,tab:t.id});
     if(action==='close'||action==='close_tab'){await t.page.close();this.workers.delete(key);return {closed:true};}
     if(action==='request_login'){
-      t.loginRequested=true;s.authLocked=true;const deadline=Date.now()+90000;
+      t.loginRequested=true;s.authLocked=true;const deadline=Date.now()+(await this.loginWaitSeconds())*1000;
       try{while(t.loginRequested&&this.sessions.has(s.id)&&Date.now()<deadline)await delay(250,undefined,{signal:ctx.signal});
         return {login_handoff:t.loginRequested?'timed_out':'returned',environment_id:s.id,tab_id:t.id};
       }finally{t.loginRequested=false;}

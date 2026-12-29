@@ -257,6 +257,18 @@ export class ExplorationService {
         return {id:hypothesis.assigned_intent_id,outcome:'reused',state:owner.state,resume_required:hypothesis.assignment_state==='needs_revalidation'||['blocked','exhausted','stopped'].includes(owner.state),hypothesis_id:hypothesis.hypothesis_id,hypothesis_revision:hypothesis.revision,next_action:hypothesis.assignment_state==='needs_revalidation'?'dispatch_hypothesis':hypothesis.state==='resolved'?'already_accepted':'continue_assigned_intent'};
       }
       await c.query('RELEASE SAVEPOINT capture_intent_hypothesis');
+      if(recheck){
+        for(const factId of ids(recheck.evidence_ids)){
+          const fact=(await c.query("SELECT payload->'follow_up' AS follow_up FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='fact' AND assessment_state='active' FOR UPDATE",[factId,taskId])).rows[0];
+          if(!fact?.follow_up||!['pending','dispatched'].includes(fact.follow_up.state))continue;
+          if(fact.follow_up.state==='dispatched'){
+            if(Number(fact.follow_up.intent_id)===id)continue;
+            const owner=(await c.query("SELECT state FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='intent'",[Number(fact.follow_up.intent_id),taskId])).rows[0];
+            if(owner&&['open','running','paused'].includes(owner.state))continue;
+          }
+          await c.query("UPDATE exploration_nodes SET payload=jsonb_set(payload,'{follow_up}',(payload->'follow_up')||jsonb_build_object('state','dispatched','intent_id',$2::bigint,'assignment_history',COALESCE(payload#>'{follow_up,assignment_history}','[]'::jsonb)||jsonb_build_array(jsonb_build_object('intent_id',$2::bigint,'assigned_at',now())))),content_version=content_version+1,updated_at=now() WHERE id=$1",[factId,id]);
+        }
+      }
       for(const prerequisite of ids(p.depends_on)){
         if(!(await c.query("SELECT 1 FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='intent'",[prerequisite,taskId])).rowCount)throw Error('depends_on必须为本任务意图');
         await c.query('INSERT INTO intent_dependencies(task_id,intent_id,prerequisite_intent_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[taskId,id,prerequisite]);
@@ -327,7 +339,8 @@ export class ExplorationService {
         const own=(await c.query("SELECT 1 FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='intent' AND state='running' AND assessment_state='active'",[workerIntentId,taskId])).rowCount;
         const assigned=fact.follow_up.state==='dispatched'&&Number(fact.follow_up.intent_id)===workerIntentId;
         const produced=fact.follow_up.state==='pending'&&(await c.query("SELECT 1 FROM exploration_edges WHERE src_id=$1 AND dst_id=$2 AND rel='yields'",[workerIntentId,factId])).rowCount;
-        if(!own||!assigned&&!produced)throw new Error('Worker只能回答当前运行意图接手或产生的问题');
+        const recheck=(await c.query("SELECT 1 FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='intent' AND state='running' AND assessment_state='active' AND payload->'recheck'->'evidence_ids' @> to_jsonb($3::bigint)",[workerIntentId,taskId,factId])).rowCount;
+        if(!own||!assigned&&!produced&&!recheck)throw new Error('Worker只能回答当前运行意图接手或产生的问题');
       }
       const found=await c.query("SELECT id FROM exploration_nodes WHERE task_id=$1 AND id=ANY($2::bigint[]) AND assessment_state='active' AND (kind='finding' OR (kind='fact' AND state='confirmed' AND payload->>'confidence'='observed' AND (COALESCE(payload->>'evidence','')<>'' OR COALESCE(payload->>'detail','')<>'')))",[taskId,evidence]);
       if(found.rowCount!==evidence.length)throw new Error('解决问题必须引用本任务仍有效的实际观察/发现');

@@ -9,7 +9,7 @@ const description = legacyDescription + " 新的独立入口、对照页或需�
 const schema = {
   type: "object",
   properties: {
-    action: { type: "string", description: "request_login 等待用户接管并交还，最长 90 秒。", enum: ["list", "new_environment", "new_tab", "close_tab", "open", "navigate", "snapshot", "fill", "click", "close", "publish_auth", "request_login", "crawl"] },
+    action: { type: "string", description: "request_login 等待用户接管并交还，默认 300 秒（系统设置可调，范围 30–1800 秒）；超时返回 timed_out。", enum: ["list", "new_environment", "new_tab", "close_tab", "open", "navigate", "snapshot", "fill", "click", "close", "publish_auth", "request_login", "crawl"] },
     environment_id:{type:"string",format:"uuid"},
     tab_id:{type:"string",format:"uuid"},
     open_mode:{type:"string",enum:["current","new_tab"],description:"仅用于 open。new_tab 保留已有页面并打开新标签；current 在本 Worker 当前标签内跳转。省略时兼容原有复用行为。"},

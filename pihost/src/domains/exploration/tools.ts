@@ -46,7 +46,7 @@ export function registerGraphTools(pool:Pool,graph:ExplorationService,notify:(ta
       return {ids,...(describe?{items:items.map((item,i)=>({id:ids[i]!,...(ids[i]?describe(ids[i]!,item):{})}))}:{}),...(Object.keys(errors).length?{errors}:{})};
     };
   const batched=(field:string,fields:Record<string,unknown>,required:string[])=>obj({...fields,[field]:{type:'array',items:obj(fields,required)}});
-  add('add_intent','生成探索方向并连入 frontier。parent_ids 仅允许本任务或直接关联任务的 fact/finding；留空连接 origin fact。已验收方向有具体验证缺口、方法或上下文变化时可提交recheck，不要求先产生结束后新证据；相同复核幂等去重。decision 为可选字段：仅当本任务已有 observed 事实可引用时才填写，basis_fact_ids 只能填这些事实 id；尚无 observed 事实或事实仍为 inferred 时请省略 decision（不要传空数组或用 origin/假设/id 占位）。提交前先查看 open/running 意图（含泛化任务意图）的摘要与进展，已有意图覆盖同一接口/资产/身份时不要重复派发；若返回 overlap_warnings 或重复方向错误，请合并、收窄或复用现有意图。',batched('intents',intentFields,['summary']),async(p,ctx)=>{
+  add('add_intent','生成探索方向并连入 frontier。parent_ids 仅允许本任务或直接关联任务的 fact/finding；留空连接 origin fact。已验收方向有具体验证缺口、方法或上下文变化时可提交recheck，不要求先产生结束后新证据；相同复核幂等去重。decision 为可选字段：仅当本任务已有 observed 事实可引用时才填写，basis_fact_ids 只能填这些事实 id；尚无 observed 事实或事实仍为 inferred 时请省略 decision（不要传空数组或用 origin/假设/id 占位）。提交前先查看 open/running 意图（含泛化任务意图）的摘要与进展，已有意图覆盖同一接口/资产/身份时不要重复派发；若返回 overlap_warnings 或重复方向错误，请合并、收窄或复用现有意图。recheck.evidence_ids 引用且仍待解决、或原接手意图已停止的待跟进问题会随新意图创建自动交接，由该意图 Worker 在取得新证据后 resolve_follow_up。',batched('intents',intentFields,['summary']),async(p,ctx)=>{
     const items=Array.isArray(p.intents)&&p.intents.length?p.intents as GraphPayload[]:[p];
     const results:unknown[]=[],errors:Record<string,string>={};
     for(let i=0;i<items.length;i++){if(ctx.signal?.aborted)throw new Error('运行已取消');try{results.push(await graph.submitIntent(task(ctx),items[i]!,{viaAgent:true,allowCompleted:ctx.agentKey==='mainagent',author:ctx.agentKey,planningToken:ctx.planningToken}));}catch(error){results.push(null);errors[String(i)]=error instanceof Error?error.message:String(error);}}
@@ -62,7 +62,7 @@ export function registerGraphTools(pool:Pool,graph:ExplorationService,notify:(ta
     if(!['planner','mainagent'].includes(ctx.agentKey))throw new Error('仅规划者或主Agent能处置排队工作');
     return graph.stopQueuedIntent(task(ctx),Number(p.intent_id),String(p.reason??''));
   });
-  add('resolve_follow_up','以实际证据回答或说明无需继续的待跟进问题，pending与dispatched均须解决。Worker只能回答当前意图接手或产生的问题；派发、工作停止或验收不会自动关闭问题。',obj({fact_id:integer,reason:str,evidence_ids:idArray},['fact_id','reason','evidence_ids']),async(p,ctx)=>{
+  add('resolve_follow_up','以实际证据回答或说明无需继续的待跟进问题，pending与dispatched均须解决。Worker只能回答当前意图接手、产生或 recheck.evidence_ids 引用的待跟进问题；派发、工作停止或验收不会自动关闭问题。',obj({fact_id:integer,reason:str,evidence_ids:idArray},['fact_id','reason','evidence_ids']),async(p,ctx)=>{
     if(!['planner','mainagent','worker'].includes(ctx.agentKey))throw new Error('仅规划者、主Agent或当前Worker能解决待跟进问题');
     if(ctx.agentKey==='worker'&&!ctx.intentId)throw new Error('Worker缺少当前意图归属');
     return graph.resolveFollowUp(task(ctx),Number(p.fact_id),String(p.reason??''),p.evidence_ids as number[],ctx.agentKey==='worker'?ctx.intentId:undefined);
