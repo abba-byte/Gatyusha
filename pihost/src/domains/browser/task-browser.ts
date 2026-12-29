@@ -45,7 +45,12 @@ type Session = {
 };
 
 function webUrl(value: string): URL {
-  const url = new URL(value);
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("浏览器地址格式无效，请提供完整的 http(s) URL");
+  }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
     throw new Error("浏览器目标必须是 HTTP 或 HTTPS 地址");
   return url;
@@ -448,7 +453,11 @@ export class TaskBrowsers {
     if(action==='new_environment')s=undefined;
     if(s&&params.identity)throw new Error('切换已发布身份需要独立的新环境，请先关闭当前 Worker 标签页');
     if(!s&&(action==='open'||action==='crawl'||action==='new_environment')){
-      const url=webUrl(String(params.url));
+      const rawUrl=params.url===undefined||params.url===null?'':String(params.url).trim();
+      if(!rawUrl)throw new Error(action==='new_environment'
+        ?'new_environment 必须提供 url（例如 https://example.com/login）以创建独立环境；同一环境内所有标签页共享登录态，切换账号必须新建环境，不能复用他人环境'
+        :'该操作需要提供 url');
+      const url=webUrl(rawUrl);
       if(action==='new_environment'&&!params.identity){
         const waiting=[...this.sessions.values()].find(v=>v.taskId===ctx.taskId&&[...v.tabs.values()].some(tab=>tab.loginRequested&&!tab.page.isClosed()&&tab.page.url().startsWith(url.origin+'/')));
         const waitingTab=waiting?[...waiting.tabs.values()].find(tab=>tab.loginRequested&&!tab.page.isClosed()):undefined;

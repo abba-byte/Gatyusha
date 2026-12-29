@@ -226,6 +226,9 @@ test('real Chromium workspace: human login, isolated environments, tabs, Worker/
    assert.equal(blockedEnv.status,'waiting_for_user');
    assert.equal(blockedEnv.environment_id,envA.environment_id);
    assert.equal(browsers.list(taskId).length,2,'no substitute environment appears while a login request is pending');
+   await assert.rejects(browsers.execute(serialB,{action:'new_environment',name:'missing url'}),/new_environment 必须提供 url/);
+   await assert.rejects(browsers.execute(serialB,{action:'new_environment',name:'bad url',url:'not a url'}),/浏览器地址格式无效/);
+   assert.equal(browsers.list(taskId).length,2,'invalid new_environment requests never create environments');
    await browsers.humanAction(taskId,envA.environment_id,'take',{tab_id:envA.tab_id});
    await browsers.humanAction(taskId,envA.environment_id,'release',{tab_id:envA.tab_id});
    assert.equal((await first).login_handoff,'returned');
