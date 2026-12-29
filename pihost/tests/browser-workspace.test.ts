@@ -17,7 +17,7 @@ import {BROWSER_GUIDANCE} from '../src/domains/browser/tools.ts';
 import {TaskService} from '../src/domains/tasks/service.ts';
 import {AssetsService} from '../src/domains/assets/service.ts';
 import {AssetContextService} from '../src/domains/assets/context.ts';
-import {TaskBrowsers} from '../src/domains/browser/task-browser.ts';
+import {TaskBrowsers,browserOriginAllowed} from '../src/domains/browser/task-browser.ts';
 import {TrafficRuntime} from '../src/domains/traffic/runtime.ts';
 import {bindTargetRoute} from '../src/domains/traffic/network.ts';
 import {bindNetworkProvider} from '../src/domains/network/context.ts';
@@ -29,6 +29,14 @@ import {FindingsService} from '../src/domains/findings/service.ts';
 import {AuthService} from '../src/auth/service.ts';
 import {routeRequest} from '../src/api/server.ts';
 
+test('browser scope keeps navigation on declared origins while allowing same-site assets',()=>{
+ assert.equal(browserOriginAllowed(['https://examcoo.com'],'https://examcoo.com'),true);
+ assert.equal(browserOriginAllowed(['https://examcoo.com'],'https://img.examcoo.com',false),false);
+ assert.equal(browserOriginAllowed(['https://examcoo.com'],'https://img.examcoo.com',true),true);
+ assert.equal(browserOriginAllowed(['https://examcoo.com'],'https://notexamcoo.com',true),false);
+ assert.equal(browserOriginAllowed(['https://examcoo.com'],'https://examcoo.com.evil.test',true),false);
+ assert.equal(browserOriginAllowed(['http://127.0.0.1:8080'],'http://127.0.0.1:9090',true),false);
+});
 test('real Chromium workspace: human login, isolated environments, tabs, Worker/HTTP auth, pause, cancellation and capture',async()=>{
  const cfg=loadConfig(),schema='browser_workspace_'+process.pid+'_'+Date.now();
  const admin=new Pool({connectionString:cfg.database.dsn});await admin.query('CREATE SCHEMA '+schema);

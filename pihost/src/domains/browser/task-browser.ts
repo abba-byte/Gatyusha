@@ -1,5 +1,6 @@
 import {registerTaskResource} from '../workspace/resource-paths.ts';
 import {getSetCookies,Headers as CookieHeaders} from "undici";
+import {getDomain} from "tldts";
 import {taskWebTargets} from "../tasks/targets.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -55,6 +56,24 @@ function insidePath(url: URL, base: string) {
   return url.pathname === base || url.pathname.startsWith(base.endsWith("/") ? base : base + "/");
 }
 
+function siteRoot(host:string){
+  const h=host.replace(/^\[|\]$/g,"").toLowerCase();
+  if(isIP(h)||h==="localhost"||h.endsWith(".localhost"))return "";
+  return getDomain(h,{allowPrivateDomains:true})??h;
+}
+/** Top-level navigation must stay on a declared target origin; same-site
+ * subresources (static CDN, captcha, fonts) are allowed for rendering. */
+export function browserOriginAllowed(targets:string[],origin:string,sameSite=false):boolean{
+  const url=origin.startsWith("http")?new URL(origin):new URL("https://"+origin);
+  for(const target of targets){
+    let t:URL;try{t=new URL(target);}catch{continue;}
+    if(t.origin===url.origin)return true;
+    if(!sameSite)continue;
+    const root=siteRoot(url.hostname),base=siteRoot(t.hostname);
+    if(root&&base&&root===base)return true;
+  }
+  return false;
+}
 export class TaskBrowsers {
   private sessions = new Map<string, Session>();
   private workers = new Map<string,{environment:string;tab:string}>();
@@ -79,9 +98,9 @@ export class TaskBrowsers {
     if(!row||row.archived||!['created','running'].includes(row.status)||!human&&(row.status!=='running'||row.paused||row.queued||row.deadline_at&&new Date(row.deadline_at).getTime()<=Date.now()))throw new Error("任务当前不可操作浏览器");
     return row;
   }
-  private async allowed(taskId:number,origin:string,human=false){
+  private async allowed(taskId:number,origin:string,human=false,sameSite=false){
     const task=await this.task(taskId,human);
-    if(!taskWebTargets(task).some(target=>new URL(target).origin===origin))
+    if(!browserOriginAllowed(taskWebTargets(task),origin,sameSite))
       throw new BrowserTargetError("浏览器目标未在任务中登记，请在任务范围内操作");
   }
   private find(taskId:number,id:string){
@@ -152,7 +171,7 @@ export class TaskBrowsers {
         if ((identity && (target.origin !== origin || identity.expires <= Date.now())) ||
             (!connect && identity && !insidePath(target, identity.path))) return false;
         if (session?.crawl && !["GET", "HEAD", "CONNECT"].includes(method)) return false;
-        await this.allowed(taskId, target.origin,true);
+        await this.allowed(taskId, target.origin,true,true);
         if (connect) return true;
         const host = target.hostname.replace(/^\[|\]$/g, "");
         const decision = await this.assets.evaluateCandidates(
@@ -234,7 +253,7 @@ export class TaskBrowsers {
         try{
           const request=route.request(),p=request.frame().page();
           const tab=[...session!.tabs.values()].find(t=>t.page===p);
-          await this.allowed(taskId,new URL(request.url()).origin,tab?.human===true);
+          await this.allowed(taskId,new URL(request.url()).origin,tab?.human===true,request.resourceType()!=="document");
           if(session!.authLocked&&!tab?.human)throw new Error('环境正在人工登录');
           await route.continue();
         }catch{await route.abort('blockedbyclient').catch(()=>{});}
