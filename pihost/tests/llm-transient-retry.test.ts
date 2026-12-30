@@ -40,3 +40,31 @@ test('after 10 transient retries the scheduler returns one final failure and mar
  assert.equal(events.filter(event=>event.type==='error').length,1,'only the final failure reaches the role');
  assert.equal(holder.retryExhausted,true);
 });
+
+test('capacity and admission queue errors are retried inside profileCall without reaching the role',async()=>{
+ let calls=0;
+ const native:any=()=>{calls++;const out=createAssistantMessageEventStream();queueMicrotask(()=>{
+  if(calls<3){const message=errorMessage('HTTP 503: gateway_concurrency_limit: endpoint queue timeout after 30000ms');out.push({type:'error',reason:'error',error:message});out.end(message);}
+  else{out.push({type:'done',reason:'stop',message:okMessage});out.end(okMessage);}
+ });return out;};
+ const holder:any={};
+ const stream=profileCall(native,{} as any,profile,model,{messages:[],systemPrompt:''},{}, {transient:{attempts:2,interval_ms:1}},holder);
+ const events:any[]=[];for await(const event of stream)events.push(event);
+ const result=await stream.result() as any;
+ assert.equal(calls,3,'capacity retries stay inside the model scheduler');
+ assert.equal(result.stopReason,'stop');
+ assert.equal(events.some(event=>event.type==='error'),false,'role sees no intermediate capacity error');
+ assert.notEqual(holder.retryExhausted,true);
+});
+
+test('locally timed-out admission waits are retried inside profileCall',async()=>{
+ let calls=0;
+ const native:any=()=>{calls++;if(calls<2)throw new Error('gateway_concurrency_limit: endpoint queue timeout after 30000ms');const out=createAssistantMessageEventStream();queueMicrotask(()=>{out.push({type:'done',reason:'stop',message:okMessage});out.end(okMessage);});return out;};
+ const holder:any={};
+ const stream=profileCall(native,{} as any,profile,model,{messages:[],systemPrompt:''},{}, {transient:{attempts:2,interval_ms:1}},holder);
+ const events:any[]=[];for await(const event of stream)events.push(event);
+ const result=await stream.result() as any;
+ assert.equal(calls,2,'admission timeout is absorbed by one scheduler retry');
+ assert.equal(result.stopReason,'stop');
+ assert.equal(events.some(event=>event.type==='error'),false,'role sees no intermediate admission timeout');
+});

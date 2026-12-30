@@ -200,7 +200,7 @@ export function profileCall(native:StreamFn,pool:Pool,p:RuntimeProfile,model:Par
  const callContext=currentCallContext();
  const taskId=callContext?.taskId;
  const issueToken={};
- const reportIssue=(state:'retrying'|'waiting',attemptNo:number,error:string,nextRetryAt?:number,message?:string,maxAttempts=1)=>reportTaskModelIssue(pool,taskId,issueToken,{state,attempt:attemptNo,maxAttempts,message:message??`上游模型服务异常，模型调度重试中（第 ${attemptNo}/${maxAttempts} 次）`,lastError:error.slice(0,300),nextRetryAt});
+ const reportIssue=(state:'retrying'|'waiting',attemptNo:number,error:string,nextRetryAt?:number,message?:string,maxAttempts=1)=>reportTaskModelIssue(pool,taskId,issueToken,{state,attempt:attemptNo,maxAttempts,message:message??(state==='waiting'?`上游模型调度繁忙，正在重试（第 ${attemptNo}/${maxAttempts} 次）`:`上游模型服务异常，模型调度重试中（第 ${attemptNo}/${maxAttempts} 次）`),lastError:error.slice(0,300),nextRetryAt});
  const clearIssue=()=>clearTaskModelIssue(pool,taskId,issueToken);
  const capture=new WireCapture();if(captureOut)captureOut.capture=capture;
  capture.setEndpoint(pool,p);
@@ -233,7 +233,7 @@ export function profileCall(native:StreamFn,pool:Pool,p:RuntimeProfile,model:Par
     transientMax=Number.isFinite(Number(transientRaw))?Math.max(0,Math.floor(Number(transientRaw))):10;
     const transientBaseRaw=p.retry?.transient?.interval_ms??policy.transient?.interval_ms??250;
     transientBase=Number.isFinite(Number(transientBaseRaw))?Math.max(0,Number(transientBaseRaw)):250;
-    for(let attempt=0,capacityRetries=0;;attempt++){
+    for(let attempt=0;;attempt++){
      try{
       captureOut?.touch?.();
       const gateStarted=performance.now();
@@ -262,16 +262,12 @@ export function profileCall(native:StreamFn,pool:Pool,p:RuntimeProfile,model:Par
        if(result.stopReason==='error'){
         const message=result.errorMessage??'';
         const capacity=observeEndpointMessage(pool,p,message);
-        if(capacity&&!emitted&&capacityRetries<1&&!options?.signal?.aborted){
-         capacityRetries+=1;done();
-         reportIssue('waiting',capacityRetries,message,Date.now()+Math.max(endpointConcurrencySnapshot(pool,p).cooldown,transientBase),'上游模型触发限流或并发限制，模型调度等待冷却后重试',1);
-         await retryWait(capacityRetries);continue;
-        }
-        if(!emitted&&!options?.signal?.aborted&&isTransientModelError(message)&&!isConcurrencyError(message)&&transientRetries<transientMax){
+        const retryable=capacity||(isTransientModelError(message)&&!isConcurrencyError(message));
+        if(retryable&&!emitted&&!options?.signal?.aborted&&transientRetries<transientMax){
          transientRetries+=1;done();
          const cooldown=endpointConcurrencySnapshot(pool,p).cooldown;
          const backoff=Math.min(4000,transientBase*2**Math.min(Math.max(0,transientRetries-1),4));
-         reportIssue('retrying',transientRetries,message,Date.now()+Math.max(cooldown,backoff),undefined,transientMax);
+         reportIssue(capacity?'waiting':'retrying',transientRetries,message,Date.now()+Math.max(cooldown,backoff),undefined,transientMax);
          await retryWait(transientRetries);continue;
         }
        }
@@ -284,12 +280,13 @@ export function profileCall(native:StreamFn,pool:Pool,p:RuntimeProfile,model:Par
        capture.performance.finish();out.end(result);return;
       } finally { done(); }
      }catch(e){
-      let failure:unknown=e;const initialMessage=(e as Error)?.message??String(e);observeEndpointMessage(pool,p,initialMessage);
-      if(!options?.signal?.aborted&&isTransientModelError(initialMessage)&&!isConcurrencyError(initialMessage)&&transientRetries<transientMax){
+      let failure:unknown=e;const initialMessage=(e as Error)?.message??String(e);const capacity=observeEndpointMessage(pool,p,initialMessage);
+      const retryable=capacity||(isTransientModelError(initialMessage)&&!isConcurrencyError(initialMessage));
+      if(retryable&&!options?.signal?.aborted&&transientRetries<transientMax){
        transientRetries+=1;
        const cooldown=endpointConcurrencySnapshot(pool,p).cooldown;
        const backoff=Math.min(4000,transientBase*2**Math.min(Math.max(0,transientRetries-1),4));
-       reportIssue('retrying',transientRetries,initialMessage,Date.now()+Math.max(cooldown,backoff),undefined,transientMax);
+       reportIssue(capacity?'waiting':'retrying',transientRetries,initialMessage,Date.now()+Math.max(cooldown,backoff),undefined,transientMax);
        try{await retryWait(transientRetries);continue;}catch(retryError){failure=retryError;}
       }
       fail(failure);return;
