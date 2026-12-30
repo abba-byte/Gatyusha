@@ -1205,7 +1205,7 @@ export class TaskEngine {
         kind: "planner", businessId: `task-${run.taskId}`, cwd:taskWorkDir(this.config,run.taskId),
         systemPrompt: PLANNER_STEP_SYSTEM_PROMPT, ...profile,
         customTools: [], customToolsOnly:true, freshContext:true, contextSourcePolicy:'none',
-        runBudget:{maxTurns:1,runSeconds:120},
+        runBudget:{maxTurns:1,runSeconds:0},
         activity:{taskId:run.taskId,worker:"planner"},
       });
       run.sessions.add(h);
@@ -1227,7 +1227,17 @@ export class TaskEngine {
       await report?.('model',{snapshot_chars:JSON.stringify(state).length});
       stepCtl=new AbortController();
       const stepSignal=stepCtl.signal;
-      timeoutHandle=setTimeout(()=>{stepCtl?.abort(new Error('Planner 单步决策超时'));void h?.session.abort();},120000);
+      const plannerIdleMs=120000;
+      const armStepWatchdog=()=>{
+       const last=h?.modelActivityAt??Date.now();
+       timeoutHandle=setTimeout(()=>{
+        if(!h)return;
+        if(Date.now()-h.modelActivityAt<plannerIdleMs){armStepWatchdog();return;}
+        stepCtl?.abort(new Error('Planner 单步决策超时'));
+        void h.session.abort();
+       },Math.max(0,plannerIdleMs-(Date.now()-last)));
+      };
+      armStepWatchdog();
       onParentAbort=()=>{stepCtl?.abort(run.execution.signal.reason);void h?.session.abort();};
       if(run.execution.signal.aborted){stepCtl.abort(run.execution.signal.reason);void h.session.abort();}else run.execution.signal.addEventListener('abort',onParentAbort,{once:true});
       await withPlannerRecovery(recovery,()=>h!.session.prompt(plannerStepPrompt(plan,state)));

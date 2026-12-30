@@ -14,7 +14,7 @@ export function canonicalProviderError(error:string){return error.replace(/^(\d{
 export function retryableStream(error:string){const s=canonicalProviderError(error).toLowerCase();return !isConcurrencyError(s)&&!isQuotaExhausted(s)&&!['too long','context length','context_length','maximum context','status 413'].some(x=>s.includes(x))&&!/status (400|401|403|404|422)\b/.test(s);}
 function commits(ev:AssistantMessageEvent){switch(ev.type){case'text_delta':case'thinking_delta':case'toolcall_delta':return !!ev.delta;case'toolcall_start':case'done':return true;default:return false;}}
 function emptyError(model:Parameters<StreamFn>[0],error:string,aborted=false):AssistantMessage{return {role:'assistant',content:[],api:model.api,provider:model.provider,model:model.id,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},stopReason:aborted?'aborted':'error',errorMessage:error,timestamp:Date.now()};}
-export function taskStream(native:StreamFn,resolver:TaskModelResolver,reportFailure:(v:RouterFailure|undefined)=>void,onAttempt?:(s:TaskModelSelection,m:AssistantMessage,context:Parameters<StreamFn>[1],latencyMs:number,capture?:import('./profile-wire.ts').WireCapture)=>Promise<void>,invoke?:(s:TaskModelSelection,model:Parameters<StreamFn>[0],context:Parameters<StreamFn>[1],options:Parameters<StreamFn>[2])=>ReturnType<StreamFn>):StreamFn {
+export function taskStream(native:StreamFn,resolver:TaskModelResolver,reportFailure:(v:RouterFailure|undefined)=>void,onAttempt?:(s:TaskModelSelection,m:AssistantMessage,context:Parameters<StreamFn>[1],latencyMs:number,capture?:import('./profile-wire.ts').WireCapture)=>Promise<void>,invoke?:(s:TaskModelSelection,model:Parameters<StreamFn>[0],context:Parameters<StreamFn>[1],options:Parameters<StreamFn>[2],wire:import('./profile-wire.ts').WireCaptureHolder)=>ReturnType<StreamFn>,onActivity?:()=>void):StreamFn {
  return (initial,context,options)=>{
   const out=createAssistantMessageEventStream();
   reportFailure(undefined);
@@ -24,7 +24,7 @@ export function taskStream(native:StreamFn,resolver:TaskModelResolver,reportFail
    const abort=new AbortController();let abortMessage='';let idleTimer:NodeJS.Timeout|undefined;
    const abortWith=(message:string)=>{if(!abort.signal.aborted){abortMessage=message;abort.abort(new Error(message));}};
    const clearIdle=()=>{if(idleTimer){clearTimeout(idleTimer);idleTimer=undefined;}};
-   const armIdle=()=>{clearIdle();idleTimer=setTimeout(()=>abortWith(`LLM stream idle timeout (${idleMs}ms)`),idleMs);};
+   const armIdle=()=>{clearIdle();idleTimer=setTimeout(()=>abortWith(`LLM stream idle timeout (${idleMs}ms)`),idleMs);onActivity?.();};
    let totalTimer:NodeJS.Timeout|undefined;
    const armTotal=()=>{if(totalTimer)clearTimeout(totalTimer);totalTimer=setTimeout(()=>abortWith(`LLM request deadline exceeded (${deadlineMs}ms)`),deadlineMs);};
    const touch=()=>{armTotal();armIdle();};
@@ -47,7 +47,7 @@ export function taskStream(native:StreamFn,resolver:TaskModelResolver,reportFail
      const direct=!invoke||selected.source==='task_chain'||!p;
      const requestOptions=direct&&p?{...callOptions,apiKey:p.api_key,maxTokens:resolveOutputLimit(p.max_tokens,callOptions?.maxTokens),maxRetries:0,
       headers:{...callOptions?.headers,...(p.session_header_key?{[p.session_header_key]:callOptions?.sessionId??''}:{})}}:{...callOptions,maxRetries:0};
-     const stream=await (direct&&p?profileCall(native,resolver.pool,p,model,context,requestOptions,undefined,wire):!p?capturedCall(native,model,context,requestOptions,wire):invoke?invoke(selected,model,context,requestOptions):native(model,context,requestOptions));
+     const stream=await (direct&&p?profileCall(native,resolver.pool,p,model,context,requestOptions,undefined,wire):!p?capturedCall(native,model,context,requestOptions,wire):invoke?invoke(selected,model,context,requestOptions,wire):native(model,context,requestOptions));
      const terminal:AssistantMessageEvent[]=[];
      for await(const event of stream){
       armIdle();
@@ -66,14 +66,14 @@ export function taskStream(native:StreamFn,resolver:TaskModelResolver,reportFail
      // backup's budget in the first SDK before the router sees its body.
      if(!committed&&!callOptions.signal.aborted&&!wire.retryExhausted&&retryableStream(failure.errorMessage??'')){
       const connecting=pending.length===0,connectInterval=override.connect?.interval_ms||policy.connect?.interval_ms||0;
-      if(connecting&&connectAttempt<Math.max(0,connect)){const wait=connectInterval||Math.min(500*2**connectAttempt,4000);connectAttempt++;clearIdle();await delay(wait,undefined,{signal:callOptions.signal});continue;}
-      if(streamAttempt<Math.max(0,streamCount)){const wait=interval||Math.min(500*2**streamAttempt,4000);streamAttempt++;connectAttempt=0;clearIdle();await delay(wait,undefined,{signal:callOptions.signal});continue;}
+      if(connecting&&connectAttempt<Math.max(0,connect)){const wait=connectInterval||Math.min(500*2**connectAttempt,4000);connectAttempt++;touch();await delay(wait,undefined,{signal:callOptions.signal});continue;}
+      if(streamAttempt<Math.max(0,streamCount)){const wait=interval||Math.min(500*2**streamAttempt,4000);streamAttempt++;connectAttempt=0;touch();await delay(wait,undefined,{signal:callOptions.signal});continue;}
      }break;
     }
     const reason=failure?.errorMessage??'provider stream failed';
     if(!callOptions.signal.aborted&&selected.chainProfile&&isQuotaExhausted(canonicalProviderError(reason))){
      const transition=await resolver.chains.exhaust(resolver.taskId,selected.chainProfile,selected.revision,reason);
-     if(!committed&&(transition.stale||transition.next_profile_id)){clearIdle();continue;}
+     if(!committed&&(transition.stale||transition.next_profile_id)){touch();continue;}
      reportFailure({routerHandled:true,chainExhausted:transition.chain_exhausted});
      const err={...failure!,errorMessage:transition.chain_exhausted?`task ${resolver.taskId} LLM profile chain exhausted: ${reason}`:reason};for(const prior of pending)out.push(prior);cleanup();out.push({type:'error',reason:err.stopReason==='aborted'?'aborted':'error',error:err});out.end(err);return;
     }

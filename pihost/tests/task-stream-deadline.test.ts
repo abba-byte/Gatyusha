@@ -56,3 +56,23 @@ test('a stream with no progress is cut by the idle timeout before the total dead
   if(prevIdle===undefined)delete process.env.GATYUSHA_LLM_STREAM_IDLE_MS;else process.env.GATYUSHA_LLM_STREAM_IDLE_MS=prevIdle;
  }
 });
+
+test('model-layer retry progress resets stream idle timer and reports activity',async()=>{
+ const prevIdle=process.env.GATYUSHA_LLM_STREAM_IDLE_MS;process.env.GATYUSHA_LLM_STREAM_IDLE_MS='50';
+ try{
+  const model={api:'fixture',provider:'fixture',id:'fixture-model'} as any;
+  const resolver={current:async()=>({model,profile,source:'profile'}),pool:{query:async()=>({rows:[]})}} as any;
+  let activity=0;
+  const streamFn=taskStream((()=>{throw new Error('native must not be used');}) as any,resolver,()=>{},undefined,(_s:any,_m:any,_c:any,_o:any,wire:any)=>{
+   const out=createAssistantMessageEventStream();
+   setTimeout(()=>wire.touch?.(),25);
+   setTimeout(()=>wire.touch?.(),50);
+   setTimeout(()=>{const message={role:'assistant',content:[{type:'text',text:'ok'}],api:'fixture',provider:'fixture',model:'fixture-model',usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},stopReason:'stop',timestamp:Date.now()};out.push({type:'done',reason:'stop',message} as any);out.end(message as any);},75);
+   return out;
+  },()=>{activity+=1;});
+  const stream=await (streamFn as any)(model,{messages:[],systemPrompt:''},{});
+  const result=await stream.result() as any;
+  assert.equal(result.stopReason,'stop','scheduler retry progress must prevent idle abort');
+  assert.ok(activity>=2,'scheduler progress callback must be invoked');
+ }finally{if(prevIdle===undefined)delete process.env.GATYUSHA_LLM_STREAM_IDLE_MS;else process.env.GATYUSHA_LLM_STREAM_IDLE_MS=prevIdle;}
+});

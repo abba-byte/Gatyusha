@@ -228,6 +228,7 @@ export function profileCall(native:StreamFn,pool:Pool,p:RuntimeProfile,model:Par
     transientBase=Number.isFinite(Number(transientBaseRaw))?Math.max(0,Number(transientBaseRaw)):250;
     for(let attempt=0,capacityRetries=0;;attempt++){
      try{
+      captureOut?.touch?.();
       const gateStarted=performance.now();
       let settleBudget:(actual?:number)=>void;
       try{

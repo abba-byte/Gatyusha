@@ -40,7 +40,7 @@ export async function poolMembers(pool:Pool,head:RuntimeProfile,binding:boolean)
 }
 /** Each request keeps immutable profile/key snapshots. Global health is shared;
  * a task's explicit quota chain deliberately bypasses this separate pool. */
-export function profileStream(native:StreamFn,pool:Pool,runtime:ModelRuntime,head:()=>Promise<{profile?:RuntimeProfile;binding:boolean;allowPool:boolean}>,record?:ProfileAttemptRecorder):StreamFn{
+export function profileStream(native:StreamFn,pool:Pool,runtime:ModelRuntime,head:()=>Promise<{profile?:RuntimeProfile;binding:boolean;allowPool:boolean}>,record?:ProfileAttemptRecorder,parentWire?:import('./profile-wire.ts').WireCaptureHolder):StreamFn{
  return (initial,context,options)=>{const out=createAssistantMessageEventStream();void(async()=>{
   let model=initial,last:AssistantMessage|undefined;
   try{
@@ -49,7 +49,7 @@ export function profileStream(native:StreamFn,pool:Pool,runtime:ModelRuntime,hea
    const policyRow=(await pool.query("SELECT value FROM app_settings WHERE key='llm.retry_policy'")).rows[0];let policy:Record<string,any>={};try{policy=JSON.parse(policyRow?.value??'{}');}catch{}
    health?.setPolicy(Number(policy.breaker?.attempts)||0,Number(policy.breaker?.interval_ms)||0);
    const order=health?orderPoolMembers(members,health,estimatePoolTokens(context),nextRotation(pool,members)):[{profile:p,rank:0}];
-   for(const member of order){const profile=member.profile;model=await compileRuntimeProfile(runtime,profile);const start=Date.now();let emitted=false,error:AssistantMessage|undefined;const wire:import('./profile-wire.ts').WireCaptureHolder={};
+   for(const member of order){const profile=member.profile;model=await compileRuntimeProfile(runtime,profile);const start=Date.now();let emitted=false,error:AssistantMessage|undefined;const wire:import('./profile-wire.ts').WireCaptureHolder={touch:parentWire?.touch};
     const retries=Math.max(0,profile.retry?.connect?.attempts||policy.connect?.attempts||3);
     const stream=await profileCall(native,pool,profile,model,context,{...options,apiKey:profile.api_key,maxTokens:resolveOutputLimit(profile.max_tokens,options?.maxTokens),maxRetries:options?.maxRetries===0?0:retries,
      headers:{...options?.headers,...(profile.session_header_key?{[profile.session_header_key]:options?.sessionId??''}:{})}},undefined,wire);

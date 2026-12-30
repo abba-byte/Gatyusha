@@ -84,6 +84,8 @@ export interface HostedSession {
   /** Terminal provider/harness failure, retained if Pi removes a failed message during compaction. */
   readonly modelFailure?:string;
   readonly modelStopReason?:string;
+  /** Last model attempt/retry or stream event activity; used by progress-aware role timeouts. */
+  readonly modelActivityAt:number;
   sessionId: string;
   sessionDir: string;
   session: AgentSession;
@@ -446,6 +448,7 @@ async function createHostedSessionInternal(
   let llmFailure:RouterFailure|undefined;
   let modelFailure:string|undefined;
   let modelStopReason:string|undefined;
+  let modelActivityAt=Date.now();
   const recordCall=async(e:Omit<LlmCallEntry,'sessionId'|'taskId'|'worker'|'explorationId'|'text'|'thinking'|'businessKind'>&{sessionId?:string;taskId?:string;worker?:string;explorationId?:number|null},m:{content?:unknown[]})=>{
     if(!callRecorder)return Promise.resolve();
     let text='',thinking='';
@@ -470,7 +473,7 @@ async function createHostedSessionInternal(
     if(s.profile&&s.source!=='task_chain')return; // Inner pool records each real member.
     if(s.profile){await recordProfileAttempt(s.profile,m,context,latencyMs,capture);return;}
     await recordCall({model:m.model,profileId:null,profileName:'',input:Number(m.usage.input)||0,output:Number(m.usage.output)||0,cacheRead:Number(m.usage.cacheRead)||0,cacheWrite:Number(m.usage.cacheWrite)||0,latencyMs,status:['error','aborted','length'].includes(m.stopReason)?'error':'ok',error:m.errorMessage||(m.stopReason==='length'?'模型输出被截断（length）':''),stopReason:m.stopReason??'',performance:capture?.performance.snapshot(),requestBody:capture?.requestBody(),rawRequest:capture?.rawRequest()??'',rawResponse:capture?.rawResponse()??''},m);
-  },(s,m,context,options)=>s.source==='task_chain'||!s.profile?nativeStream(m,context,options):profileStream(nativeStream,pool,runtime,async()=>({profile:s.profile,binding:s.source==='agent_binding',allowPool:true}),recordProfileAttempt)(m,context,options));}
+  },(s,m,context,options,wire)=>s.source==='task_chain'||!s.profile?nativeStream(m,context,options):profileStream(nativeStream,pool,runtime,async()=>({profile:s.profile,binding:s.source==='agent_binding',allowPool:true}),recordProfileAttempt,wire)(m,context,options),()=>{modelActivityAt=Date.now();});}
   else if(initialProfile){created.session.agent.streamFunction=profileStream(nativeStream,pool,runtime,async()=>{
     const binding=args.profileBinding??!initialProfile.is_default;
     const p=(!binding?appliedGlobalProfile(pool):undefined)??(await pool.query(binding?'SELECT * FROM llm_profiles WHERE id=$1':'SELECT * FROM llm_profiles WHERE is_default=TRUE ORDER BY id LIMIT 1',binding?[initialProfile.id]:[])).rows[0];
@@ -708,6 +711,7 @@ async function createHostedSessionInternal(
     get llmFailure(){return llmFailure;},
     model,
     get modelFailure(){return modelFailure;},
+    get modelActivityAt(){return modelActivityAt;},
     get modelStopReason(){return modelStopReason;},
     sessionId,
     sessionDir,
