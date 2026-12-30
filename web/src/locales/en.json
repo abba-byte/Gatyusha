@@ -5684,7 +5684,11 @@
     "人工接管等待时长": "Manual takeover wait time",
     "Worker 调用 request_login 请求人工接管时，等待用户在浏览器内完成登录或操作的最长时间；超时后返回 timed_out。": "Maximum time a Worker waits for the user to finish logging in or operating in the task browser when calling request_login; returns timed_out on timeout.",
     "秒 / 次（默认 300 秒）": "seconds per call (default 300)",
-    "人工接管等待时长需为 30–1800 秒的整数": "Manual takeover wait time must be an integer between 30 and 1800 seconds"
+    "人工接管等待时长需为 30–1800 秒的整数": "Manual takeover wait time must be an integer between 30 and 1800 seconds",
+    "其中包含因缺少必要条件阻塞的任务，请确认条件已恢复后再全部重跑。": "Some tasks are blocked by missing conditions. Confirm the conditions are restored before rerunning all.",
+    "（共 {{v0}} 条，其中 {{v1}} 条条件不足）": "（{{v0}} total, {{v1}} blocked by missing conditions）",
+    "该任务因缺少必要条件阻塞，请确认条件已恢复后再重跑。": "This task is blocked by missing conditions. Confirm the conditions are restored before rerunning.",
+    "条件恢复后重跑": "Rerun after conditions recovered"
   },
   "guides": {
     "quickstart": {
