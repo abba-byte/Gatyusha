@@ -4,39 +4,99 @@ export type PlannerOutcome='progress'|'waiting'|'idle'|'length'|'error'|undefine
 export type PlannerStrategy='normal'|'compact'|'single_gap'|'alternate'|'evidence';
 export interface PlannerPlan {strategy:PlannerStrategy;failures:number;history:{strategy:string;outcome:string;at:string}[]}
 export type PlannerPhaseReporter=(state:string,detail?:Record<string,unknown>)=>Promise<void>;
+export interface PlannerGateResult{needed:boolean;reason:string;running:number;open:number;pending_reviews:number}
 export function plannerStrategy(failures:number):PlannerStrategy {
  return failures===0?'normal':failures===1?'compact':(['single_gap','alternate','evidence'] as const)[(failures-2)%3]!;
 }
 export function plannerRetryDelay(failures:number):number{return Math.min(300000,30000*2**Math.min(4,Math.max(0,failures-1)));}
+/** Waiting rounds (no actions while work is already running) back off more conservatively. */
+export function plannerWaitDelay(idleRounds:number):number{return Math.min(600000,60000*2**Math.min(4,Math.max(0,idleRounds)));}
 export const plannerMessages:Record<PlannerStrategy,string>={normal:'正在规划下一轮检查，已有检查继续执行',compact:'正在精简上下文继续规划，已有检查继续执行',single_gap:'正在围绕一个未验证缺口规划下一步',alternate:'正在结合已有失败证据寻找替代检查方向',evidence:'正在检查证据缺口和执行条件，准备下一步验证'};
 
 export const plannerModelRevisionSQL=`md5(COALESCE((SELECT jsonb_agg(jsonb_build_array(id,updated_at) ORDER BY id)::text FROM llm_profiles),'[]') ||
       COALESCE((SELECT jsonb_agg(jsonb_build_array(profile_id,position) ORDER BY position)::text FROM task_llm_profiles WHERE task_id=$1),'[]'))`;
 
-/** Meaningful graph changes wake a delayed planner; tool heartbeats and usage do not. */
+/**
+ * Two revisions with deliberately different semantics:
+ * - work (Planner trigger revision): only changes that can require a planning decision.
+ *   Worker tool activity, checkpoints and ordinary fact writes while intents are running
+ *   are excluded, so they cannot wake the Planner into an empty round.
+ * - progress: graphs touched by the Planner's executed actions; used to detect real changes.
+ */
 export async function plannerRevisions(pool:Pool,taskId:number):Promise<{model:string;work:string;progress:string}>{
- const r=(await pool.query(`SELECT
+ const r=(await pool.query(`WITH active_work AS (
+   SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND COALESCE(assessment_state,'active')='active' AND state IN('open','running')) AS has_active
+ )
+ SELECT
   ${plannerModelRevisionSQL} AS model,
-  md5(COALESCE((SELECT jsonb_agg(jsonb_build_array(id,kind,state,content_version,payload) ORDER BY id)::text FROM exploration_nodes
-       WHERE task_id=$1 OR task_id IN(SELECT source_task_id FROM task_relations WHERE task_id=$1)),'[]') ||
-      COALESCE((SELECT jsonb_agg(jsonb_build_array(kind,text) ORDER BY id)::text FROM task_constraints WHERE task_id=$1),'[]') ||
-      COALESCE((SELECT jsonb_build_array(goal,description,agent_key)::text FROM tasks WHERE id=$1),'[]')) AS work,
-  md5(COALESCE((SELECT jsonb_agg(jsonb_build_array(id,kind,state,content_version,payload) ORDER BY id)::text FROM exploration_nodes WHERE task_id=$1 AND kind IN('goal','intent','fact','finding')),'[]')) AS progress`,[taskId])).rows[0];
+  md5(
+   COALESCE((SELECT jsonb_agg(jsonb_build_array(id,state,COALESCE(assessment_state,'active'),content_version) ORDER BY id)::text FROM exploration_nodes WHERE task_id=$1 AND kind='goal'),'[]') ||
+   COALESCE((SELECT jsonb_agg(jsonb_build_array(id,CASE WHEN state IN('open','running') THEN 'active' ELSE state END,COALESCE(assessment_state,'active'),CASE WHEN state IN('open','running') THEN NULL ELSE blocked_reason END) ORDER BY id)::text FROM exploration_nodes WHERE task_id=$1 AND kind='intent'),'[]') ||
+   COALESCE((SELECT jsonb_agg(jsonb_build_array(id,state,COALESCE(assessment_state,'active'),content_version) ORDER BY id)::text FROM exploration_nodes WHERE task_id=$1 AND kind='finding'),'[]') ||
+   COALESCE((SELECT jsonb_agg(jsonb_build_array(id,md5(text),kind))::text FROM task_constraints WHERE task_id=$1),'[]') ||
+   COALESCE((SELECT jsonb_build_array(goal,description,agent_key,execution_mode)::text FROM tasks WHERE id=$1),'[]') ||
+   COALESCE((SELECT jsonb_agg(jsonb_build_array(token,status) ORDER BY token)::text FROM task_completion_reviews WHERE task_id=$1),'[]') ||
+   CASE WHEN (SELECT has_active FROM active_work) THEN '[]' ELSE
+     COALESCE((SELECT jsonb_agg(jsonb_build_array(id,state,COALESCE(assessment_state,'active'),content_version) ORDER BY id)::text FROM exploration_nodes WHERE task_id=$1 AND kind='fact'),'[]')
+   END
+  ) AS work,
+  md5(COALESCE((SELECT jsonb_agg(jsonb_build_array(id,kind,state,content_version,payload) ORDER BY id)::text FROM exploration_nodes WHERE task_id=$1 AND kind IN('goal','intent','fact','finding')),'[]')) AS progress
+`,[taskId])).rows[0];
  return {model:r.model,work:r.work,progress:r.progress};
+}
+
+/** Cheap deterministic gate evaluated before any model call. */
+export async function plannerGate(pool:Pool,taskId:number,options:{force?:boolean}={}):Promise<PlannerGateResult>{
+ if(options.force)return {needed:true,reason:'forced',running:0,open:0,pending_reviews:0};
+ const r=(await pool.query(`SELECT
+   (SELECT count(*)::int FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND COALESCE(assessment_state,'active')='active' AND state='running') AS running,
+   (SELECT count(*)::int FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND COALESCE(assessment_state,'active')='active' AND state='open') AS open,
+   (SELECT count(*)::int FROM task_completion_reviews WHERE task_id=$1 AND status='pending') AS pending_reviews,
+   (SELECT max(ts) FROM business_events WHERE business_kind='task' AND business_id=$2 AND event_type='planner_step') AS last_step
+ `,[taskId,String(taskId)])).rows[0];
+ const running=Number(r.running),open=Number(r.open),pendingReviews=Number(r.pending_reviews);
+ if(running+open===0)return {needed:true,reason:'no_runnable_intent',running,open,pending_reviews:pendingReviews};
+ if(pendingReviews>0)return {needed:true,reason:'completion_review',running,open,pending_reviews:pendingReviews};
+ const lastStep=r.last_step;
+ if(!lastStep)return {needed:true,reason:'no_prior_decision',running,open,pending_reviews:pendingReviews};
+ const changes=(await pool.query(`SELECT
+   EXISTS(SELECT 1 FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND COALESCE(assessment_state,'active')='active' AND state IN('done','blocked','exhausted','stopped') AND COALESCE(completed_at,updated_at)>$2) AS terminal,
+   EXISTS(SELECT 1 FROM exploration_nodes WHERE task_id=$1 AND kind='finding' AND updated_at>$2) AS finding,
+   EXISTS(SELECT 1 FROM exploration_nodes WHERE task_id=$1 AND kind='fact' AND COALESCE(assessment_state,'active')<>'active' AND updated_at>$2) AS review_fact,
+   EXISTS(SELECT 1 FROM exploration_nodes WHERE task_id=$1 AND kind='goal' AND updated_at>$2) AS goal,
+   EXISTS(SELECT 1 FROM task_constraints WHERE task_id=$1 AND updated_at>$2) AS constraint
+ `,[taskId,lastStep])).rows[0];
+ for(const [key,reason] of [['terminal','terminal_intent'],['finding','new_finding'],['review_fact','review_fact'],['goal','goal_changed'],['constraint','constraint_changed']] as const){
+  if(changes[key])return {needed:true,reason,running,open,pending_reviews:pendingReviews};
+ }
+ return {needed:false,reason:'active_intents_waiting',running,open,pending_reviews:pendingReviews};
 }
 
 /** At most two rounds per tick: initial truncation + changed-strategy recovery.
  * Subsequent attempts remain scheduled with durable capped backoff.
  * A bounded single-step decision is expected to finish in one model call;
  * heartbeat_at/step_state make an in-flight round observable without changing recovery semantics. */
-export async function runPlannerRound(pool:Pool,taskId:number,attempt:(plan:PlannerPlan,report:PlannerPhaseReporter)=>Promise<PlannerOutcome>,admitted:()=>Promise<boolean>,clock:()=>number=Date.now):Promise<void>{
+export async function runPlannerRound(pool:Pool,taskId:number,attempt:(plan:PlannerPlan,report:PlannerPhaseReporter)=>Promise<PlannerOutcome>,admitted:()=>Promise<boolean>,clockOrOptions:(()=>number)|{clock?:()=>number;force?:boolean}={},maybeOptions:{force?:boolean}={}):Promise<void>{
+ const clock=typeof clockOrOptions==='function'?clockOrOptions:clockOrOptions.clock??Date.now;
+ const forced=typeof clockOrOptions==='function'?!!maybeOptions.force:!!clockOrOptions.force;
  if(!await admitted())return;
  let revisions=await plannerRevisions(pool,taskId);
  await pool.query(`INSERT INTO task_planner_recovery(task_id,model_revision,work_revision,next_attempt_at) VALUES($1,$2,$3,$4) ON CONFLICT(task_id) DO NOTHING`,[taskId,revisions.model,revisions.work,new Date(clock())]);
+ // Read fresh state after revisions were computed; workers may have changed the trigger between queries.
  const state=(await pool.query('SELECT * FROM task_planner_recovery WHERE task_id=$1',[taskId])).rows[0];
  const modelChanged=state.model_revision!==revisions.model,workChanged=state.work_revision!==revisions.work;
  if(!modelChanged&&!workChanged&&clock()<new Date(state.next_attempt_at).getTime())return;
- let failures=modelChanged?0:Number(state.failures),history:PlannerPlan['history']=state.history??[];
+ let failures=modelChanged?0:Number(state.failures),idleRounds=Number(state.idle_rounds??0),history:PlannerPlan['history']=state.history??[];
+ const gate=await plannerGate(pool,taskId,{force:forced||modelChanged||['error','length','idle'].includes(String(state.last_outcome))});
+ if(!gate.needed){
+  // Deterministic wait: active work exists and no actionable event arrived since the last decision.
+  const delay=plannerWaitDelay(idleRounds),next=new Date(clock()+delay),nextIdle=Math.min(20,idleRounds+1);
+  await pool.query(`UPDATE task_planner_recovery SET model_revision=$2,work_revision=$3,last_outcome='waiting',idle_rounds=$6,message=$4,next_attempt_at=$5,updated_at=now(),
+   heartbeat_at=now(),step_state=NULL,step_detail='{}'::jsonb WHERE task_id=$1`,
+   [taskId,revisions.model,revisions.work,plannerMessages[plannerStrategy(failures)],next,nextIdle]);
+  await event(pool,taskId,'planner_gate_wait',{reason:gate.reason,running:gate.running,open:gate.open,pending_reviews:gate.pending_reviews,idle_rounds:nextIdle,next_attempt_at:next.toISOString()});
+  return;
+ }
  for(let round=0;round<2;round++){
   if(!await admitted())return;
   const strategy=plannerStrategy(failures),plan={strategy,failures,history};
@@ -59,14 +119,16 @@ export async function runPlannerRound(pool:Pool,taskId:number,attempt:(plan:Plan
   if(!await admitted()||!outcome)return;
   if(outcome==='progress'){await pool.query('DELETE FROM task_planner_recovery WHERE task_id=$1',[taskId]);return;}
   history=[...history,{strategy,outcome,at:new Date(clock()).toISOString()}].slice(-8);
+  if(outcome==='waiting'||outcome==='idle')idleRounds=Math.min(20,idleRounds+1);
   if(outcome!=='waiting')failures=Math.min(1000000,failures+1);
-  const delay=outcome==='waiting'?60000:plannerRetryDelay(failures);
+  const delay=outcome==='waiting'?plannerWaitDelay(Math.max(0,idleRounds-1)):
+   outcome==='idle'?Math.min(600000,Math.max(plannerRetryDelay(failures),plannerWaitDelay(Math.max(0,idleRounds-1)))):plannerRetryDelay(failures);
   const message=outcome==='waiting'?'已有检查正在执行，等待结果并定期复盘独立方向':
    `${outcome==='length'?'规划输出被截断':outcome==='error'?'本轮规划调用未完成':'本轮尚未产生新的有效动作'}，约 ${delay/1000} 秒后切换规划策略继续；新证据可提前唤醒`;
-  await pool.query(`UPDATE task_planner_recovery SET failures=$2,history=$3,last_outcome=$4,message=$5,next_attempt_at=$6,updated_at=now(),
+  await pool.query(`UPDATE task_planner_recovery SET failures=$2,idle_rounds=$3,history=$4,last_outcome=$5,message=$6,next_attempt_at=$7,updated_at=now(),
    heartbeat_at=now(),step_state=NULL,step_detail='{}'::jsonb WHERE task_id=$1`,
-   [taskId,failures,JSON.stringify(history),outcome,message,new Date(clock()+delay)]);
-  await event(pool,taskId,outcome==='length'?'planner_truncated':'planner_review_scheduled',{strategy,outcome,failures,next_attempt_at:new Date(clock()+delay).toISOString()});
+   [taskId,failures,idleRounds,JSON.stringify(history),outcome,message,new Date(clock()+delay)]);
+  await event(pool,taskId,outcome==='length'?'planner_truncated':'planner_review_scheduled',{strategy,outcome,failures,idle_rounds:idleRounds,next_attempt_at:new Date(clock()+delay).toISOString()});
   if(outcome!=='length'||strategy!=='normal')return;
   revisions=await plannerRevisions(pool,taskId);
  }

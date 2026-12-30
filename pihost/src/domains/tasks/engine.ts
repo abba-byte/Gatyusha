@@ -127,6 +127,7 @@ interface RunContext {
   done: Promise<void>;
   releaseSlot?:()=>void;
   lastDiscoveryReview?:number;
+  lastNotifyAt:number;
 }
 interface TaskSnapshot {
   network_mode?:'standard'|'jump';
@@ -365,6 +366,7 @@ export class TaskEngine {
     const run = this.runs.get(id);
     if (!run) return;
     run.pending = true;
+    run.lastNotifyAt = Date.now();
   }
   async notifyFingerprints(taskId:number,change?:FingerprintChange):Promise<void>{
     await this.deps.pocs?.refresh(taskId);
@@ -556,7 +558,7 @@ export class TaskEngine {
       return;
     }
     const loginPending=!!(await this.pool.query("SELECT 1 FROM android_login_assistance WHERE task_id=$1 AND state='resumed'",[id])).rowCount;
-    const run: RunContext = { taskId: id, policyRevision:Number(candidate.policy_revision)||0, abort: new AbortController(), execution: new AbortController(), sessions: new Set(), generation: 0, paused: false, pending: loginPending, hintTriggers:[], done: Promise.resolve(),releaseSlot };
+    const run: RunContext = { taskId: id, policyRevision:Number(candidate.policy_revision)||0, abort: new AbortController(), execution: new AbortController(), sessions: new Set(), generation: 0, paused: false, pending: loginPending, hintTriggers:[], done: Promise.resolve(),releaseSlot, lastNotifyAt:0 };
     this.runs.set(id, run);
     this.startDeadlineCoordinator(id);
     run.done = this.supervise(run, Math.max(1, candidate.freescope?taskPolicyFromRow(candidate).options.workers:candidate.worker_limit??settings?.workers ?? 6)).finally(() => {
@@ -1027,15 +1029,23 @@ export class TaskEngine {
       const reviewDue=!!review&&(Date.now()>=new Date(review.next_attempt_at).getTime()||review.model_revision!==review.current_model_revision);
       const loginReview=!!(await this.pool.query("SELECT 1 FROM android_login_assistance WHERE task_id=$1 AND state='resumed' AND revision IS DISTINCT FROM planner_delivered_revision",[run.taskId])).rowCount;
       const pocRetry=await this.deps.pocs?.retryDue?.(run.taskId)??false;
+      const debouncing=run.pending&&!reviewDue&&!loginReview&&!pocRetry&&Date.now()<nextHeartbeat&&run.lastNotifyAt>0&&Date.now()-run.lastNotifyAt<4000;
+      if(!run.paused&&!row.paused&&debouncing){await this.wait(run,250);continue;}
       if (!run.paused && !row.paused && (run.pending || reviewDue || loginReview || pocRetry || Date.now() >= nextHeartbeat)) {
         // A single planner consumes all edges; workers never run a planner session.
         await this.wait(run, 3000);
+        // Coalesce a burst of worker writes into one quiet-window planning tick (bounded wait).
+        for(let i=0;i<32&&!this.settling.has(run.taskId);i++){
+          const quietLeft=run.lastNotifyAt>0?4000-(Date.now()-run.lastNotifyAt):0;
+          if(quietLeft<=0)break;
+          await this.wait(run,250);
+        }
         if(this.settling.has(run.taskId))return;
         run.pending = false;
         const generation = run.generation;
         if (await this.admitted(run, generation)) {
           if(loginReview){
-            await this.plan(run,task,generation,await this.efficiency.sample(run.taskId));
+            await this.plan(run,task,generation,await this.efficiency.sample(run.taskId),true);
             await this.wait(run,1000);
             continue;
           }
@@ -1070,7 +1080,7 @@ export class TaskEngine {
             if(!completionReview.required&&!reviewDue&&(await readEfficiencyOptions(this.pool,this.config.efficiency,run.taskId)).enabled&&prior?.plan_signature===sample.revision&&!(task.execution_mode==='continuous'&&Date.now()-(run.lastDiscoveryReview??0)>=60000)){
               // No graph/hint changes: a heartbeat is a cheap supervision tick.
               await this.efficiency.recordRound(run.taskId,sample);
-            }else{run.lastDiscoveryReview=Date.now();await this.plan(run, task, generation,sample);}
+            }else{run.lastDiscoveryReview=Date.now();await this.plan(run, task, generation,sample,run.hintTriggers.length>0);}
           }
         }
         nextHeartbeat = Date.now() + interval;
@@ -1158,8 +1168,8 @@ export class TaskEngine {
       this.notify(run.taskId);
     }
   }
-private async plan(run: RunContext, task: TaskSnapshot, generation: number,plannedSample:ProgressSample): Promise<void> {
-    await runPlannerRound(this.pool,run.taskId,(recovery,report)=>this.planAttempt(run,task,generation,plannedSample,recovery,report),()=>this.admitted(run,generation));
+  private async plan(run: RunContext, task: TaskSnapshot, generation: number,plannedSample:ProgressSample,force=false): Promise<void> {
+    await runPlannerRound(this.pool,run.taskId,(recovery,report)=>this.planAttempt(run,task,generation,plannedSample,recovery,report),()=>this.admitted(run,generation),Date.now,{force});
   }
   private async planAttempt(run: RunContext, task: TaskSnapshot, generation: number,plannedSample:ProgressSample,plan:PlannerPlan,report?:PlannerPhaseReporter): Promise<PlannerOutcome> {
     const recovery=plan.strategy!=='normal';
@@ -1182,7 +1192,6 @@ private async plan(run: RunContext, task: TaskSnapshot, generation: number,plann
       });
       run.sessions.add(h);
       if (!(await this.admitted(run, generation))) return;
-      const beforePlanning=(await plannerRevisions(this.pool,run.taskId)).progress;
       const hints=run.hintTriggers.splice(0),triggerText=hints.map(texts=>`人新增了 ${texts.length} 条战略提示：${texts.join("；")}`).join("\n");
       const overview=await this.graph.overview(run.taskId);
       Object.assign(overview,{team_messages:await this.team.inbox(run.taskId,'planner')});
@@ -1217,7 +1226,9 @@ private async plan(run: RunContext, task: TaskSnapshot, generation: number,plann
       if(pocKnowledge?.enabled)await pocReviewed(this.pool,run.taskId,pocKnowledge.revision);
       await report?.('executing',{actions:decision.actions.length});
       const actionCtx:ToolContext={...baseCtx,completionReviewToken:completionReview.token,signal:stepSignal};
+      const beforeAction=await plannerRevisions(this.pool,run.taskId);
       const execution=await executePlannerStep(this.pool,run.taskId,decision,actionCtx,await this.gateOptions());
+      const afterAction=await plannerRevisions(this.pool,run.taskId);
       if((await this.pool.query('SELECT 1 FROM task_fingerprint_state WHERE task_id=$1 AND completion_requested UNION ALL SELECT 1 FROM task_poc_state WHERE task_id=$1 AND completion_requested UNION ALL SELECT 1 FROM android_task_state WHERE task_id=$1 AND completion_requested',[run.taskId])).rowCount)run.pending=true;
       const intents=await this.graph.nodes(run.taskId,'intent');
       const activeIntents=intents.filter(n=>['open','running'].includes(n.state));
@@ -1235,7 +1246,7 @@ private async plan(run: RunContext, task: TaskSnapshot, generation: number,plann
       }
       if(task.execution_mode!=='continuous'&&!(await this.pool.query("SELECT 1 FROM exploration_nodes WHERE task_id=$1 AND kind='goal' AND state<>'met' AND NOT payload ? 'resolution' LIMIT 1",[run.taskId])).rowCount)run.pending=true;
       if(task.execution_mode==='continuous'&&await finishDiscoveryIfReady(this.pool,run.taskId))this.abort(run.taskId);
-      outcome=(await plannerRevisions(this.pool,run.taskId)).progress!==beforePlanning?'progress':activeIntents.length?'waiting':'idle';
+      outcome=(afterAction.work!==beforeAction.work||afterAction.progress!==beforeAction.progress)?'progress':activeIntents.length?'waiting':'idle';
     } catch (err) {
       outcome=h?.modelStopReason==='length'?'length':'error';
       if(task.execution_mode==='continuous')await this.pool.query('UPDATE tasks SET discovery_finish_request=NULL WHERE id=$1',[run.taskId]);

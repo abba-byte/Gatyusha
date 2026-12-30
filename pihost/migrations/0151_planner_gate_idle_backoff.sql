@@ -1,0 +1,2 @@
+ALTER TABLE task_planner_recovery
+  ADD COLUMN IF NOT EXISTS idle_rounds INTEGER NOT NULL DEFAULT 0;
