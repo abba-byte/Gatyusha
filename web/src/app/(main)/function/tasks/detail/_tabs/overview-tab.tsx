@@ -126,6 +126,16 @@ function intentSummary(node: TaskNode): string {
   }
 }
 
+function isConditionsMissing(node: TaskNode): boolean {
+  try {
+    const payload = JSON.parse(node.payload || "{}");
+    const result = payload.worker_completion ?? payload.worker_result;
+    return result?.outcome === "blocked";
+  } catch {
+    return false;
+  }
+}
+
 function pendingWork(node: TaskNode): { label: string; description: string } {
   try {
     const payload = JSON.parse(node.payload || "{}");
@@ -395,6 +405,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
   // 批量重跑本任务全部可执行的 blocked（已失效/被取代的复核意图由服务端排除）。
   const rerunAll = async () => {
+    if (
+      intents.some(isConditionsMissing) &&
+      !window.confirm(tr("其中包含因缺少必要条件阻塞的任务，请确认条件已恢复后再全部重跑。"))
+    )
+      return;
     markRerun("__all__", true);
     try {
       await api.rerunBlocked(taskId);
@@ -1078,7 +1093,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <SurfaceTitle className="flex items-center gap-2 text-sm">
                 <AlertTriangleIcon className="size-4 text-red-500" /> {tr("待处理工作")}
                 <span className="text-xs font-normal text-muted-foreground">
-                  {tr("（共 {{v0}} 条，可重跑）", { v0: blocked.length })}
+                  {blocked.some(isConditionsMissing)
+                    ? tr("（共 {{v0}} 条，其中 {{v1}} 条条件不足）", {
+                        v0: blocked.length,
+                        v1: blocked.filter(isConditionsMissing).length,
+                      })
+                    : tr("（共 {{v0}} 条，可重跑）", { v0: blocked.length })}
                 </span>
               </SurfaceTitle>
               <Button size="sm" variant="outline" disabled={rerunning.has("__all__")} onClick={() => void rerunAll()}>
@@ -1101,10 +1121,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                     variant="ghost"
                     className="h-7 shrink-0 px-2 text-xs"
                     disabled={rerunning.has(i.id)}
-                    onClick={() => void rerunOne(i.id)}
+                    onClick={() => {
+                      if (
+                        isConditionsMissing(i) &&
+                        !window.confirm(tr("该任务因缺少必要条件阻塞，请确认条件已恢复后再重跑。"))
+                      )
+                        return;
+                      void rerunOne(i.id);
+                    }}
                   >
                     <RefreshCwIcon className={`size-3 ${rerunning.has(i.id) ? "animate-spin" : ""}`} />
-                    {tr("重跑")}
+                    {isConditionsMissing(i) ? tr("条件恢复后重跑") : tr("重跑")}
                   </Button>
                 </div>
               ))}
