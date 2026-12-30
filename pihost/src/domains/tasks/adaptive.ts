@@ -93,7 +93,7 @@ export class AdaptiveOrchestration{
   const c=await this.pool.connect();try{await c.query('BEGIN');
    const t=(await c.query("SELECT * FROM tasks WHERE id=$1 AND status='running' AND NOT paused AND NOT queued AND deleted_at IS NULL FOR NO KEY UPDATE",[taskId])).rows[0];if(!t){await c.query('ROLLBACK');return null;}
    const key=digest(revision);
-   const existing=(await c.query("SELECT r.review_intent_id FROM task_calibration_reviews r JOIN exploration_nodes n ON n.id=r.review_intent_id WHERE r.task_id=$1 AND (r.revision=$2 OR n.state IN('open','running')) ORDER BY r.id DESC LIMIT 1",[taskId,key])).rows[0];if(existing){await c.query('COMMIT');return existing.review_intent_id;}
+   const existing=(await c.query("SELECT r.review_intent_id FROM task_calibration_reviews r JOIN exploration_nodes n ON n.id=r.review_intent_id WHERE r.task_id=$1 AND n.assessment_state='active' AND (r.revision=$2 OR n.state IN('open','running')) ORDER BY r.id DESC LIMIT 1",[taskId,key])).rows[0];if(existing){await c.query('COMMIT');return existing.review_intent_id;}
    const source=(await c.query("SELECT id FROM exploration_nodes WHERE task_id=$1 AND kind='fact' AND assessment_state='active' ORDER BY id DESC LIMIT 1",[taskId])).rows[0];if(!source){await c.query('ROLLBACK');return null;}
    const next=await this.intent(c,t,'定期执行校准：先orchestration_state与graph_overview，核对当前目标、约束、可用身份/业务模型、已消耗失败方向及待复核发现。抽查会影响下一步派单的关键事实与原始工具证据，避免将code当密码、锁定当穷尽、正常权限当越权或匿名阴性当后台覆盖。发现矛盾时record_assertion；取得独立新证据后correct_fact；无需纠正时明确记录核对范围与阴性结论后finish_intent，不制造新方向。',{scheduling_class:'review',test_key:'calibration-checkpoint-'+key},Number(source.id),6);
    await c.query('INSERT INTO task_calibration_reviews(task_id,revision,review_intent_id) VALUES($1,$2,$3)',[taskId,key,next]);
@@ -110,6 +110,19 @@ export class AdaptiveOrchestration{
    await c.query('INSERT INTO fact_revisions(task_id,fact_id,evidence_id,old_payload,reason,review_intent_id,affected_ids) VALUES($1,$2,$3,$4,$5,$6,$7)',[t.id,old.id,evidence.id,JSON.stringify(old.payload),String(p.reason),ctx.intentId,JSON.stringify(affected)]);
    await c.query("UPDATE exploration_nodes SET assessment_state='superseded',content_version=content_version+1,updated_at=now() WHERE id=$1",[old.id]);
    if(affected.length)await c.query("UPDATE exploration_nodes SET assessment_state=CASE WHEN kind='intent' AND assessment_state='superseded' THEN 'superseded' ELSE 'requires_review' END,state=CASE WHEN kind='intent' AND state IN('open','paused') THEN 'blocked' ELSE state END,blocked_reason=CASE WHEN kind='intent' THEN 'evidence_superseded' ELSE blocked_reason END,content_version=content_version+1,updated_at=now() WHERE id=ANY($1::bigint[]) AND id<>$2",[affected,ctx.intentId]);
+   // Any active intent derived from a now-invalid basis is permanently unclaimable; settle it explicitly
+   // and release its calibration mapping so the next checkpoint can create a fresh review intent.
+   const stale= (await c.query(`SELECT n.id FROM exploration_nodes n WHERE n.task_id=$1 AND n.kind='intent'
+     AND COALESCE(n.assessment_state,'active')='active' AND n.id<>$2
+     AND EXISTS(SELECT 1 FROM exploration_edges e JOIN exploration_nodes basis ON basis.id=e.src_id
+       WHERE e.dst_id=n.id AND e.rel='derived_from' AND basis.kind IN('fact','finding')
+         AND COALESCE(basis.assessment_state,'active')<>'active')`,[t.id,ctx.intentId])).rows.map(n=>Number(n.id));
+   if(stale.length){
+    await c.query("UPDATE exploration_nodes SET assessment_state=CASE WHEN assessment_state='superseded' THEN 'superseded' ELSE 'requires_review' END,state=CASE WHEN state IN('open','paused') THEN 'blocked' ELSE state END,blocked_reason=CASE WHEN kind='intent' THEN 'evidence_superseded' ELSE blocked_reason END,content_version=content_version+1,updated_at=now() WHERE id=ANY($1::bigint[])",[stale]);
+    await c.query('DELETE FROM task_calibration_reviews WHERE task_id=$1 AND review_intent_id=ANY($2::bigint[])',[t.id,stale]);
+    const allAffected=[...new Set([...affected,...stale])];
+    await c.query('UPDATE fact_revisions SET affected_ids=$4::jsonb WHERE task_id=$1 AND fact_id=$2 AND evidence_id=$3',[t.id,p.fact_id,p.evidence_id,JSON.stringify(allAffected)]);
+   }
    if(affected.length)await c.query("UPDATE exploration_nodes SET state='open',assessment_state='active',payload=payload-'resolution',updated_at=now() WHERE id=ANY($1::bigint[]) AND kind='goal'",[affected]);
    if(affected.length)await c.query("UPDATE findings SET verification_status='needs_evidence' WHERE task_id=$1 AND node_id=ANY($2::bigint[])",[t.id,affected]);
    await c.query("UPDATE task_capabilities SET state='stale',updated_at=now() WHERE task_id=$1 AND evidence_id=$2",[t.id,old.id]);
