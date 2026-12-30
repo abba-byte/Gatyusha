@@ -30,6 +30,7 @@ import {readStallReview} from '../domains/tasks/stall-review.ts';
 import {taskAssetHosts,cleanupTaskRows,cleanupOrphanModelingData,purgeDeletedTaskFiles} from '../domains/tasks/delete-cleanup.ts';
 import nodePath from 'node:path';
 import {reopenExploration} from '../domains/tasks/completion.ts';
+import {intentHasOpenObligationsSQL} from '../domains/tasks/obligations.ts';
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Pool } from "pg";
@@ -951,7 +952,7 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
         // 快照（回滚用）→ 批量重开 blocked → 复活任务；失败回滚每条
         const before = await ctx.pool.query("SELECT id, state, blocked_reason FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND state='blocked'", [id]);
         const reopened = await ctx.pool.query(
-          "UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, updated_at=now() WHERE task_id=$1 AND kind='intent' AND state='blocked' AND COALESCE(assessment_state,'active')='active' AND (COALESCE(payload->>'verification_id','') !~ '^[0-9]+$' OR EXISTS(SELECT 1 FROM finding_verifications v JOIN findings f ON f.id=v.finding_id WHERE v.id=(payload->>'verification_id')::bigint AND v.review_intent_id=exploration_nodes.id AND v.state IN('pending','running','needs_evidence') AND v.evidence_version=f.evidence_version)) RETURNING id",
+          "UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, updated_at=now() WHERE task_id=$1 AND kind='intent' AND state='blocked' AND COALESCE(assessment_state,'active')='active' AND (NOT (payload ? 'blocked_on') OR ${intentHasOpenObligationsSQL('exploration_nodes')}) AND (COALESCE(payload->>'verification_id','') !~ '^[0-9]+$' OR EXISTS(SELECT 1 FROM finding_verifications v JOIN findings f ON f.id=v.finding_id WHERE v.id=(payload->>'verification_id')::bigint AND v.review_intent_id=exploration_nodes.id AND v.state IN('pending','running','needs_evidence') AND v.evidence_version=f.evidence_version)) RETURNING id",
           [id],
         );
         const n = reopened.rowCount ?? 0;
@@ -984,6 +985,11 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
           [iid, id],
         );
         if (invalidated.rowCount) return json(res, 409, { error: "该意图的依据已失效或待复核，不能直接重跑" });
+        const settled = await ctx.pool.query(
+          `SELECT 1 FROM exploration_nodes n WHERE n.id=$1 AND n.task_id=$2 AND n.kind='intent' AND (n.payload ? 'auto_settled' OR (n.state='blocked' AND n.payload ? 'blocked_on' AND NOT ${intentHasOpenObligationsSQL('n')}))`,
+          [iid, id],
+        );
+        if (settled.rowCount) return json(res, 409, { error: "该意图的阻塞依赖已全部解决或已自动收口，无需重跑" });
         const reopened = await ctx.pool.query(
           "UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, updated_at=now() WHERE id=$1 AND task_id=$2 AND kind='intent' AND state IN ('blocked','exhausted','stopped') RETURNING id",
           [iid, id],

@@ -4,6 +4,7 @@ import {ExplorationService,nodeDTO,goalDTO,type GraphNode} from '../domains/expl
 import {directExplorationScope} from '../domains/exploration/scope.ts';
 import {reopenExploration} from '../domains/tasks/completion.ts';
 import {summarizeGraph} from '../domains/exploration/graph-summary.ts';
+import {intentHasOpenObligationsSQL} from '../domains/tasks/obligations.ts';
 
 export async function routeExploration(req:IncomingMessage,res:ServerResponse,url:URL,ctx:AppContext,
   json:(res:ServerResponse,status:number,value:unknown)=>void,readJson:(req:IncomingMessage)=>Promise<Record<string,unknown>|null>):Promise<boolean>{
@@ -49,6 +50,7 @@ export async function routeExploration(req:IncomingMessage,res:ServerResponse,ur
                 AND v.evidence_version=f.evidence_version
             )
           )
+          AND (NOT (n.payload ? 'blocked_on') OR ${intentHasOpenObligationsSQL('n')})
         ))
         AND (NOT s.inherited ${paged?"OR n.state IN('done','blocked','exhausted','stopped')":''})
         AND ($2::bigint=0 OR n.id<$2) ORDER BY n.id DESC LIMIT $3`,[taskId,before,limit+1])).rows;

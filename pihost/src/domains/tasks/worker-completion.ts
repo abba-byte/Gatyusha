@@ -1,6 +1,7 @@
 import type {Pool,PoolClient} from 'pg';
 import type {BudgetExit} from '../../pi/budget.ts';
 import {assertIntentHypothesesResolved,hasUnresolvedIntentHypotheses} from './hypotheses.ts';
+import {snapshotIntentBlockedOn} from './obligations.ts';
 
 export interface WorkerResult {
  outcome:'complete'|'partial'|'blocked';
@@ -52,6 +53,7 @@ export async function submitWorkerResult(c:PoolClient,taskId:number,intentId:num
     OR (f.payload#>>'{follow_up,state}'='pending' AND EXISTS(SELECT 1 FROM exploration_edges e WHERE e.src_id=$2 AND e.dst_id=f.id AND e.rel='yields'))) LIMIT 1`,[taskId,intentId])).rowCount)throw Error('当前意图仍有未解决问题；先用resolve_follow_up以实际证据回答，或提交partial明确交接');
  const result:WorkerResult={outcome:outcome as WorkerResult['outcome'],summary,acceptance,evidence_ids:evidence,next_step:next,blockers,attempt:Number(intent.attempts),submitted_at:new Date().toISOString(),stop_condition:text(intent.payload?.stop_condition,2000)};
  await c.query("UPDATE exploration_nodes SET payload=jsonb_set(payload,'{worker_result}',$2::jsonb),updated_at=now() WHERE id=$1",[intentId,JSON.stringify(result)]);
+ if(outcome!=='complete')await snapshotIntentBlockedOn(c,taskId,intentId);
  await c.query(`INSERT INTO worker_handoffs(intent_id,task_id,checkpoint) VALUES($1,$2,$3::jsonb)
   ON CONFLICT(intent_id) DO UPDATE SET checkpoint=worker_handoffs.checkpoint||EXCLUDED.checkpoint,revision=worker_handoffs.revision+1,updated_at=now()
   WHERE worker_handoffs.task_id=EXCLUDED.task_id`,[intentId,taskId,JSON.stringify({progress:summary,next_step:next,blockers,evidence_ids:evidence,result})]);
@@ -107,6 +109,7 @@ export async function markWorkerIncomplete(pool:Pool,taskId:number,intentId:numb
  const row=await pool.query(`UPDATE exploration_nodes SET state='blocked',blocked_reason=$3,last_error=$4,claimed_by=NULL,claimed_at=NULL,completed_at=now(),updated_at=now(),
   payload=jsonb_set(payload,'{worker_completion}',$5::jsonb) WHERE id=$1 AND task_id=$2 AND state='running'
   AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=task_id AND t.status='running' AND NOT t.paused AND t.deleted_at IS NULL) RETURNING id`,[intentId,taskId,why,message,JSON.stringify(completion)]);
+ if(row.rowCount)await snapshotIntentBlockedOn(pool,taskId,intentId);
  return {changed:!!row.rowCount,reason:why,message};
 }
 export async function markWorkerBudgetBlocked(pool:Pool,taskId:number,intentId:number,budget:BudgetExit){
@@ -117,5 +120,6 @@ export async function markWorkerBudgetBlocked(pool:Pool,taskId:number,intentId:n
   WHERE id=$1 AND task_id=$2 AND state='running'
    AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=task_id AND t.status='running' AND NOT t.paused AND t.deleted_at IS NULL)
   RETURNING id`,[intentId,taskId,reason,message,JSON.stringify({outcome:'budget_limited',...budget,review_required:true})]);
+ if(row.rowCount)await snapshotIntentBlockedOn(pool,taskId,intentId);
  return {changed:!!row.rowCount,reason,message};
 }

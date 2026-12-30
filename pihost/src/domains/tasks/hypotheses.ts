@@ -4,6 +4,7 @@ import {isExecutionEvidenceTool} from '../../storage/tool-receipt.ts';
 import {receiptExecutionComplete} from '../assets/test-evidence.ts';
 import {matchesSurfaceOrOrigin,terminalFailure} from './evidence-receipts.ts';
 import {surfaceTargets} from './surface.ts';
+import {settleBlockedIntentIfResolved} from './obligations.ts';
 
 type DB=Pick<Pool,'query'>;
 type Row=Record<string,any>;
@@ -296,6 +297,11 @@ export class TaskHypotheses {
    await mirror(c,row,Number(task.exploration_id));
    await c.query("UPDATE exploration_nodes SET payload=payload||jsonb_build_object('hypothesis_result',$2::jsonb) WHERE id=$1 AND task_id=$3",[row.fact_id,JSON.stringify(conclusion),taskId]);
    await event(c,taskId,'hypothesis_result_accepted',{hypothesis_id:Number(row.id),...conclusion,state:row.state});
+   if(accepted){
+    const candidates=new Set<number>([Number(row.producer_intent_id)||0]);
+    for(const r of (await c.query("SELECT id FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND state='blocked' AND payload->'blocked_on'->'hypothesis_ids' @> to_jsonb($2::bigint)",[taskId,Number(row.id)])).rows)candidates.add(Number(r.id));
+    for(const candidate of candidates)if(candidate>0)await settleBlockedIntentIfResolved(c,taskId,candidate,`hypothesis_resolved:${row.id}`);
+   }
    result={hypothesis_id:Number(row.id),revision:Number(row.revision),state:row.state,verdict:input.verdict,accepted,unresolved:!accepted,evidence_ids:evidence};
    await c.query('COMMIT');
   }catch(error){await c.query('ROLLBACK');throw error;}finally{c.release();}

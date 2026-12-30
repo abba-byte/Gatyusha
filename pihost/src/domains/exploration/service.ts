@@ -19,6 +19,7 @@ import {directExplorationScope} from './scope.ts';
 import {finishAchievedTask} from '../tasks/completion.ts';
 import {recordAssetTestEvidence} from '../assets/test-evidence.ts';
 import {attachIntentHypothesis,adoptRecheckHypothesis,pendingHypotheses,type HypothesisInput,type HypothesisRecord} from '../tasks/hypotheses.ts';
+import {settleBlockedIntentIfResolved} from '../tasks/obligations.ts';
 import {createHash} from 'node:crypto';
 const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const canonical=(value:unknown)=>String(value??'').normalize('NFKC').trim().replace(/\s+/g,' ');
@@ -335,6 +336,7 @@ export class ExplorationService {
       const task=(await c.query('SELECT status,paused FROM tasks WHERE id=$1',[taskId])).rows[0];
       if(task.status!=='running'||task.paused)throw new Error('仅能在执行中的任务里解决待跟进问题');
       const fact=(await c.query("SELECT payload->'follow_up' AS follow_up,payload->'report_gap' AS report_gap,payload->'hypothesis' AS hypothesis,created_at::text AS created_at FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='fact' AND assessment_state='active' FOR UPDATE",[factId,taskId])).rows[0];
+      const priorOwner=Number(fact?.follow_up?.intent_id)||0;
       if(!fact?.follow_up||!['pending','dispatched'].includes(fact.follow_up.state))throw new Error('问题不存在或已解决');
       if(fact.hypothesis||(await c.query('SELECT 1 FROM task_hypotheses WHERE task_id=$1 AND fact_id=$2',[taskId,factId])).rowCount)throw new Error('待验证假设必须用submit_hypothesis_result提交实际执行与对照证据，不能用resolve_follow_up代替验收');
       if(workerIntentId){
@@ -375,6 +377,11 @@ export class ExplorationService {
       }
       await c.query("UPDATE exploration_nodes SET payload=jsonb_set(payload,'{follow_up}',(payload->'follow_up')||$2::jsonb),content_version=content_version+1,updated_at=now() WHERE id=$1",[factId,JSON.stringify({state:'resolved',reason:reason.trim(),evidence_ids:evidence})]);
       await c.query("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('task',$1,'follow_up_resolved',$2)",[String(taskId),JSON.stringify({fact_id:factId,reason:reason.trim(),evidence_ids:evidence})]);
+      const candidates=new Set<number>();
+      if(priorOwner>0)candidates.add(priorOwner);
+      for(const r of (await c.query("SELECT DISTINCT src_id AS id FROM exploration_edges WHERE dst_id=$1 AND rel='yields'",[factId])).rows)candidates.add(Number(r.id));
+      for(const r of (await c.query("SELECT id FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND state='blocked' AND payload->'blocked_on'->'follow_up_ids' @> to_jsonb($2::bigint)",[taskId,factId])).rows)candidates.add(Number(r.id));
+      for(const candidate of candidates)if(candidate>0)await settleBlockedIntentIfResolved(c,taskId,candidate,`follow_up_resolved:${factId}`);
       return {id:factId,state:'resolved' as const};
     });this.notify(taskId);return result;
   }
