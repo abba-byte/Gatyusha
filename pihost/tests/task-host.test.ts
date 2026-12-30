@@ -80,10 +80,22 @@ test("transient model errors requeue without consuming attempts and honour not_b
   assert.equal(row.state, "open");
   assert.equal(Number(row.attempts), 0, "transient failure must not consume the semantic attempt budget");
   assert.equal(Number(row.transient_failures), 1);
-  assert.ok(row.not_before && new Date(row.not_before).getTime() > Date.now(), "backoff marker must delay re-claim");
+  const firstDelay = new Date(row.not_before).getTime() - Date.now();
+  assert.ok(firstDelay > 10_000 && firstDelay <= 20_000, `first transient backoff should be ~15s, got ${firstDelay}ms`);
   assert.equal((await claimNextIntent(pool, taskId, "wT", id)).claimed, false, "intent is not claimable before not_before");
   await pool.query("UPDATE exploration_nodes SET not_before=now()-interval '1 second' WHERE id=$1", [id]);
   assert.equal((await claimNextIntent(pool, taskId, "wT", id)).claimed, true);
+  assert.equal(await retryIntent(pool, id, 2, { transient: true }), "requeued");
+  const second = (await pool.query("SELECT state,attempts,transient_failures,not_before FROM exploration_nodes WHERE id=$1", [id])).rows[0];
+  assert.equal(Number(second.transient_failures), 2);
+  const secondDelay = new Date(second.not_before).getTime() - Date.now();
+  assert.ok(secondDelay > 20_000 && secondDelay <= 35_000, `second transient backoff should be ~30s, got ${secondDelay}ms`);
+  await pool.query("UPDATE exploration_nodes SET not_before=now()-interval '1 second' WHERE id=$1", [id]);
+  assert.equal((await claimNextIntent(pool, taskId, "wT", id)).claimed, true);
+  assert.equal(await retryIntent(pool, id, 2, { transient: true, backoffSeconds: 120 }), "requeued");
+  const third = (await pool.query("SELECT not_before FROM exploration_nodes WHERE id=$1", [id])).rows[0];
+  const thirdDelay = new Date(third.not_before).getTime() - Date.now();
+  assert.ok(thirdDelay > 100_000 && thirdDelay <= 125_000, `explicit backoffSeconds should be honoured, got ${thirdDelay}ms`);
 });
 
 test("top-level seed intent is never auto-exhausted", async () => {

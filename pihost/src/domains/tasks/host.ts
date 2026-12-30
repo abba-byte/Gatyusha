@@ -120,7 +120,10 @@ export async function recoverModelingIntents(pool:Pool):Promise<void>{
  * are never auto-exhausted and are retried with host-side backoff instead. */
 export async function retryIntent(pool: Pool, intentId: number, maxAttempts: number, options: { transient?: boolean; backoffSeconds?: number } = {}): Promise<"requeued" | "exhausted"|"unchanged"> {
   const transient = options.transient === true;
-  const backoff = Math.max(1, Math.min(3600, Math.floor(Number(options.backoffSeconds) || 0)));
+  const explicitBackoff = Number(options.backoffSeconds);
+  const backoff = options.backoffSeconds != null && Number.isFinite(explicitBackoff) && explicitBackoff > 0
+    ? Math.min(3600, Math.floor(explicitBackoff))
+    : 0; // 0 表示交给 SQL 按 transient_failures 计算指数退避（15s→30s→60s…上限 600s）
   // One CAS statement: a concurrent stop/delete must never be resurrected by
   // a stale model-error handler. Original intent states have no failed stage.
   const row=(await pool.query(`UPDATE exploration_nodes SET
