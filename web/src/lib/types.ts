@@ -31,7 +31,7 @@ export interface Task {
   network_channel_id?: number | null;
   network_version?: number | null;
   network_channel_name?: string;
-  progress?: { phase: string; message: string; updated_at: string; next_attempt_at?: string; strategy?: string } | null;
+  progress?: { phase: string; message: string; updated_at: string; next_attempt_at?: string; strategy?: string; step_state?: string | null; step_detail?: Record<string, unknown>; heartbeat_at?: string | null; round_started_at?: string | null } | null;
   modeling_unavailable?: number;
   batch_id?: string;
   batch_position?: number;
