@@ -27,14 +27,14 @@ const canonical=(value:unknown)=>String(value??'').normalize('NFKC').trim().repl
 export interface GraphNode {
   id: string; task_id: string; exploration_id: string; kind: string;
   payload: Record<string, unknown>; priority: number; state: string; origin: string | null;
-  delete_reason: string | null; created_at: Date; attempts?:number; assessment_state?:string; source_task_id?: string; inherited?: boolean;
+  delete_reason: string | null; blocked_reason?: string | null; created_at: Date; attempts?:number; assessment_state?:string; source_task_id?: string; inherited?: boolean;
 }
 export type GraphPayload = Record<string, unknown>;
 export interface IntentSubmission {id:number;outcome:'created'|'reused';state:string;resume_required:boolean;hypothesis_id?:number;hypothesis_revision?:number;next_action?:string;overlap_warnings?:string[]}
 const ids = (v: unknown): number[] => Array.isArray(v) ? [...new Set(v.map(Number).filter(n => Number.isSafeInteger(n) && n>0))] : [];
 export const nodeDTO = (n: GraphNode) => ({ id:String(n.id), type:n.kind, payload:JSON.stringify(n.payload), priority:n.priority,attempts:n.attempts??0,
   state:n.state,assessment_state:n.assessment_state??'active', origin:n.origin ?? '', ts:new Date(n.created_at).toISOString().replace(/\.\d{3}Z$/, 'Z'),
-  ...(n.delete_reason ? {delete_reason:n.delete_reason}:{}), ...(n.inherited ? {source_task_id:String(n.source_task_id), inherited:true}:{}) });
+  ...(n.blocked_reason ? {blocked_reason:n.blocked_reason}:{}), ...(n.delete_reason ? {delete_reason:n.delete_reason}:{}), ...(n.inherited ? {source_task_id:String(n.source_task_id), inherited:true}:{}) });
 export const goalDTO = (n: GraphNode) => ({id:String(n.id), text:String(n.payload.text ?? ''), state:n.state,
   ...(n.payload.resolution?{resolution:n.payload.resolution}:{}),...(n.payload.objective_type?{objective_type:n.payload.objective_type}:{}),
   ...(n.payload.vulnclass ? {vulnclass:n.payload.vulnclass}:{}), ...(n.origin ? {origin:n.origin}:{}), ts:nodeDTO(n).ts});

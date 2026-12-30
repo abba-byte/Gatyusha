@@ -471,6 +471,7 @@ export interface TaskNode {
   source_task_id?: string;
   inherited?: boolean;
   delete_reason?: string; // 意图假删除(state='deleted')时的删除原因
+  blocked_reason?: string; // 意图阻塞原因：worker_partial / worker_conditions_missing / ...
   finding_path?: boolean;
   assessment_state?: string; // active | requires_review | superseded
 }

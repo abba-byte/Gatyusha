@@ -1011,14 +1011,23 @@ function ExplorationGraphInner({
     () => relatedGraphNodes(viewNodes, viewEdges, focusedID, nodesById.get(focusedID)?.type === "finding" ? "upstream" : "both"),
     [viewNodes, viewEdges, focusedID, nodesById, getUILocale()],
   );
+  const activeIntent = React.useCallback(
+    (n: TaskNode) => !n.inherited && n.type === "intent" && (!n.assessment_state || n.assessment_state === "active"),
+    [],
+  );
   const runningNodes = React.useMemo(
-    () => nodes.filter((n) => !n.inherited && n.type === "intent" && n.state === "running"),
-    [nodes, getUILocale()],
+    () => nodes.filter((n) => activeIntent(n) && n.state === "running"),
+    [nodes, activeIntent, getUILocale()],
   );
-  const blockedCount = React.useMemo(
-    () => nodes.filter((n) => !n.inherited && n.type === "intent" && n.state === "blocked").length,
-    [nodes, getUILocale()],
+  const activeBlocked = React.useMemo(
+    () => nodes.filter((n) => activeIntent(n) && n.state === "blocked"),
+    [nodes, activeIntent, getUILocale()],
   );
+  const waitingConditions = React.useMemo(
+    () => activeBlocked.filter((n) => n.blocked_reason === "worker_conditions_missing").length,
+    [activeBlocked],
+  );
+  const partialCount = activeBlocked.length - waitingConditions;
 
   React.useEffect(() => {
     setSelected((cur) => (cur ? (nodesById.get(cur.id) ?? cur) : cur));
@@ -1200,7 +1209,8 @@ function ExplorationGraphInner({
         <span className="path-runtime-state" data-live={runningNodes.length > 0}>
           <Activity className="size-3.5" />
           {runningNodes.length ? runningNodes.length + tr(" 个步骤执行中") : tr("当前无执行中的步骤")}
-          {blockedCount > 0 && " · " + blockedCount + tr(" 项等待条件")}
+          {waitingConditions > 0 && " · " + waitingConditions + tr(" 项等待条件")}
+          {partialCount > 0 && " · " + partialCount + tr(" 项待续作")}
         </span>
         {viewEdges.some((edge) => edge.finding_path) && <span className="path-finding-legend">{tr("发现路径")}</span>}
         {focusedNode && related.size > 0 && (

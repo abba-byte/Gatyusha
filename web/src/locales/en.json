@@ -2842,6 +2842,7 @@
     " 个步骤执行中": " steps in progress",
     "当前无执行中的步骤": "There are no steps currently executing",
     " 项等待条件": " wait conditions",
+    " 项待续作": " awaiting continuation",
     "发现路径": "Discovery path",
     "清除路径聚焦": "Clear path focus",
     "发现来路": "Discover the origin",
