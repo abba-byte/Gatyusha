@@ -1,6 +1,6 @@
 import type {Pool} from 'pg';
 
-export type PlannerOutcome='progress'|'waiting'|'idle'|'length'|'error'|undefined;
+export type PlannerOutcome='progress'|'waiting'|'idle'|'length'|'error'|'invalid_action'|undefined;
 export type PlannerStrategy='normal'|'compact'|'single_gap'|'alternate'|'evidence';
 export interface PlannerPlan {strategy:PlannerStrategy;failures:number;history:{strategy:string;outcome:string;at:string}[]}
 export type PlannerPhaseReporter=(state:string,detail?:Record<string,unknown>)=>Promise<void>;
@@ -11,6 +11,8 @@ export function plannerStrategy(failures:number):PlannerStrategy {
 export function plannerRetryDelay(failures:number):number{return Math.min(300000,30000*2**Math.min(4,Math.max(0,failures-1)));}
 /** Waiting rounds (no actions while work is already running) back off more conservatively. */
 export function plannerWaitDelay(idleRounds:number):number{return Math.min(600000,60000*2**Math.min(4,Math.max(0,idleRounds)));}
+/** Invalid action params are a retryable planning error, not an idle task: short bounded retry, then normal error backoff. */
+export function plannerInvalidActionDelay(streak:number,failures:number):number{return streak<=3?15000*2**Math.max(0,streak-1):plannerRetryDelay(failures);}
 export const plannerMessages:Record<PlannerStrategy,string>={normal:'正在规划下一轮检查，已有检查继续执行',compact:'正在精简上下文继续规划，已有检查继续执行',single_gap:'正在围绕一个未验证缺口规划下一步',alternate:'正在结合已有失败证据寻找替代检查方向',evidence:'正在检查证据缺口和执行条件，准备下一步验证'};
 
 export const plannerModelRevisionSQL=`md5(COALESCE((SELECT jsonb_agg(jsonb_build_array(id,updated_at) ORDER BY id)::text FROM llm_profiles),'[]') ||
@@ -87,7 +89,7 @@ export async function runPlannerRound(pool:Pool,taskId:number,attempt:(plan:Plan
  const modelChanged=state.model_revision!==revisions.model,workChanged=state.work_revision!==revisions.work;
  if(!modelChanged&&!workChanged&&clock()<new Date(state.next_attempt_at).getTime())return;
  let failures=modelChanged?0:Number(state.failures),idleRounds=Number(state.idle_rounds??0),history:PlannerPlan['history']=state.history??[];
- const gate=await plannerGate(pool,taskId,{force:forced||modelChanged||['error','length','idle'].includes(String(state.last_outcome))});
+ const gate=await plannerGate(pool,taskId,{force:forced||modelChanged||['error','length','idle','invalid_action'].includes(String(state.last_outcome))});
  if(!gate.needed){
   // Deterministic wait: active work exists and no actionable event arrived since the last decision.
   const delay=plannerWaitDelay(idleRounds),next=new Date(clock()+delay),nextIdle=Math.min(20,idleRounds+1);
@@ -119,11 +121,14 @@ export async function runPlannerRound(pool:Pool,taskId:number,attempt:(plan:Plan
   if(!await admitted()||!outcome)return;
   if(outcome==='progress'){await pool.query('DELETE FROM task_planner_recovery WHERE task_id=$1',[taskId]);return;}
   history=[...history,{strategy,outcome,at:new Date(clock()).toISOString()}].slice(-8);
+  const invalidStreak=outcome==='invalid_action'?(()=>{let count=0;for(let i=history.length-1;i>=0&&history[i]!.outcome==='invalid_action';i--)count++;return count;})():0;
   if(outcome==='waiting'||outcome==='idle')idleRounds=Math.min(20,idleRounds+1);
   if(outcome!=='waiting')failures=Math.min(1000000,failures+1);
-  const delay=outcome==='waiting'?plannerWaitDelay(Math.max(0,idleRounds-1)):
+  const delay=outcome==='invalid_action'?plannerInvalidActionDelay(invalidStreak,failures):
+   outcome==='waiting'?plannerWaitDelay(Math.max(0,idleRounds-1)):
    outcome==='idle'?Math.min(600000,Math.max(plannerRetryDelay(failures),plannerWaitDelay(Math.max(0,idleRounds-1)))):plannerRetryDelay(failures);
-  const message=outcome==='waiting'?'已有检查正在执行，等待结果并定期复盘独立方向':
+  const message=outcome==='invalid_action'?`本轮动作参数校验未通过，约 ${delay/1000} 秒后重新规划（不计入空转退避）`:
+   outcome==='waiting'?'已有检查正在执行，等待结果并定期复盘独立方向':
    `${outcome==='length'?'规划输出被截断':outcome==='error'?'本轮规划调用未完成':'本轮尚未产生新的有效动作'}，约 ${delay/1000} 秒后切换规划策略继续；新证据可提前唤醒`;
   await pool.query(`UPDATE task_planner_recovery SET failures=$2,idle_rounds=$3,history=$4,last_outcome=$5,message=$6,next_attempt_at=$7,updated_at=now(),
    heartbeat_at=now(),step_state=NULL,step_detail='{}'::jsonb WHERE task_id=$1`,

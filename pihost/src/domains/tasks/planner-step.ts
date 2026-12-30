@@ -2,6 +2,8 @@ import type {Pool} from 'pg';
 import {pendingHypotheses} from './hypotheses.ts';
 import {runTool,type GateOptions,type ToolContext} from '../tools/gate.ts';
 import type {PlannerPlan,PlannerStrategy} from './planner-recovery.ts';
+import {preflightPlannerDecision,typedPlannerRef,PlannerStepValidationError} from './planner-refs.ts';
+export {PlannerStepValidationError} from './planner-refs.ts';
 
 type Row=Record<string,any>;
 
@@ -96,8 +98,8 @@ export async function buildPlannerStepState(pool:Pool,taskId:number,input:Planne
     pool.query(`SELECT id,state,assessment_state,payload->>'summary' AS summary,
       payload->>'severity' AS severity,payload->>'vulnclass' AS vulnclass,updated_at::text AS updated_at
       FROM exploration_nodes WHERE task_id=$1 AND kind='finding' ORDER BY id DESC LIMIT 15`,[taskId]),
-    pool.query(`SELECT ts::text AS at,payload->>'summary' AS summary,payload->>'memory' AS memory
-      FROM business_events WHERE business_kind='task' AND business_id=$1 AND event_type='planner_step'
+    pool.query(`SELECT ts::text AS at,COALESCE(payload->>'summary',payload->>'error','') AS summary,COALESCE(payload->>'memory','') AS memory
+      FROM business_events WHERE business_kind='task' AND business_id=$1 AND event_type IN('planner_step','planner_action_invalid')
       ORDER BY seq DESC LIMIT 5`,[String(taskId)]),
   ]);
   let pending:Row[]=[];
@@ -117,30 +119,30 @@ export async function buildPlannerStepState(pool:Pool,taskId:number,input:Planne
       original_request:boundPlannerValue(task.original_request??null,2200,450,8),
       execution_mode:task.execution_mode??null,
     },
-    goals:(overview.goals??[]).map((g:Row)=>({id:g.id,state:g.state,text:plannerClip(g.text,500),objective_type:g.objective_type,
+    goals:(overview.goals??[]).map((g:Row)=>({id:typedPlannerRef('goal',g.id),state:g.state,text:plannerClip(g.text,500),objective_type:g.objective_type,
       ...(g.resolution?{resolution:boundPlannerValue(g.resolution,600,200,6)}:{})})),
     target_aliases:overview.target_aliases??undefined,
     delivery:boundPlannerValue(overview.delivery,1200,250,8),
     constraints:boundPlannerValue(input.constraints,2200,350,10),
-    active_intents:activeIntents.rows.map(r=>({id:Number(r.id),state:r.state,priority:r.priority,attempts:r.attempts,
+    active_intents:activeIntents.rows.map(r=>({id:typedPlannerRef('intent',r.id),state:r.state,priority:r.priority,attempts:r.attempts,
       summary:plannerClip(r.summary,650),test_key:r.test_key||undefined,blocked_reason:r.blocked_reason||undefined,
       worker_outcome:r.worker_outcome||undefined})),
-    recent_intents:recentIntents.rows.map(r=>({id:Number(r.id),state:r.state,attempts:r.attempts,
+    recent_intents:recentIntents.rows.map(r=>({id:typedPlannerRef('intent',r.id),state:r.state,attempts:r.attempts,
       summary:plannerClip(r.summary,350),test_key:r.test_key||undefined,blocked_reason:r.blocked_reason||undefined,
       worker_outcome:r.worker_outcome||undefined,updated_at:r.updated_at})),
-    pending_follow_ups:ordinaryFollowUps.map(r=>({fact_id:Number(r.id),state:r.follow_up_state,
+    pending_follow_ups:ordinaryFollowUps.map(r=>({fact_id:typedPlannerRef('fact',r.id),state:r.follow_up_state,
       fact_summary:plannerClip(r.summary,260),question:plannerClip(r.question,220),next_step:plannerClip(r.next_step,220)})),
-    hypothesis_follow_ups:hypothesisFollowUps.map(r=>({fact_id:Number(r.id),state:r.follow_up_state,
-      hypothesis_id:Number(r.hypothesis_id),hypothesis_state:r.hypothesis_state,
+    hypothesis_follow_ups:hypothesisFollowUps.map(r=>({fact_id:typedPlannerRef('fact',r.id),state:r.follow_up_state,
+      hypothesis_id:typedPlannerRef('hypothesis',r.hypothesis_id),hypothesis_state:r.hypothesis_state,
       fact_summary:plannerClip(r.summary,220),note:'必须由 Worker 对相应假设 submit_hypothesis_result，不能用 resolve_follow_up'})),
-    pending_hypotheses:pendingSlice.map((h:Row)=>({id:Number(h.id),revision:Number(h.revision),state:h.state,
+    pending_hypotheses:pendingSlice.map((h:Row)=>({id:typedPlannerRef('hypothesis',h.id),revision:Number(h.revision),state:h.state,
       canonical_state:h.canonical_state,assignment_state:h.assignment_state,
-      assigned_intent_id:h.assigned_intent_id??null,intent_state:h.intent_state??null,
+      assigned_intent_id:h.assigned_intent_id?typedPlannerRef('intent',h.assigned_intent_id):null,intent_state:h.intent_state??null,
       statement:plannerClip(h.statement,320),surface:plannerClip(h.surface,180)})),
     pending_hypotheses_omitted:Math.max(0,pending.length-pendingSlice.length),
-    recent_facts:facts.rows.map(r=>({id:Number(r.id),summary:plannerClip(r.summary,260),confidence:r.confidence||undefined,
+    recent_facts:facts.rows.map(r=>({id:typedPlannerRef('fact',r.id),summary:plannerClip(r.summary,260),confidence:r.confidence||undefined,
       follow_up:r.follow_up?{state:r.follow_up.state,question:plannerClip(r.follow_up.question,160)}:undefined})),
-    findings:findings.rows.map(r=>({id:Number(r.id),state:r.state,assessment_state:r.assessment_state,
+    findings:findings.rows.map(r=>({id:typedPlannerRef('finding',r.id),state:r.state,assessment_state:r.assessment_state,
       summary:plannerClip(r.summary,300),severity:r.severity||undefined,vulnclass:r.vulnclass||undefined})),
     coverage:boundPlannerValue(overview.coverage,900,200,8),
     hints:(overview.hints??[]).map((h:Row)=>({id:h.id,state:h.state,text:plannerClip(h.text,350)})),
@@ -166,7 +168,7 @@ export const PLANNER_STEP_SYSTEM_PROMPT=`你是 Gatyusha 的“有界单步决�
 1. 你不是对话助手，本会话没有可用工具；不要描述“我将调用工具”，只输出一个 JSON 对象。
 2. 输出不得包含 Markdown 代码块、解释文字或额外字段。格式：
 {"summary":"本轮决策摘要","memory":"给下一轮的精简记忆，最多800字","actions":[{"tool":"动作名","params":{...}}]}
-3. 每轮最多 8 个动作，最多提交 2 个新意图。动作会由宿主按顺序校验并执行，执行失败会记录在事件里；不要重复提交已经存在或运行中的同型意图。
+3. 每轮最多 8 个动作，最多提交 2 个新意图。快照中的节点引用统一为 typed ref：goal:<id> / intent:<id> / fact:<id> / finding:<id> / hypothesis:<id>。动作参数中原样填写 typed ref，宿主会归一化并校验类型；证据字段（new_evidence_ids、evidence_ids、evidence_id、basis_* 等）只能使用 fact:/finding:，绝不能填 intent:/goal:/hypothesis:。动作会由宿主按顺序校验并执行，执行失败会记录在事件里；不要重复提交已经存在或运行中的同型意图。
 4. 先阅读 goals / active_intents / recent_intents / pending_follow_ups / pending_hypotheses / recent_facts / findings / completion_review：
    - 仅对 pending_follow_ups 中确有证据的普通 follow-up 用 resolve_follow_up；hypothesis_follow_ups 关联待验证假设，必须由 Worker 通过 submit_hypothesis_result 验收，绝不使用 resolve_follow_up；需要推进时用 resume_intent/add_intent，已有阴性/受阻证据且不再派发时忽略该 follow-up。
    - 有可执行新方向：用 add_intent，填写清晰的 summary、test_key，以及可选的 validation_hypothesis / validation_contract / stop_condition / new_evidence_ids / recheck。
@@ -175,7 +177,7 @@ export const PLANNER_STEP_SYSTEM_PROMPT=`你是 Gatyusha 的“有界单步决�
    - 只有 completion_review.required=true 时，才可用 confirm_completion_review，并且必须使用快照中的 token 与完整逐项 dispositions；能推进时优先派发或续作。
    - 持续挖掘任务确无可执行方向时才用 finish_discovery；普通任务由目标与宿主收口，不要用 goal_met 结束本轮。
 5. 允许的动作与参数（params 必须符合对应工具契约）：
-   - add_intent: {"summary":"...","test_key":"稳定去重键","validation_hypothesis":{"statement":"...","context_key":"...","validation_plan":"...","acceptance_criteria":"...","rejection_criteria":"..."},"validation_contract":{"surface":"...","action":"...","invariant":"...","identity_context":"..."},"stop_condition":"...","new_evidence_ids":[1],"recheck":{"kind":"validation_gap|method_change|context_change","reason":"...","next_step":"..."}}；批量用 {"intents":[{...}]}。
+   - add_intent: {"summary":"...","test_key":"稳定去重键","validation_hypothesis":{"statement":"...","context_key":"...","validation_plan":"...","acceptance_criteria":"...","rejection_criteria":"..."},"validation_contract":{"surface":"...","action":"...","invariant":"...","identity_context":"..."},"stop_condition":"...","new_evidence_ids":["fact:2445","finding:53"],"recheck":{"kind":"validation_gap|method_change|context_change","reason":"...","next_step":"..."}}；批量用 {"intents":[{...}]}。
    - resume_intent: {"intent_id":123,"reason":"...","next_step":"...","evidence_ids":[],"follow_up_ids":[]}
    - stop_queued_intent: {"intent_id":123,"reason":"..."}
    - resolve_follow_up: {"fact_id":123,"reason":"...","evidence_ids":[1,2]}
@@ -247,7 +249,8 @@ export function parsePlannerDecision(text:string):PlannerStepDecision{
   return {summary:plannerClip(raw.summary??'',800),memory:plannerClip(raw.memory??'',800),actions};
 }
 
-export async function executePlannerStep(pool:Pool,taskId:number,decision:PlannerStepDecision,ctx:ToolContext,gate:GateOptions={}):Promise<PlannerStepActionResults>{
+export async function executePlannerStep(pool:Pool,taskId:number,rawDecision:PlannerStepDecision,ctx:ToolContext,gate:GateOptions={}):Promise<PlannerStepActionResults>{
+  const decision=await preflightPlannerDecision(pool,taskId,rawDecision);
   const results:Row[]=[];let executed=0,failed=0;
   for(const action of decision.actions){
     if(ctx.signal?.aborted){results.push({tool:action.tool,status:'blocked',error:'本轮执行已取消'});failed++;continue;}

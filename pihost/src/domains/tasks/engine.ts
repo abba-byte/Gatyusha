@@ -31,7 +31,7 @@ import {TrafficFlow,TRAFFIC_GUIDANCE} from '../traffic/flow.ts';
 import {CHECK_TOOLS,registerCheckTools} from '../traffic/check-tools.ts';
 import {taskProgress} from './progress.ts';
 import {runPlannerRound,plannerRevisions,plannerMessages,plannerModelRevisionSQL,type PlannerOutcome,type PlannerPlan,type PlannerPhaseReporter} from './planner-recovery.ts';
-import {buildPlannerStepState,executePlannerStep,parsePlannerDecision,plannerStepPrompt,PLANNER_STEP_SYSTEM_PROMPT} from './planner-step.ts';
+import {buildPlannerStepState,executePlannerStep,parsePlannerDecision,plannerStepPrompt,PLANNER_STEP_SYSTEM_PROMPT,PlannerStepValidationError} from './planner-step.ts';
 import {withPlannerRecovery} from '../llm/profile-wire.ts';
 import {registerFindingReadTools} from '../findings/tools.ts';
 import {checkpointTaskReport,withTaskReport,reportLeadSeconds} from './report.ts';
@@ -1246,11 +1246,21 @@ export class TaskEngine {
       }
       if(task.execution_mode!=='continuous'&&!(await this.pool.query("SELECT 1 FROM exploration_nodes WHERE task_id=$1 AND kind='goal' AND state<>'met' AND NOT payload ? 'resolution' LIMIT 1",[run.taskId])).rowCount)run.pending=true;
       if(task.execution_mode==='continuous'&&await finishDiscoveryIfReady(this.pool,run.taskId))this.abort(run.taskId);
-      outcome=(afterAction.work!==beforeAction.work||afterAction.progress!==beforeAction.progress)?'progress':activeIntents.length?'waiting':'idle';
+      const changed=afterAction.work!==beforeAction.work||afterAction.progress!==beforeAction.progress;
+      outcome=changed?'progress':(execution.failed>0&&execution.executed===0)?'invalid_action':activeIntents.length?'waiting':'idle';
     } catch (err) {
-      outcome=h?.modelStopReason==='length'?'length':'error';
-      if(task.execution_mode==='continuous')await this.pool.query('UPDATE tasks SET discovery_finish_request=NULL WHERE id=$1',[run.taskId]);
-      if (await this.admitted(run, generation)) {await this.emit(run.taskId, 'planner_error', {error: String(err)});await this.efficiency.recordFailure(run.taskId);}
+      if (err instanceof PlannerStepValidationError) {
+        outcome='invalid_action';
+        if(task.execution_mode==='continuous')await this.pool.query('UPDATE tasks SET discovery_finish_request=NULL WHERE id=$1',[run.taskId]);
+        if (await this.admitted(run, generation)) {
+          await this.emit(run.taskId,'planner_action_invalid',{error:String(err),tool:err.tool,action_index:err.actionIndex,field:err.field});
+          await this.efficiency.recordFailure(run.taskId);
+        }
+      } else {
+        outcome=h?.modelStopReason==='length'?'length':'error';
+        if(task.execution_mode==='continuous')await this.pool.query('UPDATE tasks SET discovery_finish_request=NULL WHERE id=$1',[run.taskId]);
+        if (await this.admitted(run, generation)) {await this.emit(run.taskId, 'planner_error', {error: String(err)});await this.efficiency.recordFailure(run.taskId);}
+      }
     } finally {
       if(timeoutHandle)clearTimeout(timeoutHandle);
       if(onParentAbort&&run.execution.signal)run.execution.signal.removeEventListener('abort',onParentAbort);

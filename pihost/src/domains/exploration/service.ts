@@ -245,7 +245,7 @@ export class ExplorationService {
       for(const field of ['test_key','hypothesis','stop_condition'])if(canonical(p[field]))payload[field]=String(p[field]);
       if(p.validation_hypothesis)payload.validation_hypothesis=p.validation_hypothesis;
       if(evidence.length){
-        for(const id of evidence){const ev=await this.scopedNode(c,taskId,id);if(!ev||!['fact','finding'].includes(ev.kind))throw new Error('new_evidence_ids 必须是本任务的事实/发现');}
+        for(const id of evidence){const ev=await this.scopedNode(c,taskId,id);if(!ev||!['fact','finding'].includes(ev.kind))throw new Error(`new_evidence_ids 必须是本任务的事实/发现：${id} ${ev?`实际为 ${ev.kind}`:'不存在或不属于本任务'}`);}
         payload.new_evidence_ids=evidence;
       }
       await c.query('SAVEPOINT capture_intent_hypothesis');

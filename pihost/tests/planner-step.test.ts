@@ -1,7 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {parsePlannerDecision,boundPlannerValue,plannerClip} from '../src/domains/tasks/planner-step.ts';
-import {plannerWaitDelay,plannerRetryDelay} from '../src/domains/tasks/planner-recovery.ts';
+import {parsePlannerDecision,boundPlannerValue,plannerClip,PlannerStepValidationError} from '../src/domains/tasks/planner-step.ts';
+import {preflightPlannerDecision,parsePlannerRef,typedPlannerRef} from '../src/domains/tasks/planner-refs.ts';
+import {plannerWaitDelay,plannerRetryDelay,plannerInvalidActionDelay} from '../src/domains/tasks/planner-recovery.ts';
 
 test('single-step planner parses fenced JSON decision and keeps bounded actions',()=>{
   const decision=parsePlannerDecision('```json\n{"summary":"resolve gap","memory":"next inspect /admin","actions":[{"tool":"resolve_follow_up","params":{"fact_id":12,"reason":"verified by 34","evidence_ids":[34]}},{"tool":"add_intent","params":{"intents":[{"summary":"probe A","test_key":"probe-a"},{"summary":"probe B","test_key":"probe-b"}]}}]}\n```');
@@ -29,4 +30,21 @@ test('bounded snapshots clip wide strings and lists deterministically',()=>{
 test('planner waiting backoff grows exponentially and is capped at ten minutes',()=>{
   assert.deepEqual([0,1,2,3,10].map(plannerWaitDelay),[60000,120000,240000,480000,600000]);
   assert.equal(plannerRetryDelay(999),300000);
+});
+
+
+test('planner typed refs normalize evidence ids and reject cross-kind references', async()=>{
+  assert.equal(typedPlannerRef('fact',2445),'fact:2445');
+  assert.deepEqual(parsePlannerRef('fact:2445',['fact','finding'],'new_evidence_ids[0]'),{id:2445,declared:'fact'});
+  assert.throws(()=>parsePlannerRef('intent:2451',['fact','finding'],'new_evidence_ids[0]'),/2451.*intent.*fact\/finding/);
+  const kinds=new Map<number,string>([[2445,'fact'],[53,'finding'],[2451,'intent']]);
+  const fakePool={query:async(sql:string,params:any[])=>({rows:sql.includes('task_hypotheses')?[]:[...kinds].filter(([id])=>params[1].includes(id)).map(([id,kind])=>({id,kind}))})} as any;
+  const normalized=await preflightPlannerDecision(fakePool,26,{summary:'s',memory:'m',actions:[{tool:'add_intent',params:{summary:'x',new_evidence_ids:['fact:2445','finding:53']}}]});
+  assert.deepEqual(normalized.actions[0]!.params.new_evidence_ids,[2445,53]);
+  await assert.rejects(()=>preflightPlannerDecision(fakePool,26,{summary:'s',memory:'m',actions:[{tool:'add_intent',params:{summary:'x',new_evidence_ids:[2445,2451]}}]}),(error:any)=>error instanceof PlannerStepValidationError&&/2451 实际是 intent/.test(error.message));
+});
+
+test('invalid action retries short and then falls back to normal error backoff',()=>{
+  assert.deepEqual([1,2,3].map(streak=>plannerInvalidActionDelay(streak,1)),[15000,30000,60000]);
+  assert.equal(plannerInvalidActionDelay(4,3),plannerRetryDelay(3));
 });
