@@ -37,6 +37,16 @@ test('endpoint gate aborts queued waiters cleanly',async()=>{
   for(const release of releases)release();
 });
 
+test('queued endpoint acquisitions fail fast with a structured concurrency timeout',async()=>{
+  const pool={} as any,p=profile();p.retry={endpoint_queue_timeout_ms:30};
+  const releases=await Promise.all([0,1,2,3].map(()=>acquireEndpointSlot(pool,p)));
+  const started=Date.now();
+  await assert.rejects(acquireEndpointSlot(pool,p),/gateway_concurrency_limit: endpoint queue timeout/);
+  assert.ok(Date.now()-started<500);
+  assert.equal(endpointConcurrencySnapshot(pool,p).waiting,0);
+  for(const release of releases)release();
+});
+
 test('capacity errors reduce concurrency and set cooldown; successes restore gradually',async()=>{
   const pool={} as any,p=profile();
   assert.equal(observeEndpointMessage(pool,p,'gateway_concurrency_limit: Concurrency limit exceeded for user, please retry later'),true);

@@ -54,7 +54,7 @@ import type { Pool } from "pg";
 import type { PihostConfig } from "../../config.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createHostedSession, getPiRuntime, type HostedSession } from "../../pi/session-host.ts";
-import { claimNextIntent, retryIntent,releaseModelingIntent,recoverModelingIntents } from "./host.ts";
+import { claimNextIntent, retryIntent,releaseModelingIntent,recoverModelingIntents, reapStaleIntents } from "./host.ts";
 import { claimableIntentDemand, desiredWorkers, effectiveSwarmScouts, SHRINK_HOLD_MS } from "./worker-scale.ts";
 import {isTransientModelError} from '../llm/error-classification.ts';
 import {runTool,type ToolContext,type GateOptions} from "../tools/gate.ts";
@@ -827,7 +827,7 @@ export class TaskEngine {
         await taskProgress(controlPool(this.pool),run.taskId,waiting?'database_wait':'database_recovered',waiting?'数据库暂时不可用，任务保留，正在等待恢复':'数据库已恢复，正在重新核对任务状态').catch(()=>{});
         await this.emit(run.taskId,waiting?'task_database_wait':'task_database_recovered',{loop:label,message:waiting?'数据库暂时不可用，保留任务并等待恢复':'数据库已恢复，重新核对任务状态'}).catch(()=>{});
       });
-      const loops = [...specialistRoles.map(role=>this.strategicLoop(run,task,role)),this.valueLoop(run),recovering(()=>this.efficiencyLoop(run),'efficiency'),recovering(()=>this.swarmLoop(run),'swarm'),recovering(()=>this.completionLoop(run),'completion'),recovering(()=>this.plannerLoop(run, task),'planner'), recovering(()=>this.scoutLoop(run, workers, recovering),'scouts')];
+      const loops = [...specialistRoles.map(role=>this.strategicLoop(run,task,role)),this.valueLoop(run),recovering(()=>this.intentLeaseLoop(run),'intent-lease'),recovering(()=>this.efficiencyLoop(run),'efficiency'),recovering(()=>this.swarmLoop(run),'swarm'),recovering(()=>this.completionLoop(run),'completion'),recovering(()=>this.plannerLoop(run, task),'planner'), recovering(()=>this.scoutLoop(run, workers, recovering),'scouts')];
       // First loop failure cancels siblings; always drain them before releasing the slot.
       try { await Promise.all(loops); }
       catch (err) { console.error('[task-loop]',run.taskId,String(err));this.abort(run.taskId); await Promise.allSettled(loops); throw err; }
@@ -942,6 +942,17 @@ export class TaskEngine {
         await this.wait(run,2000);
       }
     }finally{await pool.stopAll();}
+  }
+  private async intentLeaseLoop(run:RunContext):Promise<void>{
+    while(!run.abort.signal.aborted&&!this.settling.has(run.taskId)){
+      if(!run.paused){
+        try{
+          const result=await reapStaleIntents(this.pool,run.taskId,[...this.work.keys()]);
+          if(result.requeued)await this.emit(run.taskId,'intent_lease_reclaimed',{count:result.requeued,active_in_process:this.work.size});
+        }catch(error){console.warn('[intent-lease] deferred',String(error));}
+      }
+      await this.wait(run,15000);
+    }
   }
   private async valueLoop(run:RunContext):Promise<void>{
     while(!run.abort.signal.aborted&&!this.settling.has(run.taskId)){
@@ -1375,6 +1386,7 @@ export class TaskEngine {
     const work={taskId:run.taskId,abort:new AbortController(),session:undefined as HostedSession|undefined,steering:[] as string[],skipTools:0,finishing:false,knowledge:new KnowledgeInbox(),fingerprintRevision:-1,pocRevision:-1,modelingRevision:'',recentFailures:new Map<string,{count:number;error:string}>()};this.work.set(intentId,work);
     const signal = AbortSignal.any([run.execution.signal,work.abort.signal]);
     const control=<T>(operation:()=>Promise<T>)=>recoverControl(operation,signal);
+    const heartbeat=setInterval(()=>{void control(()=>this.pool.query("UPDATE exploration_nodes SET heartbeat_at=now() WHERE id=$1 AND state='running'",[intentId])).catch(()=>{});},15000);
     const cancel=()=>{void h?.session.abort().catch(console.error);};signal.addEventListener('abort',cancel,{once:true});
     try {
       if (!(await this.admitted(run, generation))) return;
@@ -1444,6 +1456,7 @@ export class TaskEngine {
         catch (error) { console.error("[worker] session cleanup failed", error); }
         finally { run.sessions.delete(h); this.releaseIdleSlot(run); }
       }
+      clearInterval(heartbeat);
       this.browsers?.releaseWorker(run.taskId,'task-'+run.taskId+'-intent-'+intentId);
       signal.removeEventListener('abort',cancel);if(this.work.get(intentId)===work)this.work.delete(intentId);
       // Final claim cleanup must run after cancellation; an aborted control retry

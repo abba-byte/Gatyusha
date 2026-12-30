@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Pool } from "pg";
-import { addIntent, claimNextIntent, createTask, recoverOnBoot, retryIntent } from "../src/domains/tasks/host.ts";
+import { addIntent, claimNextIntent, createTask, recoverOnBoot, retryIntent, reapStaleIntents } from "../src/domains/tasks/host.ts";
 import { runMigrations } from "../src/db/migrate.ts";
 import { loadConfig } from "../src/config.ts";
 
@@ -115,6 +115,23 @@ test("top-level seed intent is never auto-exhausted", async () => {
   assert.ok(Number(row.attempts) < 3);
   assert.equal(Number(row.transient_failures), 1);
   assert.ok(row.not_before);
+});
+
+test("stale running intent leases are reclaimed unless active in this process", async () => {
+  const stale = Number((await pool.query(
+    "INSERT INTO exploration_nodes(task_id,exploration_id,kind,state,origin,priority,title,payload,attempts,claimed_by,claimed_at,heartbeat_at) SELECT $1,exploration_id,'intent','running','planner',1,'stale-lease','{}',2,'wDead',now()-interval '10 minutes',now()-interval '10 minutes' FROM tasks WHERE id=$1 RETURNING id",
+    [taskId],
+  )).rows[0].id);
+  const active = Number((await pool.query(
+    "INSERT INTO exploration_nodes(task_id,exploration_id,kind,state,origin,priority,title,payload,attempts,claimed_by,claimed_at,heartbeat_at) SELECT $1,exploration_id,'intent','running','planner',1,'active-lease','{}',2,'wLive',now()-interval '10 minutes',now()-interval '10 minutes' FROM tasks WHERE id=$1 RETURNING id",
+    [taskId],
+  )).rows[0].id);
+  const result = await reapStaleIntents(pool, taskId, [active], 60_000);
+  assert.equal(result.requeued, 1);
+  const staleRow=(await pool.query("SELECT state,attempts FROM exploration_nodes WHERE id=$1",[stale])).rows[0];
+  assert.equal(staleRow.state,'open');
+  assert.equal(Number(staleRow.attempts),1,'reclaimed lease must not consume a logical attempt');
+  assert.equal((await pool.query("SELECT state FROM exploration_nodes WHERE id=$1",[active])).rows[0].state,'running','active in-process work is never reclaimed');
 });
 
 test("teardown", async () => {

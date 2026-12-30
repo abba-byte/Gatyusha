@@ -226,7 +226,7 @@ export function profileCall(native:StreamFn,pool:Pool,p:RuntimeProfile,model:Par
      settleBudget(actual||undefined);
      // Gateway concurrency rejection may surface as a stream error instead of HTTP 429.
      // Retry inside the same rate-limited call while nothing has been emitted yet.
-     if(result.stopReason==='error'&&observeEndpointMessage(pool,p,result.errorMessage??'')&&!emitted&&capacityRetries<3&&!options?.signal?.aborted){
+     if(result.stopReason==='error'&&observeEndpointMessage(pool,p,result.errorMessage??'')&&!emitted&&capacityRetries<1&&!options?.signal?.aborted){
       capacityRetries+=1;done();
       const retryStarted=performance.now();
       try{await waitEndpointCooldown(pool,p,options?.signal);}finally{capture.performance.addRetryWait(performance.now()-retryStarted);}

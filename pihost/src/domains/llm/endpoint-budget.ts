@@ -21,6 +21,11 @@ export function retryAfterMilliseconds(value:string|null,now=Date.now()){
  * roles together, so a per-role limit is not enough. */
 export const MAX_ENDPOINT_CONCURRENCY=128;
 export const INITIAL_ENDPOINT_CONCURRENCY=4;
+export const DEFAULT_ENDPOINT_QUEUE_TIMEOUT_MS=30_000;
+export function endpointQueueTimeoutMs(p:Pick<RuntimeProfile,'retry'>){
+ const raw=Number((p.retry as Record<string,any>|undefined)?.endpoint_queue_timeout_ms??process.env.GATYUSHA_LLM_SLOT_TIMEOUT_MS??DEFAULT_ENDPOINT_QUEUE_TIMEOUT_MS);
+ return Number.isFinite(raw)&&raw>=0?Math.floor(raw):DEFAULT_ENDPOINT_QUEUE_TIMEOUT_MS;
+}
 /** Explicit profile/env limits win; otherwise concurrency has no low static cap and
  *  follows AIMD from INITIAL up to the process-safety ceiling. */
 export function endpointConcurrencyLimit(p:Pick<RuntimeProfile,'retry'>){
@@ -51,11 +56,16 @@ export async function acquireEndpointSlot(pool:object,p:RuntimeProfile,signal?:A
   const value=state(pool,p);syncConfigured(value,p);
   signal?.throwIfAborted();
   if(value.active<value.concurrency){value.active+=1;return ()=>releaseSlot(value);}
+  const queueTimeout=endpointQueueTimeoutMs(p);
+  const timeoutSignal=queueTimeout>0?AbortSignal.timeout(queueTimeout):undefined;
+  const waitSignal=signal&&timeoutSignal?AbortSignal.any([signal,timeoutSignal]):signal??timeoutSignal;
   return new Promise<()=>void>((resolve,reject)=>{
-    const waiter={resolve:()=>resolve(()=>releaseSlot(value)),reject,signal} as Waiter;
-    if(signal){
-      waiter.onAbort=()=>{const index=value.waiters.indexOf(waiter);if(index>=0)value.waiters.splice(index,1);reject(signal.reason??new Error('aborted'));};
-      signal.addEventListener('abort',waiter.onAbort,{once:true});
+    const waiter={resolve:()=>resolve(()=>releaseSlot(value)),reject,signal:waitSignal} as Waiter;
+    if(waitSignal){
+      waiter.onAbort=()=>{const index=value.waiters.indexOf(waiter);if(index>=0)value.waiters.splice(index,1);
+        const reason=signal?.aborted?(signal.reason??new Error('aborted')):new Error(`gateway_concurrency_limit: endpoint queue timeout after ${queueTimeout}ms`);
+        reject(reason);};
+      waitSignal.addEventListener('abort',waiter.onAbort,{once:true});
     }
     value.waiters.push(waiter);
   });

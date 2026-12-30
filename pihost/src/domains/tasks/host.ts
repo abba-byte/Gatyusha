@@ -138,6 +138,20 @@ export async function retryIntent(pool: Pool, intentId: number, maxAttempts: num
   return !row?'unchanged':row.state==='open'?'requeued':'exhausted';
 }
 
+/** Reclaim running intents whose worker lease heartbeat expired and are not active in this process. */
+export async function reapStaleIntents(pool: Pool, taskId: number, activeIds: number[], staleMs = Math.max(60_000, Number(process.env.GATYUSHA_INTENT_STALE_MS) || 300_000)): Promise<{ requeued: number }> {
+  const active = activeIds.filter((id) => Number.isSafeInteger(id) && id > 0);
+  const rows = await pool.query(
+    `UPDATE exploration_nodes SET state='open',claimed_by=NULL,claimed_at=NULL,attempts=GREATEST(attempts-1,0),updated_at=now()
+     WHERE task_id=$1 AND kind='intent' AND state='running'
+       AND NOT (id = ANY($2::bigint[]))
+       AND COALESCE(heartbeat_at,claimed_at,updated_at) < now() - ($3::bigint * interval '1 millisecond')
+     RETURNING id`,
+    [taskId, active, Math.max(1000, Math.floor(staleMs))],
+  );
+  return { requeued: rows.rowCount ?? 0 };
+}
+
 /** 重启恢复：残留 running 意图回退 open（对照 restoreTaskRuntimes），租约清空 */
 export async function recoverOnBoot(pool: Pool): Promise<{ intentsReset: number; tasksResumed: number }> {
   const intents = await pool.query(
