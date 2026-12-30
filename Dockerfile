@@ -79,7 +79,7 @@ ENV GATYUSHA_SEARCH_PYTHON=/opt/gatyusha/search-venv/bin/python
 # so ddddocr/Pillow stay available across intents and container recreations.
 ARG PIP_INDEX_URL=https://pypi.org/simple
 RUN python3 -m venv /opt/gatyusha/ocr-venv \
- && /opt/gatyusha/ocr-venv/bin/pip install --no-cache-dir --index-url "$PIP_INDEX_URL" pillow ddddocr
+ && /opt/gatyusha/ocr-venv/bin/pip install --no-cache-dir --index-url "$PIP_INDEX_URL" pillow ddddocr requests
 ENV PATH="/opt/gatyusha/ocr-venv/bin:${PATH}" GATYUSHA_OCR_PYTHON=/opt/gatyusha/ocr-venv/bin/python
 RUN SITE=$(/usr/bin/python3 -c 'import sysconfig;print(sysconfig.get_paths()["purelib"])') \
  && VENV_SITE=$(/opt/gatyusha/ocr-venv/bin/python -c 'import sysconfig;print(sysconfig.get_paths()["purelib"])') \

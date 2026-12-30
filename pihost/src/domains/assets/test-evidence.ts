@@ -76,7 +76,7 @@ export async function recordAssetTestEvidence(db:Pick<PoolClient,'query'>,taskId
   const matching=receipts.filter(r=>receiptTargetsAsset(r.params,asset));
   if(!matching.length){
    const locator=asset.url||asset.domain||asset.ip||`#${asset.id}`;
-   throw new Error(`资产 ${locator}（id=${asset.id}）在 validation.tool_call_ids 引用的回执参数中没有任何定位符：回执的请求参数里必须出现该资产的 url、域名或 ip（127.0.0.1 与 172.18.0.1 等别名视为同一目标）。请改引用实际请求过该资产的那条执行回执。`);
+   throw new Error(`资产 ${locator}（id=${asset.id}）在 validation.tool_call_ids 引用的回执参数中没有任何定位符：回执的请求参数里必须出现该资产的 url、域名或 ip（127.0.0.1 与 172.18.0.1 等别名视为同一目标）。请改引用实际请求过该资产的那条执行回执；若回执是 Bash 脚本执行，请把目标 URL 直接写入命令参数（如 python script.py https://... 或 curl https://...），或改用 http_request 发起请求，仅含脚本路径的 Bash 回执无法证明请求目标。`);
   }
   for(const receipt of matching){
    const snapshot={id:String(receipt.id),tool:receipt.tool_key,business_id:receipt.business_id,finished_at:receipt.finished_at,params_sha256:createHash('sha256').update(JSON.stringify(receipt.params)).digest('hex')};

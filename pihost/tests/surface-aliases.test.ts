@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {hostAliasGroups,hostsEquivalent,matchesSurface,matchesSurfaceOrOrigin,normalizeHostname} from '../src/domains/tasks/surface.ts';
+import {hostAliasGroups,hostsEquivalent,matchesSurface,matchesSurfaceOrOrigin,normalizeHostname,surfaceTargets} from '../src/domains/tasks/surface.ts';
 
 test('surface matching treats loopback, docker host alias and configured gateway as the same target host',()=>{
   const groups=[['127.0.0.1','localhost','::1','host.docker.internal','172.18.0.1']];
@@ -21,6 +21,20 @@ test('hypothesis surface accepts same-origin supporting receipts but rejects oth
   assert.equal(matchesSurfaceOrOrigin({url:'http://172.18.0.1:8082/assets/app.js'},surface,groups),false,'other ports are rejected');
   assert.equal(matchesSurfaceOrOrigin({url:'http://evil.example:8081/assets/app.js'},surface,groups),false,'other hosts are rejected');
   assert.equal(matchesSurfaceOrOrigin({url:'https://172.18.0.1:8081/assets/app.js'},surface,groups),false,'scheme must match');
+});
+
+test('multi-URL surfaces are parsed as independent targets',()=>{
+  const surface='https://examcoo.com/passport/getuid ; https://examcoo.com/passport/getpwd ; https://examcoo.com/admin/passport/login/';
+  assert.deepEqual(surfaceTargets(surface),[
+    'https://examcoo.com/passport/getuid',
+    'https://examcoo.com/passport/getpwd',
+    'https://examcoo.com/admin/passport/login/',
+  ]);
+  assert.equal(matchesSurface({url:'https://examcoo.com/passport/getpwd'},surface),true);
+  assert.equal(matchesSurface({url:'https://examcoo.com/passport/other'},surface),false);
+  assert.equal(matchesSurfaceOrOrigin({url:'https://examcoo.com/assets/app.js'},surface),true);
+  assert.equal(matchesSurfaceOrOrigin({url:'https://evil.example/passport/getpwd'},surface),false);
+  assert.equal(matchesSurface({url:'https://examcoo.com/passport/getpwd?x=1,2'},'https://examcoo.com/passport/getpwd?x=1,2'),true,'single URL query punctuation is preserved');
 });
 
 test('default alias groups include loopback aliases and honour GATYUSHA_HOST_ALIASES',()=>{

@@ -3,6 +3,7 @@ import type {Pool,PoolClient} from 'pg';
 import {isExecutionEvidenceTool} from '../../storage/tool-receipt.ts';
 import {receiptExecutionComplete} from '../assets/test-evidence.ts';
 import {matchesSurfaceOrOrigin,terminalFailure} from './evidence-receipts.ts';
+import {surfaceTargets} from './surface.ts';
 
 type DB=Pick<Pool,'query'>;
 type Row=Record<string,any>;
@@ -60,9 +61,11 @@ async function inputFor(c:PoolClient,task:Row,input:HypothesisInput){
   basis_evidence_ids:input.basis_evidence_ids===undefined?[]:ids(input.basis_evidence_ids,'basis_evidence_ids'),
   request_quote:input.request_quote?requiredText(input.request_quote,'request_quote',4000):'',request_reference:''};
  if(data.surface){
-  let parsed:URL;try{parsed=new URL(data.surface);}catch{throw new Error('surface仅接受绝对HTTP(S) URL；非HTTP命题请省略surface并在context_key和验证计划中说明对象');}
-  if(!/^https?:\/\//i.test(data.surface)||!['http:','https:'].includes(parsed.protocol)||!parsed.hostname)
-   throw new Error('surface仅接受绝对HTTP(S) URL；非HTTP命题请省略surface并在context_key和验证计划中说明对象');
+  const targets=surfaceTargets(data.surface);
+  if(!targets.length||targets.some(target=>{
+   let parsed:URL;try{parsed=new URL(target);}catch{return true;}
+   return !/^https?:\/\//i.test(target)||/\s/.test(target)||!['http:','https:'].includes(parsed.protocol)||!parsed.hostname;
+  }))throw new Error('surface仅接受绝对HTTP(S) URL（多个地址用分号或换行分隔）；非HTTP命题请省略surface并在context_key和验证计划中说明对象');
  }
  if(!data.basis_evidence_ids.length&&!data.request_quote)throw new Error('假设必须引用实际线索或原始用户待测命题');
  if(data.basis_evidence_ids.length){
