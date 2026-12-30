@@ -232,7 +232,14 @@ export class ExplorationService {
           COALESCE((SELECT string_agg(concat_ws(' ',sub.summary,left(COALESCE(sub.detail,''),240)),' ' ORDER BY sub.id DESC)
             FROM (SELECT id,summary,detail FROM activity WHERE node_id=n.id ORDER BY id DESC LIMIT 10) sub),'') AS activity
           FROM exploration_nodes n WHERE n.task_id=$1 AND n.kind='intent' AND n.state IN('open','running','paused')`,[taskId])).rows;
-        const overlap=detectIntentOverlap({summary:String(p.summary??''),test_key:p.test_key==null?'':String(p.test_key),branch_key:p.branch_key==null?'':String(p.branch_key)},activeRows as Array<{id:number;state:string;origin?:string|null;summary:string;test_key?:string|null;branch_key?:string|null;activity?:string|null}>);
+        const taskContext=(await c.query("SELECT name,goal,COALESCE(original_request::text,'') AS original_request FROM tasks WHERE id=$1",[taskId])).rows[0];
+        const historyRows=(await c.query(`SELECT COALESCE(payload->>'summary',title,'') AS summary,
+          COALESCE((SELECT string_agg(concat_ws(' ',sub.summary,left(COALESCE(sub.detail,''),160)),' ' ORDER BY sub.id DESC)
+            FROM (SELECT id,summary,detail FROM activity WHERE node_id=n.id ORDER BY id DESC LIMIT 2) sub),'') AS activity
+          FROM exploration_nodes n WHERE n.task_id=$1 AND n.kind='intent'
+          ORDER BY updated_at DESC,id DESC LIMIT 30`,[taskId])).rows;
+        const contextText=[taskContext?.name,taskContext?.goal,taskContext?.original_request].filter(Boolean).join('\n');
+        const overlap=detectIntentOverlap({summary:String(p.summary??''),test_key:p.test_key==null?'':String(p.test_key),branch_key:p.branch_key==null?'':String(p.branch_key)},activeRows as Array<{id:number;state:string;origin?:string|null;summary:string;test_key?:string|null;branch_key?:string|null;activity?:string|null}>,{contextText,history:historyRows as Array<{summary?:string|null;activity?:string|null}>});
         if(overlap.hard)throw Error(`与${formatOverlapSubject(overlap.hard)}存在重复方向（共享关键词：${overlap.hard.shared.join('、')}）。请先查看该意图的进展或最近活动，复用其工作或等待其产出；若确属不同方向，请改为不重叠的对象、接口或验证方法后重新提交，不要在同一批接口/页面/身份上并行派发重复工作。`);
         overlapWarnings=overlap.warnings.map(hit=>`与${formatOverlapSubject(hit)}关键词重叠（${hit.shared.join('、')}），请确认不是重复方向；同一方向请复用现有意图。`);
       }
@@ -325,7 +332,11 @@ export class ExplorationService {
       const row=await c.query(`UPDATE exploration_nodes n SET state='stopped',blocked_reason='planner_deferred',last_error=$3,completed_at=now(),updated_at=now(),content_version=content_version+1
         FROM tasks t WHERE n.id=$1 AND n.task_id=$2 AND n.kind='intent' AND n.state='open' AND n.claimed_by IS NULL
         AND t.id=n.task_id AND t.status='running' AND NOT t.paused AND NOT t.queued AND t.deleted_at IS NULL RETURNING n.id`,[intentId,taskId,reason.trim()]);
-      if(!row.rowCount)throw new Error('仅能停止本任务尚未认领的排队意图；运行中工作使用kill_work');
+      if(!row.rowCount){
+        const target=(await c.query("SELECT state,claimed_by FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='intent'",[intentId,taskId])).rows[0];
+        if(!target)throw new Error(`意图 #${intentId} 不存在于本任务`);
+        throw new Error(`stop_queued_intent 仅能停止尚未认领的 open 排队意图；意图 #${intentId} 当前 state=${target.state}${target.claimed_by?`，claimed_by=${target.claimed_by}`:''}。运行中意图不能由本工具停止，请等待其正常收口，不要重复调用 stop_queued_intent（Planner 无 kill_work 动作）`);
+      }
       await c.query("INSERT INTO business_events(business_kind,business_id,event_type,payload) VALUES('task',$1,'intent_deferred',$2)",[String(taskId),JSON.stringify({intent_id:intentId,reason:reason.trim()})]);
       return {id:intentId,state:'stopped' as const};
     });this.notify(taskId);return result;

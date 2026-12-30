@@ -166,5 +166,53 @@ export async function preflightPlannerDecision<T extends PlannerDecisionLike>(po
       (use.holder as any)[use.key]=use.id;
     }
   }
+  for(let actionIndex=0;actionIndex<normalized.actions.length;actionIndex++){
+    const action=normalized.actions[actionIndex]!,params=asObject(action.params);
+    if(!params)continue;
+    if(action.tool==='add_intent'){
+      const items=Array.isArray(params.intents)&&params.intents.length?params.intents:[params];
+      for(const item of items){
+        const entry=asObject(item);if(!entry||entry.recheck===undefined)continue;
+        const recheck=asObject(entry.recheck);
+        const kind=String(recheck?.kind??''),reason=String(recheck?.reason??'').trim(),nextStep=String(recheck?.next_step??'').trim();
+        if(!recheck||!['validation_gap','method_change','context_change'].includes(kind)||reason.length<10||reason.length>2000||nextStep.length<10||nextStep.length>2000){
+          throw new PlannerStepValidationError(action.tool,actionIndex,'recheck',`add_intent.recheck 缺少有效字段：必须提供 kind=validation_gap|method_change|context_change、reason、next_step（reason/next_step 各 10-2000 字符）；当前 kind=${preview(kind)}`);
+        }
+      }
+    }
+    if(action.tool==='stop_queued_intent'){
+      const intentId=Number(params.intent_id);
+      if(!Number.isSafeInteger(intentId)||intentId<=0)throw new PlannerStepValidationError(action.tool,actionIndex,'intent_id','intent_id 必须是有效的 intent:<id>');
+      const target=(await pool.query("SELECT id,state,claimed_by FROM exploration_nodes WHERE task_id=$1 AND id=$2 AND kind='intent'",[taskId,intentId])).rows[0];
+      if(!target)throw new PlannerStepValidationError(action.tool,actionIndex,'intent_id',`intent:${intentId} 不存在或不属于当前任务`);
+      if(String(target.state)!=='open'||target.claimed_by){
+        throw new PlannerStepValidationError(action.tool,actionIndex,'intent_id',`intent:${intentId} 当前 state=${target.state}${target.claimed_by?`，claimed_by=${target.claimed_by}`:''}；stop_queued_intent 仅适用于尚未认领的 open 排队意图，running 意图不能由此工具停止，请等待正常收口，不要重复调用该动作`);
+      }
+    }
+  }
   return normalized;
+}
+
+export interface PlannerActionPreflightFailure{index:number;tool:string;field?:string;message:string}
+export interface PlannerActionPreflightResult{
+  actions:Array<{index:number;action:PlannerStepActionLike}>;
+  failures:PlannerActionPreflightFailure[];
+}
+
+/** 动作级预检：单个动作非法只隔离该动作，不再让同轮其他合法动作一起失败。 */
+export async function preflightPlannerActions(pool:Pool,taskId:number,decision:PlannerDecisionLike):Promise<PlannerActionPreflightResult>{
+  const actions:Array<{index:number;action:PlannerStepActionLike}>=[];
+  const failures:PlannerActionPreflightFailure[]=[];
+  for(let index=0;index<decision.actions.length;index++){
+    const action=decision.actions[index]!;
+    try{
+      const single=await preflightPlannerDecision(pool,taskId,{summary:decision.summary,memory:decision.memory,actions:[action]});
+      actions.push({index,action:single.actions[0]!});
+    }catch(error){
+      if(error instanceof PlannerStepValidationError){
+        failures.push({index,tool:action.tool,field:error.field,message:error.message});
+      }else throw error;
+    }
+  }
+  return {actions,failures};
 }

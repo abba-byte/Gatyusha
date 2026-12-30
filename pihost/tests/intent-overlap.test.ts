@@ -106,6 +106,22 @@ test("same test_key or two shared concrete endpoints hard-blocks", () => {
   assert.ok(twoPaths.hard);
 });
 
+test("shared task-context paths and scoring/report words do not hard-block distinct work", () => {
+  const active = [
+    { id: 1, state: "running", summary: "核对 /api/vulns/validate 的 vuln_type 与 vuln_url 参数，提交 finding 计分", test_key: "score-a" },
+    { id: 2, state: "running", summary: "核对 /api/vulns/validate 的 vuln_type 与 params，提交 finding 计分", test_key: "score-b" },
+    { id: 3, state: "running", summary: "核对 /api/vulns/validate 的 vuln_type 与 location，提交 finding 计分", test_key: "score-c" },
+    { id: 4, state: "running", summary: "核对 /api/vulns/validate 的 vuln_type 与 vuln_url，提交 finding 计分", test_key: "score-d" },
+    { id: 5, state: "running", summary: "核对 /api/vulns/validate 的 vuln_type 与 params，提交 finding 计分", test_key: "score-e" },
+  ];
+  const candidate = detectIntentOverlap(
+    { summary: "核对 /api/vulns/validate 的 vuln_type、vuln_url、params 与 location，对 finding:2636 提交一次计分" },
+    active,
+  );
+  assert.equal(candidate.hard, undefined, "task-wide scoring/report context must not hard-block a distinct target");
+  assert.ok(candidate.warnings.some((w) => w.id === 1));
+});
+
 test("strategic round default is 240 seconds and accepts up to 300", () => {
   assert.equal(strategicDefaults.round_seconds, 240);
   const config = { ...strategicDefaults };

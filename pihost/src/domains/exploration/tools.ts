@@ -58,7 +58,7 @@ export function registerGraphTools(pool:Pool,graph:ExplorationService,notify:(ta
     if(!['planner','mainagent'].includes(ctx.agentKey))throw new Error('仅任务规划者或主Agent能决定续作');
     const result=await graph.resumeIntent(task(ctx),Number(p.intent_id),{reason:String(p.reason??''),next_step:String(p.next_step??''),evidence_ids:p.evidence_ids as number[]|undefined,follow_up_ids:p.follow_up_ids as number[]|undefined},ctx.agentKey);notify(task(ctx));return result;
   });
-  add('stop_queued_intent','明确停止尚未认领的排队工作并记录理由，例如依赖已无法满足；停止后仍进入未完成复审，不等于验收完成。运行中工作使用kill_work。',obj({intent_id:integer,reason:str},['intent_id','reason']),async(p,ctx)=>{
+  add('stop_queued_intent','明确停止尚未认领的 open 排队工作并记录理由，例如依赖已无法满足；仅适用于 open 且未认领的意图，running/paused 意图不能由此工具停止，应等待正常收口，不要重复调用。停止后仍进入未完成复审，不等于验收完成。',obj({intent_id:integer,reason:str},['intent_id','reason']),async(p,ctx)=>{
     if(!['planner','mainagent'].includes(ctx.agentKey))throw new Error('仅规划者或主Agent能处置排队工作');
     return graph.stopQueuedIntent(task(ctx),Number(p.intent_id),String(p.reason??''));
   });

@@ -1,8 +1,9 @@
 import type {Pool} from 'pg';
+import {createHash} from 'node:crypto';
 import {pendingHypotheses} from './hypotheses.ts';
 import {runTool,type GateOptions,type ToolContext} from '../tools/gate.ts';
 import type {PlannerPlan,PlannerStrategy} from './planner-recovery.ts';
-import {preflightPlannerDecision,typedPlannerRef,PlannerStepValidationError} from './planner-refs.ts';
+import {preflightPlannerActions,typedPlannerRef,PlannerStepValidationError} from './planner-refs.ts';
 export {PlannerStepValidationError} from './planner-refs.ts';
 
 type Row=Record<string,any>;
@@ -26,7 +27,7 @@ export const PLANNER_STEP_MAX_INTENTS=2;
 
 export interface PlannerStepAction{tool:string;params:Record<string,unknown>}
 export interface PlannerStepDecision{summary:string;memory:string;actions:PlannerStepAction[]}
-export interface PlannerStepActionResults{results:Row[];executed:number;failed:number}
+export interface PlannerStepActionResults{results:Row[];executed:number;failed:number;invalid_signature?:string;repeated_invalid?:boolean}
 
 export function plannerClip(value:unknown,limit=500):string{
   if(value===undefined||value===null)return '';
@@ -98,7 +99,8 @@ export async function buildPlannerStepState(pool:Pool,taskId:number,input:Planne
     pool.query(`SELECT id,state,assessment_state,payload->>'summary' AS summary,
       payload->>'severity' AS severity,payload->>'vulnclass' AS vulnclass,updated_at::text AS updated_at
       FROM exploration_nodes WHERE task_id=$1 AND kind='finding' ORDER BY id DESC LIMIT 15`,[taskId]),
-    pool.query(`SELECT ts::text AS at,COALESCE(payload->>'summary',payload->>'error','') AS summary,COALESCE(payload->>'memory','') AS memory
+    pool.query(`SELECT ts::text AS at,COALESCE(payload->>'summary',payload->>'error','') AS summary,COALESCE(payload->>'memory','') AS memory,
+      payload->'results' AS results,payload->>'error' AS error,payload->>'tool' AS tool
       FROM business_events WHERE business_kind='task' AND business_id=$1 AND event_type IN('planner_step','planner_action_invalid')
       ORDER BY seq DESC LIMIT 5`,[String(taskId)]),
   ]);
@@ -157,7 +159,11 @@ export async function buildPlannerStepState(pool:Pool,taskId:number,input:Planne
     completion_review:review.required?completionReview:{required:false,status:review.status},
     trigger:plannerClip(input.triggerText??'',800),
     login:input.login?{message:plannerClip(input.login.message,600),session_id:input.login.session_id}:undefined,
-    planning_memory:memories.rows.reverse().map(r=>({at:r.at,summary:plannerClip(r.summary,450),memory:plannerClip(r.memory,450)})),
+    planning_memory:memories.rows.reverse().map(r=>{
+      const failures:Row[]=Array.isArray(r.results)?r.results.filter((item:any)=>item&&item.error).slice(0,5).map((item:any)=>({tool:item.tool,status:item.status,error:plannerClip(item.error,350)})):[];
+      if(!failures.length&&r.error)failures.push({tool:r.tool??'',status:'blocked',error:plannerClip(r.error,350)});
+      return {at:r.at,summary:plannerClip(r.summary,450),memory:plannerClip(r.memory,450),failures};
+    }),
   };
   return state;
 }
@@ -168,10 +174,10 @@ export const PLANNER_STEP_SYSTEM_PROMPT=`你是 Gatyusha 的“有界单步决�
 1. 你不是对话助手，本会话没有可用工具；不要描述“我将调用工具”，只输出一个 JSON 对象。
 2. 输出不得包含 Markdown 代码块、解释文字或额外字段。格式：
 {"summary":"本轮决策摘要","memory":"给下一轮的精简记忆，最多800字","actions":[{"tool":"动作名","params":{...}}]}
-3. 每轮最多 8 个动作，最多提交 2 个新意图。快照中的节点引用统一为 typed ref：goal:<id> / intent:<id> / fact:<id> / finding:<id> / hypothesis:<id>。动作参数中原样填写 typed ref，宿主会归一化并校验类型；证据字段（new_evidence_ids、evidence_ids、evidence_id、basis_* 等）只能使用 fact:/finding:，绝不能填 intent:/goal:/hypothesis:。动作会由宿主按顺序校验并执行，执行失败会记录在事件里；不要重复提交已经存在或运行中的同型意图。
+3. 每轮最多 8 个动作，最多提交 2 个新意图。快照中的节点引用统一为 typed ref：goal:<id> / intent:<id> / fact:<id> / finding:<id> / hypothesis:<id>。动作参数中原样填写 typed ref，宿主会归一化并校验类型；证据字段（new_evidence_ids、evidence_ids、evidence_id、basis_* 等）只能使用 fact:/finding:，绝不能填 intent:/goal:/hypothesis:。动作会由宿主按顺序校验并执行，执行失败会记录在事件里；planning_memory[].failures 是宿主记录的上轮失败动作和原因，下一轮不得原样重复同一失败动作；不要重复提交已经存在或运行中的同型意图。
 4. 先阅读 goals / active_intents / recent_intents / pending_follow_ups / pending_hypotheses / recent_facts / findings / completion_review：
    - 仅对 pending_follow_ups 中确有证据的普通 follow-up 用 resolve_follow_up；hypothesis_follow_ups 关联待验证假设，必须由 Worker 通过 submit_hypothesis_result 验收，绝不使用 resolve_follow_up；需要推进时用 resume_intent/add_intent，已有阴性/受阻证据且不再派发时忽略该 follow-up。
-   - 有可执行新方向：用 add_intent，填写清晰的 summary、test_key，以及可选的 validation_hypothesis / validation_contract / stop_condition / new_evidence_ids / recheck。
+   - 有可执行新方向：用 add_intent，填写清晰的 summary、test_key，以及可选的 validation_hypothesis / validation_contract / stop_condition / new_evidence_ids / recheck。若填写 recheck，必须同时提供 kind（validation_gap|method_change|context_change）、reason、next_step（后两者各 10-2000 字符）。
    - 需要接续未完成意图：用 resume_intent，保留检查点并说明下一步。
    - 目标有充分 observed 事实或发现证明：用 prove_goal；测试阴性/条件不足用 resolve_goal。
    - 只有 completion_review.required=true 时，才可用 confirm_completion_review，并且必须使用快照中的 token 与完整逐项 dispositions；能推进时优先派发或续作。
@@ -179,7 +185,7 @@ export const PLANNER_STEP_SYSTEM_PROMPT=`你是 Gatyusha 的“有界单步决�
 5. 允许的动作与参数（params 必须符合对应工具契约）：
    - add_intent: {"summary":"...","test_key":"稳定去重键","validation_hypothesis":{"statement":"...","context_key":"...","validation_plan":"...","acceptance_criteria":"...","rejection_criteria":"..."},"validation_contract":{"surface":"...","action":"...","invariant":"...","identity_context":"..."},"stop_condition":"...","new_evidence_ids":["fact:2445","finding:53"],"recheck":{"kind":"validation_gap|method_change|context_change","reason":"...","next_step":"..."}}；批量用 {"intents":[{...}]}。
    - resume_intent: {"intent_id":123,"reason":"...","next_step":"...","evidence_ids":[],"follow_up_ids":[]}
-   - stop_queued_intent: {"intent_id":123,"reason":"..."}
+   - stop_queued_intent: {"intent_id":123,"reason":"..."}；仅适用于 state=open 且尚未认领的排队意图，running/paused 意图不要使用此动作，等待正常收口。
    - resolve_follow_up: {"fact_id":123,"reason":"...","evidence_ids":[1,2]}
    - prove_goal: {"goal_id":123,"evidence_id":456,"reason":"..."}
    - resolve_goal: {"goal_id":123,"evidence_id":456,"outcome":"tested_negative|blocked","reason":"..."}
@@ -250,20 +256,37 @@ export function parsePlannerDecision(text:string):PlannerStepDecision{
 }
 
 export async function executePlannerStep(pool:Pool,taskId:number,rawDecision:PlannerStepDecision,ctx:ToolContext,gate:GateOptions={}):Promise<PlannerStepActionResults>{
-  const decision=await preflightPlannerDecision(pool,taskId,rawDecision);
-  const results:Row[]=[];let executed=0,failed=0;
-  for(const action of decision.actions){
-    if(ctx.signal?.aborted){results.push({tool:action.tool,status:'blocked',error:'本轮执行已取消'});failed++;continue;}
+  const checked=await preflightPlannerActions(pool,taskId,rawDecision);
+  const validByIndex=new Map(checked.actions.map(item=>[item.index,item.action]));
+  const failureByIndex=new Map(checked.failures.map(item=>[item.index,item]));
+  const results:Row[]=[];
+  let executed=0,failed=0;
+  for(let index=0;index<rawDecision.actions.length;index++){
+    const failure=failureByIndex.get(index);
+    if(failure){
+      failed++;
+      results.push({action_index:index,tool:failure.tool,status:'blocked',error:plannerClip(`预检拒绝${failure.field?`（${failure.field}）`:''}：${failure.message}`,500)});
+      continue;
+    }
+    const action=validByIndex.get(index);
+    if(!action){failed++;continue;}
+    if(ctx.signal?.aborted){results.push({action_index:index,tool:action.tool,status:'blocked',error:'本轮执行已取消'});failed++;continue;}
     try{
       const result=await runTool(pool,action.tool,action.params,ctx,gate);
       if(result.status==='executed')executed++;else failed++;
-      results.push({tool:action.tool,status:result.status,
+      results.push({action_index:index,tool:action.tool,status:result.status,
         ...(result.toolCallId?{tool_call_id:result.toolCallId}:{}),
         ...(result.error?{error:plannerClip(result.error,500)}:{}),
         ...(result.output!==undefined?{output:boundPlannerValue(result.output,900,260,6)}:{})});
     }catch(error){
-      failed++;results.push({tool:action.tool,status:'error',error:plannerClip(error instanceof Error?error.message:String(error),500)});
+      failed++;results.push({action_index:index,tool:action.tool,status:'error',error:plannerClip(error instanceof Error?error.message:String(error),500)});
     }
   }
-  return {results,executed,failed};
+  let invalid_signature:string|undefined,repeated_invalid=false;
+  if(executed===0&&failed>0){
+    invalid_signature=createHash('sha256').update(JSON.stringify(results.map(row=>({tool:row.tool,error:row.error??''})))).digest('hex').slice(0,24);
+    const previous=(await pool.query("SELECT payload->>'invalid_signature' AS sig FROM business_events WHERE business_kind='task' AND business_id=$1 AND event_type='planner_step' AND payload ? 'invalid_signature' ORDER BY seq DESC LIMIT 1",[String(taskId)])).rows[0]?.sig;
+    repeated_invalid=previous===invalid_signature;
+  }
+  return {results,executed,failed,invalid_signature,repeated_invalid};
 }

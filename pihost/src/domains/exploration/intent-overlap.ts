@@ -130,12 +130,10 @@ function duplicateResourceExtraction(a: string, b: string): boolean {
  * Sharing one concrete file means duplicate resource extraction; sharing one
  * endpoint is only a warning because different verification methods may target
  * the same endpoint. Chinese bigrams are too ambiguous to block. */
-function isHardOverlap(strong: string[], latin: string[]): boolean {
-  return (
-    strong.length >= 2 ||
-    (strong.length >= 1 && latin.length >= 4) ||
-    strong.some((token) => STRONG_FILE.test(token))
-  );
+function isHardOverlap(strong: string[]): boolean {
+  // 英文词/字段名（finding、params、vuln_type 等）属于说明性上下文，
+  // 不参与硬拦截；只有真实目标路径或文件重复抽取才阻止新意图。
+  return strong.length >= 2 || strong.some((token) => STRONG_FILE.test(token));
 }
 
 function buildHit(
@@ -160,20 +158,44 @@ function buildHit(
 export function detectIntentOverlap(
   candidate: { summary: string; test_key?: string | null; branch_key?: string | null },
   active: OverlapIntent[],
+  options: { contextText?: string; history?: Array<{ summary?: string | null; activity?: string | null }> } = {},
 ): OverlapResult {
   const candidateText = [candidate.summary ?? "", candidate.test_key ?? "", candidate.branch_key ?? ""].join("\n");
   const candidateTokens = overlapTokens(candidateText);
   const candidateKey = (candidate.test_key ?? "").trim().toLowerCase();
+  const activeTexts = active.map((intent) =>
+    [intent.summary ?? "", intent.test_key ?? "", intent.branch_key ?? "", intent.activity ?? ""].join("\n"),
+  );
+  const activeTokenSets = activeTexts.map((text) => overlapTokens(text));
+  // 任务级公共路径/字段名（在多个活跃意图或任务目标中反复出现）不是重复方向证据。
+  const contextTokens = new Set<string>(overlapTokens(options.contextText ?? ""));
+  const documentCounts = new Map<string, number>();
+  const addDocument = (tokens: Set<string>) => {
+    for (const token of tokens) documentCounts.set(token, (documentCounts.get(token) ?? 0) + 1);
+  };
+  for (const tokens of activeTokenSets) addDocument(tokens);
+  for (const item of options.history ?? []) {
+    addDocument(overlapTokens([item.summary ?? "", item.activity ?? ""].join("\n")));
+  }
+  const activeCount = active.length;
+  if (activeCount >= 3) {
+    const threshold = Math.max(2, Math.ceil(activeCount * 0.4));
+    for (const [token, count] of documentCounts) {
+      if (count >= threshold) contextTokens.add(token);
+    }
+  }
   let hard: OverlapHit | undefined;
   const warnings: OverlapHit[] = [];
-  for (const intent of active) {
-    const intentText = [intent.summary ?? "", intent.test_key ?? "", intent.branch_key ?? "", intent.activity ?? ""].join("\n");
-    const activeTokens = overlapTokens(intentText);
+  for (let index = 0; index < active.length; index++) {
+    const intent = active[index]!;
+    const intentText = activeTexts[index]!;
+    const activeTokens = activeTokenSets[index]!;
     const shared = [...candidateTokens].filter((token) => activeTokens.has(token));
     const activeKey = (intent.test_key ?? "").trim().toLowerCase();
     const sameKey = candidateKey.length >= 3 && candidateKey === activeKey;
     if (!shared.length && !sameKey) continue;
     const strong = shared.filter((token) => isConcretePath(token) || STRONG_FILE.test(token));
+    const distinctiveStrong = strong.filter((token) => !contextTokens.has(token));
     const latin = shared.filter((token) => !token.startsWith("/") && !CN_BIGRAM.test(token));
     const cn = shared.filter((token) => CN_BIGRAM.test(token));
     const hit = buildHit(intent, shared);
@@ -186,7 +208,7 @@ export function detectIntentOverlap(
       intent.state !== "paused" &&
       (sameKey ||
         (!hit.generic &&
-          (isHardOverlap(strong, latin) || duplicateResourceExtraction(candidateText, intentText))));
+          (isHardOverlap(distinctiveStrong) || duplicateResourceExtraction(candidateText, intentText))));
     if (blocking) {
       hard = hit;
       continue;

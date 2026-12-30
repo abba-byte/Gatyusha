@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {parsePlannerDecision,boundPlannerValue,plannerClip,PlannerStepValidationError} from '../src/domains/tasks/planner-step.ts';
-import {preflightPlannerDecision,parsePlannerRef,typedPlannerRef} from '../src/domains/tasks/planner-refs.ts';
+import {preflightPlannerDecision,preflightPlannerActions,parsePlannerRef,typedPlannerRef} from '../src/domains/tasks/planner-refs.ts';
 import {plannerWaitDelay,plannerRetryDelay,plannerInvalidActionDelay,plannerGate} from '../src/domains/tasks/planner-recovery.ts';
 
 test('single-step planner parses fenced JSON decision and keeps bounded actions',()=>{
@@ -42,6 +42,27 @@ test('planner typed refs normalize evidence ids and reject cross-kind references
   const normalized=await preflightPlannerDecision(fakePool,26,{summary:'s',memory:'m',actions:[{tool:'add_intent',params:{summary:'x',new_evidence_ids:['fact:2445','finding:53']}}]});
   assert.deepEqual(normalized.actions[0]!.params.new_evidence_ids,[2445,53]);
   await assert.rejects(()=>preflightPlannerDecision(fakePool,26,{summary:'s',memory:'m',actions:[{tool:'add_intent',params:{summary:'x',new_evidence_ids:[2445,2451]}}]}),(error:any)=>error instanceof PlannerStepValidationError&&/2451 实际是 intent/.test(error.message));
+});
+
+test('planner action preflight isolates invalid actions and rejects state-mismatched stops', async()=>{
+ const fakePool={query:async(sql:string,params:any[])=>{
+  if(sql.includes('SELECT id,kind FROM exploration_nodes'))return {rows:(params[1]??[]).map((id:number)=>({id,kind:'intent'}))};
+  if(sql.includes('state,claimed_by'))return {rows:[{id:params[1],state:'running',claimed_by:'worker-1'}]};
+  return {rows:[]};
+ }} as any;
+ const checked=await preflightPlannerActions(fakePool,28,{summary:'s',memory:'m',actions:[
+  {tool:'add_intent',params:{summary:'bad recheck',recheck:{kind:'validation_gap'}}},
+  {tool:'add_intent',params:{summary:'valid independent check',test_key:'ok'}},
+ ]});
+ assert.equal(checked.failures.length,1);
+ assert.equal(checked.failures[0]!.index,0);
+ assert.equal(checked.failures[0]!.field,'recheck');
+ assert.match(checked.failures[0]!.message,/reason/);
+ assert.equal(checked.actions.length,1);
+ assert.equal(checked.actions[0]!.index,1);
+ await assert.rejects(()=>preflightPlannerDecision(fakePool,28,{summary:'s',memory:'m',actions:[
+  {tool:'stop_queued_intent',params:{intent_id:'intent:123',reason:'done'}},
+ ]}),(error:any)=>error instanceof PlannerStepValidationError&&/state=running/.test(error.message)&&/不要重复调用/.test(error.message));
 });
 
 test('invalid action retries short and then falls back to normal error backoff',()=>{
