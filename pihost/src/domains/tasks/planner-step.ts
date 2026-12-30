@@ -76,7 +76,8 @@ export interface PlannerStepStateInputs{
 export async function buildPlannerStepState(pool:Pool,taskId:number,input:PlannerStepStateInputs):Promise<Row>{
   const [followUps,facts,activeIntents,recentIntents,findings,memories]=await Promise.all([
     pool.query(`SELECT id,payload->>'summary' AS summary,payload#>>'{follow_up,state}' AS follow_up_state,
-      payload#>>'{follow_up,question}' AS question,payload#>>'{follow_up,next_step}' AS next_step
+      payload#>>'{follow_up,question}' AS question,payload#>>'{follow_up,next_step}' AS next_step,
+      payload#>>'{hypothesis,id}' AS hypothesis_id,payload#>>'{hypothesis,state}' AS hypothesis_state
       FROM exploration_nodes WHERE task_id=$1 AND kind='fact' AND assessment_state='active'
         AND state='confirmed' AND payload#>>'{follow_up,state}' IN('pending','dispatched')
       ORDER BY id DESC LIMIT 30`,[taskId]),
@@ -103,6 +104,8 @@ export async function buildPlannerStepState(pool:Pool,taskId:number,input:Planne
   try{pending=await pendingHypotheses(pool,taskId);}catch(error){console.warn('[planner-step] pending hypotheses snapshot deferred',String(error));}
   const overview=input.overview??{};
   const pendingSlice=pending.slice(-25);
+  const ordinaryFollowUps=followUps.rows.filter((r:Row)=>!r.hypothesis_id);
+  const hypothesisFollowUps=followUps.rows.filter((r:Row)=>!!r.hypothesis_id);
   const review=input.completionReview??{required:false};
   // A required completion review is authoritative and must stay structurally exact so
   // the model can produce valid confirm_completion_review dispositions.
@@ -125,8 +128,11 @@ export async function buildPlannerStepState(pool:Pool,taskId:number,input:Planne
     recent_intents:recentIntents.rows.map(r=>({id:Number(r.id),state:r.state,attempts:r.attempts,
       summary:plannerClip(r.summary,350),test_key:r.test_key||undefined,blocked_reason:r.blocked_reason||undefined,
       worker_outcome:r.worker_outcome||undefined,updated_at:r.updated_at})),
-    pending_follow_ups:followUps.rows.map(r=>({fact_id:Number(r.id),state:r.follow_up_state,
+    pending_follow_ups:ordinaryFollowUps.map(r=>({fact_id:Number(r.id),state:r.follow_up_state,
       fact_summary:plannerClip(r.summary,260),question:plannerClip(r.question,220),next_step:plannerClip(r.next_step,220)})),
+    hypothesis_follow_ups:hypothesisFollowUps.map(r=>({fact_id:Number(r.id),state:r.follow_up_state,
+      hypothesis_id:Number(r.hypothesis_id),hypothesis_state:r.hypothesis_state,
+      fact_summary:plannerClip(r.summary,220),note:'必须由 Worker 对相应假设 submit_hypothesis_result，不能用 resolve_follow_up'})),
     pending_hypotheses:pendingSlice.map((h:Row)=>({id:Number(h.id),revision:Number(h.revision),state:h.state,
       canonical_state:h.canonical_state,assignment_state:h.assignment_state,
       assigned_intent_id:h.assigned_intent_id??null,intent_state:h.intent_state??null,
@@ -162,7 +168,7 @@ export const PLANNER_STEP_SYSTEM_PROMPT=`你是 Gatyusha 的“有界单步决�
 {"summary":"本轮决策摘要","memory":"给下一轮的精简记忆，最多800字","actions":[{"tool":"动作名","params":{...}}]}
 3. 每轮最多 8 个动作，最多提交 2 个新意图。动作会由宿主按顺序校验并执行，执行失败会记录在事件里；不要重复提交已经存在或运行中的同型意图。
 4. 先阅读 goals / active_intents / recent_intents / pending_follow_ups / pending_hypotheses / recent_facts / findings / completion_review：
-   - 有明确未解决 follow-up 且确有证据：用 resolve_follow_up；若该 follow-up 关联待验证假设，或工具提示必须用 submit_hypothesis_result 验收，则不要用 resolve_follow_up，改用 resume_intent/add_intent 让 Worker 完成假设验证。
+   - 仅对 pending_follow_ups 中确有证据的普通 follow-up 用 resolve_follow_up；hypothesis_follow_ups 关联待验证假设，必须由 Worker 通过 submit_hypothesis_result 验收，绝不使用 resolve_follow_up；需要推进时用 resume_intent/add_intent，已有阴性/受阻证据且不再派发时忽略该 follow-up。
    - 有可执行新方向：用 add_intent，填写清晰的 summary、test_key，以及可选的 validation_hypothesis / validation_contract / stop_condition / new_evidence_ids / recheck。
    - 需要接续未完成意图：用 resume_intent，保留检查点并说明下一步。
    - 目标有充分 observed 事实或发现证明：用 prove_goal；测试阴性/条件不足用 resolve_goal。
