@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {acquireEndpointSlot,endpointConcurrencySnapshot,observeEndpointMessage,observeEndpointResponse,observeEndpointSuccess} from '../src/domains/llm/endpoint-budget.ts';
+import {acquireEndpointSlot,endpointConcurrencySnapshot,endpointPressure,observeEndpointMessage,observeEndpointResponse,observeEndpointSuccess} from '../src/domains/llm/endpoint-budget.ts';
 import {isConcurrencyError,isTransientModelError,transientBackoffSeconds} from '../src/domains/llm/error-classification.ts';
 import type {RuntimeProfile} from '../src/domains/llm/profile-runtime.ts';
 
@@ -35,6 +35,22 @@ test('endpoint gate aborts queued waiters cleanly',async()=>{
   await assert.rejects(waiting,/cancelled/);
   assert.equal(endpointConcurrencySnapshot(pool,p).waiting,0);
   for(const release of releases)release();
+});
+
+test('control-plane roles jump the queue while workers wait FIFO',async()=>{
+  const pool={} as any,p=profile();p.retry={endpoint_queue_timeout_ms:1000};
+  const releases=await Promise.all([0,1,2,3].map(()=>acquireEndpointSlot(pool,p,undefined,1)));
+  const order:string[]=[];
+  const w1=acquireEndpointSlot(pool,p,undefined,1).then(release=>{order.push('w1');return release;});
+  const w2=acquireEndpointSlot(pool,p,undefined,1).then(release=>{order.push('w2');return release;});
+  const control=acquireEndpointSlot(pool,p,undefined,0).then(release=>{order.push('control');return release;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(endpointPressure(pool).blocked,true);
+  releases[0]!();
+  const c=await control;assert.deepEqual(order,['control'],'control lane gets the released slot before queued workers');
+  c();const r1=await w1;assert.deepEqual(order,['control','w1']);
+  r1();const r2=await w2;r2();
+  for(const release of releases.slice(1))release();
 });
 
 test('queued endpoint acquisitions fail fast with a structured concurrency timeout',async()=>{

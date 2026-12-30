@@ -55,6 +55,7 @@ import type { PihostConfig } from "../../config.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createHostedSession, getPiRuntime, type HostedSession } from "../../pi/session-host.ts";
 import { claimNextIntent, retryIntent,releaseModelingIntent,recoverModelingIntents, reapStaleIntents } from "./host.ts";
+import { endpointPressure } from '../llm/endpoint-budget.ts';
 import { claimableIntentDemand, desiredWorkers, effectiveSwarmScouts, SHRINK_HOLD_MS } from "./worker-scale.ts";
 import {isTransientModelError} from '../llm/error-classification.ts';
 import {runTool,type ToolContext,type GateOptions} from "../tools/gate.ts";
@@ -1165,6 +1166,8 @@ export class TaskEngine {
     while (!run.abort.signal.aborted&&!this.settling.has(run.taskId)&&!retire?.aborted) {
       const generation = run.generation;
       if (!(await this.admitted(run, generation))) { await this.wait(run, 1000); continue; }
+      const modelPressure=endpointPressure(this.pool);
+      if(modelPressure.blocked){await this.wait(run,Math.min(2000,Math.max(500,modelPressure.cooldownMs)));continue;}
       const login=(await this.pool.query("SELECT a.revision,a.planner_delivered_revision,s.intent_id FROM android_login_assistance a JOIN android_sessions s ON s.id=a.session_id WHERE a.task_id=$1 AND a.state='resumed'",[run.taskId])).rows[0];
       if(login&&login.revision!==login.planner_delivered_revision){await this.wait(run,500);continue;}
       if(!login&&(await this.pool.query('SELECT 1 FROM android_task_state WHERE task_id=$1 AND completion_requested',[run.taskId])).rowCount){await this.wait(run,1000);continue;}

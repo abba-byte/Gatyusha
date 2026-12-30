@@ -4,7 +4,7 @@ import type {RuntimeProfile} from './profile-runtime.ts';
 import {currentCallContext} from './call-policy.ts';
 import {isConcurrencyError} from './error-classification.ts';
 
-type Waiter={resolve:()=>void;reject:(reason?:unknown)=>void;signal?:AbortSignal;onAbort?:()=>void};
+type Waiter={resolve:()=>void;reject:(reason?:unknown)=>void;signal?:AbortSignal;onAbort?:()=>void;priority:number};
 type EndpointState={cooldown:number;tokens:number;updated:number;limit:number;active:number;concurrency:number;configured:number;successStreak:number;capacityFailures:number;waiters:Waiter[]};
 const endpoints=new WeakMap<object,Map<string,EndpointState>>();
 /** Profiles using one endpoint/model/account share quota without exposing credentials. */
@@ -42,25 +42,50 @@ export function endpointConcurrencySnapshot(pool:object,p:Pick<RuntimeProfile,'r
   return {limit:value.concurrency,configured:value.configured,active:value.active,waiting:value.waiters.length,cooldown:Math.max(0,value.cooldown-Date.now()),capacityFailures:value.capacityFailures};
 }
 function wakeNext(value:EndpointState){
-  while(value.waiters.length){
-    const waiter=value.waiters.shift()!;
-    if(waiter.signal?.aborted){if(waiter.onAbort)waiter.signal.removeEventListener('abort',waiter.onAbort);waiter.reject(waiter.signal.reason??new Error('aborted'));continue;}
-    if(waiter.signal&&waiter.onAbort)waiter.signal.removeEventListener('abort',waiter.onAbort);
-    value.active+=1;waiter.resolve();return true;
+  for(;;){
+    let chosen=-1;
+    for(let index=0;index<value.waiters.length;index++){
+      const candidate=value.waiters[index]!;
+      if(candidate.signal?.aborted){
+        value.waiters.splice(index,1);
+        if(candidate.onAbort)candidate.signal.removeEventListener('abort',candidate.onAbort);
+        candidate.reject(candidate.signal.reason??new Error('aborted'));
+        index-=1;
+        continue;
+      }
+      // Lower priority number wins; FIFO within the same lane.
+      if(chosen<0||candidate.priority<value.waiters[chosen]!.priority)chosen=index;
+    }
+    if(chosen<0)return false;
+    const [waiter]=value.waiters.splice(chosen,1);
+    if(waiter!.signal&&waiter!.onAbort)waiter!.signal.removeEventListener('abort',waiter!.onAbort);
+    value.active+=1;waiter!.resolve();return true;
   }
-  return false;
 }
 function releaseSlot(value:EndpointState){value.active=Math.max(0,value.active-1);wakeNext(value);}
 /** Reserve one in-flight model request slot. FIFO queue; abort-safe. */
-export async function acquireEndpointSlot(pool:object,p:RuntimeProfile,signal?:AbortSignal):Promise<()=>void>{
+export function endpointPriority(role?:string){
+  return /planner|review|verif|completion|reporter|stall/i.test(String(role??''))?0:1;
+}
+/** Global snapshot for scheduler admission: do not claim new worker work while
+ * the shared model endpoint is cooling down or already has queued demand. */
+export function endpointPressure(pool:object){
+  let active=0,waiting=0,cooldownMs=0;
+  for(const value of endpoints.get(pool)?.values()??[]){
+    active+=value.active;waiting+=value.waiters.length;cooldownMs=Math.max(cooldownMs,value.cooldown-Date.now());
+  }
+  return {active,waiting,cooldownMs:Math.max(0,cooldownMs),blocked:waiting>0||cooldownMs>0};
+}
+export async function acquireEndpointSlot(pool:object,p:RuntimeProfile,signal?:AbortSignal,priorityOverride?:number):Promise<()=>void>{
   const value=state(pool,p);syncConfigured(value,p);
   signal?.throwIfAborted();
   if(value.active<value.concurrency){value.active+=1;return ()=>releaseSlot(value);}
+  const priority=priorityOverride??endpointPriority(currentCallContext()?.role);
   const queueTimeout=endpointQueueTimeoutMs(p);
   const timeoutSignal=queueTimeout>0?AbortSignal.timeout(queueTimeout):undefined;
   const waitSignal=signal&&timeoutSignal?AbortSignal.any([signal,timeoutSignal]):signal??timeoutSignal;
   return new Promise<()=>void>((resolve,reject)=>{
-    const waiter={resolve:()=>resolve(()=>releaseSlot(value)),reject,signal:waitSignal} as Waiter;
+    const waiter={resolve:()=>resolve(()=>releaseSlot(value)),reject,signal:waitSignal,priority} as Waiter;
     if(waitSignal){
       waiter.onAbort=()=>{const index=value.waiters.indexOf(waiter);if(index>=0)value.waiters.splice(index,1);
         const reason=signal?.aborted?(signal.reason??new Error('aborted')):new Error(`gateway_concurrency_limit: endpoint queue timeout after ${queueTimeout}ms`);

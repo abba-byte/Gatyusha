@@ -33,3 +33,26 @@ test('a hanging model stream is terminated by the hard call deadline',async()=>{
   assert.ok(Date.now()-started<1000,'deadline must abort promptly');
  }finally{if(previous===undefined)delete process.env.GATYUSHA_LLM_CALL_DEADLINE_MS;else process.env.GATYUSHA_LLM_CALL_DEADLINE_MS=previous;}
 });
+test('a stream with no progress is cut by the idle timeout before the total deadline',async()=>{
+ const prevTotal=process.env.GATYUSHA_LLM_CALL_DEADLINE_MS,prevIdle=process.env.GATYUSHA_LLM_STREAM_IDLE_MS;
+ process.env.GATYUSHA_LLM_CALL_DEADLINE_MS='5000';process.env.GATYUSHA_LLM_STREAM_IDLE_MS='50';
+ try{
+  const model={api:'fixture',provider:'fixture',id:'fixture-model'} as any;
+  const resolver={current:async()=>({model,profile,source:'profile'}),pool:{query:async()=>({rows:[]})}} as any;
+  const streamFn=taskStream((()=>{throw new Error('native must not be used');}) as any,resolver,()=>{},undefined,(_s:any,_m:any,_c:any,options:any)=>{
+   const out=createAssistantMessageEventStream();
+   const finish=()=>{const message={role:'assistant',content:[],api:'fixture',provider:'fixture',model:'fixture-model',usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},stopReason:'aborted',errorMessage:'aborted',timestamp:Date.now()};out.push({type:'error',reason:'aborted',error:message} as any);out.end(message as any);};
+   if(options.signal?.aborted)finish();else options.signal?.addEventListener('abort',finish,{once:true});
+   return out;
+  });
+  const started=Date.now();
+  const stream=await (streamFn as any)(model,{messages:[],systemPrompt:''},{});
+  const result=await stream.result() as any;
+  assert.equal(result.stopReason,'error');
+  assert.match(String(result.errorMessage),/stream idle timeout/i);
+  assert.ok(Date.now()-started<1000);
+ }finally{
+  if(prevTotal===undefined)delete process.env.GATYUSHA_LLM_CALL_DEADLINE_MS;else process.env.GATYUSHA_LLM_CALL_DEADLINE_MS=prevTotal;
+  if(prevIdle===undefined)delete process.env.GATYUSHA_LLM_STREAM_IDLE_MS;else process.env.GATYUSHA_LLM_STREAM_IDLE_MS=prevIdle;
+ }
+});
