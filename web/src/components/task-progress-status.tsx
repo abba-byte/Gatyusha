@@ -24,6 +24,7 @@ export function TaskProgressStatus({ task, compact = false }: { task: Task; comp
     queued = task.queued,
     progress = task.progress,
     waiting = progress?.phase === "planning_retry_wait",
+    modelRetry = progress?.phase === "model_retry",
     waitingCondition = progress?.phase === "waiting_condition",
     planning = progress?.phase === "planning" || progress?.phase === "planning_recovery";
   const updated = progress?.updated_at ? new Date(progress.updated_at).getTime() : NaN;
@@ -44,14 +45,16 @@ export function TaskProgressStatus({ task, compact = false }: { task: Task; comp
     ? "任务已暂停"
     : queued
       ? "任务已受理，正在等待执行条件"
-      : waitingCondition
-        ? progress?.message || tr("等待条件")
-        : stalled
-          ? tr("规划疑似停滞（心跳中断 {{v0}}s）", { v0: heartbeatAge })
-          : stepLabel || progress?.message || "任务已启动，正在准备执行";
+      : modelRetry
+        ? progress?.message || tr("上游模型服务异常，模型调度正在重试")
+        : waitingCondition
+          ? progress?.message || tr("等待条件")
+          : stalled
+            ? tr("规划疑似停滞（心跳中断 {{v0}}s）", { v0: heartbeatAge })
+            : stepLabel || progress?.message || "任务已启动，正在准备执行";
   const nextAttempt = progress?.next_attempt_at ? new Date(progress.next_attempt_at).getTime() : NaN;
   const remaining = Number.isFinite(nextAttempt) ? Math.max(0, Math.ceil((nextAttempt - now) / 1000)) : null;
-  const showTiming = waiting || stalled || !!stepLabel || (elapsed >= 5 && !waitingCondition);
+  const showTiming = waiting || modelRetry || stalled || !!stepLabel || (elapsed >= 5 && !waitingCondition);
   return (
     <div
       className={compact ? "task-progress-status task-progress-compact" : "task-progress-status"}
@@ -65,13 +68,17 @@ export function TaskProgressStatus({ task, compact = false }: { task: Task; comp
       <span className={compact ? "min-w-0 truncate" : "min-w-0 break-words"} title={message}>{message}</span>
       {!paused && !queued && showTiming && (
         <span className="ms-auto shrink-0 text-xs text-muted-foreground" aria-hidden="true">
-          {waiting && remaining !== null
-            ? remaining > 0 ? tr("下轮复盘 {{v0}}s", {v0: remaining}) : tr("下轮复盘即将开始")
-            : stalled
-              ? tr("最近心跳 {{v0}}s 前", {v0: heartbeatAge})
-              : stepLabel
-                ? tr("本轮 {{v0}}", {v0: formatDuration(roundElapsed)})
-                : tr("当前阶段 {{v0}}", {v0: formatDuration(elapsed)})}
+          {modelRetry
+            ? remaining !== null
+              ? remaining > 0 ? tr("约 {{v0}}s 后重试", {v0: remaining}) : tr("正在进行下一次重试")
+              : tr("模型调度重试中")
+            : waiting && remaining !== null
+              ? remaining > 0 ? tr("下轮复盘 {{v0}}s", {v0: remaining}) : tr("下轮复盘即将开始")
+              : stalled
+                ? tr("最近心跳 {{v0}}s 前", {v0: heartbeatAge})
+                : stepLabel
+                  ? tr("本轮 {{v0}}", {v0: formatDuration(roundElapsed)})
+                  : tr("当前阶段 {{v0}}", {v0: formatDuration(elapsed)})}
         </span>
       )}
     </div>

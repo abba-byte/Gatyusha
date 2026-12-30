@@ -3,6 +3,8 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 export interface CallContextPolicy {
   role:string;
   stage:string;
+  /** Owning task for task-level model scheduler progress. */
+  taskId?:number;
   /** A stage target, not permission to exceed the configured model/profile cap. */
   outputTokens?:number;
   reasoningEffort?:string;

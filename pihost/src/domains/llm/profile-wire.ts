@@ -6,7 +6,8 @@
  */
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {currentCallContext,effectiveCallControls} from './call-policy.ts';
-import {acquireEndpointSlot,observeEndpointMessage,observeEndpointResponse,observeEndpointSuccess,waitEndpointBudget,waitEndpointCooldown} from './endpoint-budget.ts';
+import {acquireEndpointSlot,endpointConcurrencySnapshot,observeEndpointMessage,observeEndpointResponse,observeEndpointSuccess,waitEndpointBudget,waitEndpointCooldown} from './endpoint-budget.ts';
+import {reportTaskModelIssue,clearTaskModelIssue} from './model-status.ts';
 import {isTransientModelError,isConcurrencyError} from './error-classification.ts';
 import {contextView,providerContext} from '../../pi/transcript.ts';
 const plannerRecoveryScope=new AsyncLocalStorage<boolean>();
@@ -196,6 +197,11 @@ export function capturedCall(native:StreamFn,model:Parameters<StreamFn>[0],conte
  * Pi's synthetic start event is buffered until real content on this protocol. */
 export function profileCall(native:StreamFn,pool:Pool,p:RuntimeProfile,model:Parameters<StreamFn>[0],context:Parameters<StreamFn>[1],options:Parameters<StreamFn>[2],policyOverride?:Record<string,any>,captureOut?:WireCaptureHolder):ReturnType<StreamFn>{
  const out=createAssistantMessageEventStream();
+ const callContext=currentCallContext();
+ const taskId=callContext?.taskId;
+ const issueToken={};
+ const reportIssue=(state:'retrying'|'waiting',attemptNo:number,error:string,nextRetryAt?:number,message?:string,maxAttempts=1)=>reportTaskModelIssue(pool,taskId,issueToken,{state,attempt:attemptNo,maxAttempts,message:message??`上游模型服务异常，模型调度重试中（第 ${attemptNo}/${maxAttempts} 次）`,lastError:error.slice(0,300),nextRetryAt});
+ const clearIssue=()=>clearTaskModelIssue(pool,taskId,issueToken);
  const capture=new WireCapture();if(captureOut)captureOut.capture=capture;
  capture.setEndpoint(pool,p);
  capture.setContext(context,effectiveCallControls(p,options));
@@ -212,6 +218,7 @@ export function profileCall(native:StreamFn,pool:Pool,p:RuntimeProfile,model:Par
     captureOut?.touch?.();
    };
    const fail=(failure:unknown)=>{
+    clearIssue();
     if(captureOut&&transientRetries>0)captureOut.retryExhausted=true;
     capture.performance.finish();
     const aborted=!!options?.signal?.aborted,message=(failure as Error)?.message??String(failure);
@@ -256,10 +263,16 @@ export function profileCall(native:StreamFn,pool:Pool,p:RuntimeProfile,model:Par
         const message=result.errorMessage??'';
         const capacity=observeEndpointMessage(pool,p,message);
         if(capacity&&!emitted&&capacityRetries<1&&!options?.signal?.aborted){
-         capacityRetries+=1;done();await retryWait(capacityRetries);continue;
+         capacityRetries+=1;done();
+         reportIssue('waiting',capacityRetries,message,Date.now()+Math.max(endpointConcurrencySnapshot(pool,p).cooldown,transientBase),'上游模型触发限流或并发限制，模型调度等待冷却后重试',1);
+         await retryWait(capacityRetries);continue;
         }
         if(!emitted&&!options?.signal?.aborted&&isTransientModelError(message)&&!isConcurrencyError(message)&&transientRetries<transientMax){
-         transientRetries+=1;done();await retryWait(transientRetries);continue;
+         transientRetries+=1;done();
+         const cooldown=endpointConcurrencySnapshot(pool,p).cooldown;
+         const backoff=Math.min(4000,transientBase*2**Math.min(Math.max(0,transientRetries-1),4));
+         reportIssue('retrying',transientRetries,message,Date.now()+Math.max(cooldown,backoff),undefined,transientMax);
+         await retryWait(transientRetries);continue;
         }
        }
        if(result.stopReason!=='error'&&result.stopReason!=='aborted')observeEndpointSuccess(pool,p);
@@ -267,12 +280,16 @@ export function profileCall(native:StreamFn,pool:Pool,p:RuntimeProfile,model:Par
        if(result.stopReason!=='error'&&result.stopReason!=='aborted')for(const e of pending)out.push(e);
        if(result.stopReason==='error'||result.stopReason==='aborted')out.push({type:'error',reason:result.stopReason==='aborted'?'aborted':'error',error:result});
        if(captureOut&&transientRetries>0&&(result.stopReason==='error'||result.stopReason==='aborted'))captureOut.retryExhausted=true;
+       clearIssue();
        capture.performance.finish();out.end(result);return;
       } finally { done(); }
      }catch(e){
       let failure:unknown=e;const initialMessage=(e as Error)?.message??String(e);observeEndpointMessage(pool,p,initialMessage);
       if(!options?.signal?.aborted&&isTransientModelError(initialMessage)&&!isConcurrencyError(initialMessage)&&transientRetries<transientMax){
        transientRetries+=1;
+       const cooldown=endpointConcurrencySnapshot(pool,p).cooldown;
+       const backoff=Math.min(4000,transientBase*2**Math.min(Math.max(0,transientRetries-1),4));
+       reportIssue('retrying',transientRetries,initialMessage,Date.now()+Math.max(cooldown,backoff),undefined,transientMax);
        try{await retryWait(transientRetries);continue;}catch(retryError){failure=retryError;}
       }
       fail(failure);return;

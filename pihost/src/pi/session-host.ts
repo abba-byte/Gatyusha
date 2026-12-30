@@ -526,7 +526,7 @@ async function createHostedSessionInternal(
       };
       const baseline=(messages=baselineMessages())=>{
         args.plannerReads?.sync(messages);
-        return withCallContext({role,stage:args.contextStage??defaultContextStage(role),endpointTokensPerMinute:config.context?.endpointTokensPerMinute},
+        return withCallContext({role,stage:args.contextStage??defaultContextStage(role),taskId:Number(args.activity?.taskId)||undefined,endpointTokensPerMinute:config.context?.endpointTokensPerMinute},
           ()=>stream(model,{...context,messages},options));
       };
       const shadow=contextMode(role,config.context)==='shadow';
@@ -572,7 +572,7 @@ async function createHostedSessionInternal(
         args.plannerReads?.sync(messages);
         const phasePolicy=stagePolicy(stage,config.context);
         if(phasePolicy.outputTokens)phasePolicy.outputTokens*=stageOutputMultiplier;
-        const callPolicy:CallContextPolicy={role,stage,...phasePolicy,endpointTokensPerMinute:config.context?.endpointTokensPerMinute,worksetBytes:Buffer.byteLength(frameText),historyBytes:history.stats.originalBytes,
+        const callPolicy:CallContextPolicy={role,stage,taskId:Number(args.activity?.taskId)||undefined,...phasePolicy,endpointTokensPerMinute:config.context?.endpointTokensPerMinute,worksetBytes:Buffer.byteLength(frameText),historyBytes:history.stats.originalBytes,
           projectedHistoryBytes:Buffer.byteLength(JSON.stringify(messages)),indexedCharacters:history.stats.indexedCharacters,
         };
         sending=true;
@@ -603,7 +603,7 @@ async function createHostedSessionInternal(
     };
   }else{
     const stream=created.session.agent.streamFunction;
-    created.session.agent.streamFunction=(model,context,options)=>withCallContext({role,stage:args.contextStage??defaultContextStage(role)},()=>stream(model,context,options));
+    created.session.agent.streamFunction=(model,context,options)=>withCallContext({role,stage:args.contextStage??defaultContextStage(role),taskId:Number(args.activity?.taskId)||undefined},()=>stream(model,context,options));
   }
   const ownerSignal = policy?.ctx.signal;
   if (ownerSignal) {
