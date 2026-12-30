@@ -42,7 +42,7 @@ interface Capture {
   cacheRead: number;
   cacheWrite: number;
   error?: string;
-  finishCall?: { toolCallId?: string; args: unknown };
+  finishCall?: { toolCallId?: string; outcome?: string; summary?: string };
   finishIntent?: { outcome?: string; summary?: string; message?: string };
 }
 function objectValue(value: unknown): Record<string, unknown> | undefined {
@@ -188,10 +188,14 @@ async function emitEvent(c: PoolClient, row: any, state: Capture) {
           tool_use_id: ev.toolCallId,
           summary: ev.toolName + " " + firstLine(detail, 200),
         });
-        state.finishCall =
-          ev.toolName === "finish_intent"
-            ? { toolCallId: typeof ev.toolCallId === "string" ? ev.toolCallId : undefined, args: ev.args }
-            : undefined;
+        if (ev.toolName === "finish_intent") {
+          const args = objectValue(ev.args) ?? {};
+          state.finishCall = {
+            toolCallId: typeof ev.toolCallId === "string" ? ev.toolCallId : undefined,
+            outcome: typeof args.outcome === "string" ? args.outcome.trim() : undefined,
+            summary: typeof args.summary === "string" ? args.summary.trim() : undefined,
+          };
+        } else state.finishCall = undefined;
       }
       break;
     case "tool_execution_end": {
@@ -210,7 +214,7 @@ async function emitEvent(c: PoolClient, row: any, state: Capture) {
         if (ev.isError) {
           state.finishIntent = undefined;
         } else {
-          const parsed = parseFinishIntent(call?.args, ev.result);
+          const parsed = parseFinishIntent(call, ev.result);
           state.finishIntent = parsed.outcome || parsed.summary || parsed.message ? parsed : undefined;
         }
         state.finishCall = undefined;
