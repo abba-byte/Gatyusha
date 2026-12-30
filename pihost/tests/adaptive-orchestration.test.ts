@@ -27,6 +27,10 @@ test('capability handoff is idempotent, outranks queued discovery, preserves ind
  assert.equal(Number((await pool.query("SELECT count(*) FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND state='running'",[tid])).rows[0].count),2);
  await assert.rejects(adaptive.publish(ctx,{...p,evidence_id:999999}),/证据/);
  await assert.rejects(adaptive.publish(ctx,{...p,session_ref:'../secret'}),/session_ref/);
+ await assert.rejects(adaptive.publish(ctx,{...p,session_ref:'HEASEC_RANGE_SHOPJAVA_SESSION=abc'}),/Cookie\/token|会话文件路径/);
+ await assert.rejects(adaptive.publish(ctx,{...p,session_ref:'i'+(ctx.intentId+1)+'/tmp/session.json'}),/当前意图/);
+ const normalized:any=await adaptive.publish(ctx,{...p,principal:'beta',session_ref:'evidence/sessions/beta.cookie.txt'});
+ assert.equal((await pool.query('SELECT session_ref FROM task_capabilities WHERE id=$1',[normalized.capability_id])).rows[0].session_ref,'i'+ctx.intentId+'/evidence/sessions/beta.cookie.txt','host normalizes intent-relative session_ref');
  await pool.query('UPDATE tasks SET paused=true WHERE id=$1',[tid]);await assert.rejects(adaptive.publish(ctx,p),/暂停/);
 });
 test('dependency gate permits only satisfied same-task prerequisites and active capabilities',async()=>{
@@ -87,14 +91,15 @@ test('finding verification requires a different intent and new baseline/proof/co
 
 test('identity completion and capability publication commit atomically; invalid handoff rolls back identity claim',async()=>{
  const {tid,ctx,fact}=await setup();
- const identity=new IdentityAttempts(pool,(c,t,context,p,attempt)=>adaptive.publishTx(c,t,context,{kind:'identity',scope_url:p.scope_url,principal:attempt.username,description:'protected fixture verified',evidence_id:p.evidence_id}));
+ const identity=new IdentityAttempts(pool,(c,t,context,p,attempt)=>adaptive.publishTx(c,t,context,{kind:'identity',scope_url:p.scope_url,principal:attempt.username,description:'protected fixture verified',evidence_id:p.evidence_id,session_ref:p.session_ref}));
  const claim:any=await identity.run('claim_identity_attempt',{origin:'http://fixture.invalid',username:'alpha',candidate_hash:'a'.repeat(64)},ctx);
  const payload={attempt_id:claim.attempt_id,outcome:'established',evidence_id:fact};
  await assert.rejects(identity.run('complete_identity_attempt',{...payload,scope_url:'invalid'},ctx));
  assert.equal((await pool.query('SELECT outcome FROM identity_attempts WHERE id=$1',[claim.attempt_id])).rows[0].outcome,'reserved');
  assert.equal((await pool.query('SELECT established FROM identity_accounts WHERE task_id=$1',[tid])).rows[0].established,false);
- const result:any=await identity.run('complete_identity_attempt',{...payload,scope_url:'http://fixture.invalid/desk/'},ctx);
+ const result:any=await identity.run('complete_identity_attempt',{...payload,scope_url:'http://fixture.invalid/desk/',session_ref:'evidence/sessions/alpha.cookie.txt'},ctx);
  assert.ok(result.handoff.followup_intent_id);
+ assert.equal((await pool.query('SELECT session_ref FROM task_capabilities WHERE id=$1',[result.handoff.capability_id])).rows[0].session_ref,'i'+ctx.intentId+'/evidence/sessions/alpha.cookie.txt','complete_identity_attempt stores normalized session_ref');
  assert.equal((await pool.query('SELECT established FROM identity_accounts WHERE task_id=$1',[tid])).rows[0].established,true);
 });
 test('expired capabilities block old queued work even after renewal; periodic calibration is snapshot-idempotent',async()=>{

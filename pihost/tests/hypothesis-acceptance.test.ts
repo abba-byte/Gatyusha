@@ -77,6 +77,29 @@ test("hypothesis acceptance allows one receipt backing same-origin evidence and 
         return true;
       });
     });
+
+    await t.test("a rejected submission names facts recorded before the cited execution receipt", async () => {
+      const h3 = await hypotheses.record(taskId, { ...input, context_key: "timing context", statement: "Third bounded hypothesis for fact timing diagnostics" }, { taskId, agentKey: "planner" });
+      const intent3 = h3.assigned_intent_id;
+      await pool.query("UPDATE exploration_nodes SET state='running',attempts=attempts+1,claimed_at=clock_timestamp()-interval '5 minutes' WHERE task_id=$1 AND id=$2", [taskId, intent3]);
+      await pool.query("UPDATE task_hypotheses SET assigned_at=clock_timestamp()-interval '5 minutes' WHERE id=$1", [h3.id]);
+      const receiptAt = new Date(Date.now() - 60_000).toISOString();
+      const exec = Number((await pool.query(`INSERT INTO tool_calls(business_kind,business_id,tool_key,params,result,is_error,execution_ms,preflight_ms,ts,finished_at)
+        VALUES('worker',$1,'http_request',$2::jsonb,$3::jsonb,false,8,0,$4::timestamptz,$4::timestamptz) RETURNING id`,
+        [`task-${taskId}-intent-${intent3}`, JSON.stringify({ url: "http://172.18.0.1:8081/api/timing" }), JSON.stringify({ status: 200, marker: "complete" }), receiptAt])).rows[0].id);
+      const baseline = Number((await pool.query(
+        "INSERT INTO exploration_nodes(task_id,exploration_id,kind,state,assessment_state,origin,priority,title,payload,created_at) SELECT $1,exploration_id,'fact','confirmed','active','worker',5,'old baseline','{\"confidence\":\"observed\",\"detail\":\"controlled baseline observation\"}',clock_timestamp()-interval '2 minutes' FROM tasks WHERE id=$1 RETURNING id", [taskId])).rows[0].id);
+      await pool.query("INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id) SELECT exploration_id,$1,'yields',$2 FROM tasks WHERE id=$3", [intent3, baseline, taskId]);
+      const proof = await fact("timing proof"), control = await fact("timing control");
+      await assert.rejects(hypotheses.submit(taskId, {
+        hypothesis_id: h3.id, revision: h3.revision, verdict: "not_reproduced", summary: "Fact timing diagnostics",
+        baseline_id: baseline, proof_id: proof, control_id: control, execution_ids: [exec],
+      }, { taskId, intentId: intent3, agentKey: "worker" }), (error: Error) => {
+        assert.match(error.message, new RegExp(`无效事实：#${baseline} 取得时间早于引用的执行回执完成时间`));
+        assert.match(error.message, /先完成 execution_ids 对应请求，再 record_fact/);
+        return true;
+      });
+    });
   } finally {
     await pool?.end();
     await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);

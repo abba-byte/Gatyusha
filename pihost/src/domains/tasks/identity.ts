@@ -61,9 +61,9 @@ export class IdentityAttempts {
   const schemas:Record<string,Record<string,unknown>>={
    identity_status:{},
    claim_identity_attempt:{origin:{type:'string'},username:{type:'string'},candidate_hash:{type:'string',pattern:'^[a-f0-9]{64}$'},interval_seconds:{type:'number',minimum:1.5,maximum:600}},
-   complete_identity_attempt:{attempt_id:{type:'string',format:'uuid'},outcome:{type:'string',enum:['invalid','locked','rate_limited','unknown','established']},evidence_id:{type:'integer',minimum:1},scope_url:{type:'string'},session_ref:{type:'string'},roles:{type:'array',items:{type:'string'},maxItems:20},tenants:{type:'array',items:{type:'string'},maxItems:20}}
+   complete_identity_attempt:{attempt_id:{type:'string',format:'uuid'},outcome:{type:'string',enum:['invalid','locked','rate_limited','unknown','established']},evidence_id:{type:'integer',minimum:1},scope_url:{type:'string'},session_ref:{type:'string',description:'established 时传当前意图内会话文件路径，如 evidence/sessions/user.cookie.txt；宿主自动补全 i<当前意图ID>/ 前缀，禁止传 Cookie/token 正文'},roles:{type:'array',items:{type:'string'},maxItems:20},tenants:{type:'array',items:{type:'string'},maxItems:20}}
   };
-  for(const key of IDENTITY_TOOLS)registerTool({key,description:key==='identity_status'?'读取本任务共享账号尝试与锁定状态，不包含明文密码。':key==='claim_identity_attempt'?'登录候选发包前逐次认领，同站点同账号互斥、去重、总计最多5次；未领取不能执行。':'记录实际尝试结果；限流/锁定停止，不等于凭据无效。身份建立需事实引用。',schema:{type:'object',properties:schemas[key],required:key==='claim_identity_attempt'?['origin','username','candidate_hash']:key==='complete_identity_attempt'?['attempt_id','outcome']:[],additionalProperties:false},params:{},required:[],execute:(p,ctx)=>this.run(key,p,ctx)});
+  for(const key of IDENTITY_TOOLS)registerTool({key,description:key==='identity_status'?'读取本任务共享账号尝试与锁定状态，不包含明文密码。':key==='claim_identity_attempt'?'登录候选发包前逐次认领，同站点同账号互斥、去重、总计最多5次；未领取不能执行。':'记录实际尝试结果；限流/锁定停止，不等于凭据无效。身份建立需事实引用，并在 established 时带 scope_url 与 session_ref（当前意图内会话文件路径如 evidence/sessions/user.cookie.txt，宿主自动补全 i<当前意图ID>/ 前缀，禁止 Cookie/token 正文）。',schema:{type:'object',properties:schemas[key],required:key==='claim_identity_attempt'?['origin','username','candidate_hash']:key==='complete_identity_attempt'?['attempt_id','outcome']:[],additionalProperties:false},params:{},required:[],execute:(p,ctx)=>this.run(key,p,ctx)});
  }
  async seed(){
   for(const key of IDENTITY_TOOLS){

@@ -59,7 +59,7 @@ async function inputFor(c:PoolClient,task:Row,input:HypothesisInput){
  const data={statement:requiredText(input.statement,'statement',1000),context_key:requiredText(input.context_key,'context_key',600),
   surface:input.surface?requiredText(input.surface,'surface',2000):'',validation_plan:requiredText(input.validation_plan,'validation_plan',2000),
   acceptance_criteria:requiredText(input.acceptance_criteria,'acceptance_criteria',1500),rejection_criteria:requiredText(input.rejection_criteria,'rejection_criteria',1500),
-  basis_evidence_ids:input.basis_evidence_ids===undefined?[]:ids(input.basis_evidence_ids,'basis_evidence_ids'),
+  basis_evidence_ids:input.basis_evidence_ids===undefined||(Array.isArray(input.basis_evidence_ids)&&input.basis_evidence_ids.length===0)?[]:ids(input.basis_evidence_ids,'basis_evidence_ids'),
   request_quote:input.request_quote?requiredText(input.request_quote,'request_quote',4000):'',request_reference:''};
  if(data.surface){
   const targets=surfaceTargets(data.surface);
@@ -190,19 +190,44 @@ async function diagnoseExecutionIds(db:DB,row:Row,intent:Row,requested:number[],
   return `#${id} 不满足当前验收条件`;
  });
 }
-async function observed(c:DB,row:Row,intent:Row,evidence:number[],since:string){
- const found=await c.query(`SELECT n.id FROM exploration_nodes n
-  WHERE n.task_id=$1 AND n.id=ANY($2::bigint[]) AND n.kind='fact' AND n.state='confirmed' AND n.assessment_state='active'
-   AND n.payload->>'confidence'='observed' AND (COALESCE(n.payload->>'evidence','')<>'' OR COALESCE(n.payload->>'detail','')<>'')
-   AND EXISTS(SELECT 1 FROM exploration_edges e WHERE e.src_id=$3 AND e.dst_id=n.id AND e.rel='yields')
-   AND (n.payload#>>ARRAY['intent_attempts',$3::text]=$4::text OR n.created_at>=$5::timestamptz)
-   AND (n.created_at>=$6::timestamptz OR (n.payload#>>ARRAY['intent_confirmed_at',$3::text])::timestamptz>=$6::timestamptz)`,
- [row.task_id,evidence,row.assigned_intent_id,intent.attempts,intent.claimed_at,since]);
- if(found.rowCount!==evidence.length){
-  const foundIds=new Set((await c.query('SELECT id FROM exploration_nodes WHERE id=ANY($1::bigint[])',[evidence])).rows.map(r=>Number(r.id)));
-  const missing=evidence.filter(id=>!foundIds.has(id));
-  throw new HypothesisEvidenceError('假设验收需当前分配意图当前attempt在对应执行之后取得或宿主重确认的有效observed事实，不能用原假设、旧证据或其他意图自证'+(missing.length?`（无效事实 id：${missing.join(', ')}）`:''));
+async function observeReasons(c:DB,row:Row,intent:Row,evidence:number[],since:string):Promise<string[]>{
+ const rows=(await c.query(`SELECT n.id,n.kind,n.state,n.assessment_state,n.created_at,
+   to_char(n.created_at AT TIME ZONE 'UTC','HH24:MI:SS') AS created_hms,
+   n.payload->>'confidence' AS confidence,
+   COALESCE(n.payload->>'evidence','') AS evidence,
+   COALESCE(n.payload->>'detail','') AS detail,
+   n.payload#>>ARRAY['intent_attempts',$3::text] AS recorded_attempt,
+   n.payload#>>ARRAY['intent_confirmed_at',$3::text] AS confirmed_at,
+   EXISTS(SELECT 1 FROM exploration_edges e WHERE e.src_id=$2 AND e.dst_id=n.id AND e.rel='yields') AS yielded
+   FROM exploration_nodes n WHERE n.id=ANY($1::bigint[]) AND n.task_id=$4`,
+  [evidence,row.assigned_intent_id,intent.attempts,row.task_id])).rows;
+ const byId=new Map(rows.map(r=>[Number(r.id),r]));
+ const sinceMs=new Date(since).getTime();
+ const sinceHms=new Date(since).toISOString().slice(11,19);
+ const claimedMs=new Date(intent.claimed_at).getTime();
+ const reasons:string[]=[];
+ for(const id of evidence){
+  const r=byId.get(id);
+  if(!r){reasons.push(`#${id} 不存在或不属于当前任务`);continue;}
+  if(r.kind!=='fact'){reasons.push(`#${id} 不是 fact（实际 kind=${r.kind}）`);continue;}
+  if(r.state!=='confirmed'||r.assessment_state!=='active'){reasons.push(`#${id} 不是仍有效的 confirmed 事实（state=${r.state}，assessment_state=${r.assessment_state}）`);continue;}
+  if(r.confidence!=='observed'){reasons.push(`#${id} 不是 observed 事实（confidence=${r.confidence||'空'}）`);continue;}
+  if(!String(r.evidence).trim()&&!String(r.detail).trim()){reasons.push(`#${id} 缺少观察内容（evidence/detail 为空）`);continue;}
+  if(!r.yielded){reasons.push(`#${id} 不是当前分配意图 #${row.assigned_intent_id} yields 取得的事实`);continue;}
+  const createdMs=new Date(r.created_at).getTime();
+  const confirmedMs=r.confirmed_at?new Date(r.confirmed_at).getTime():NaN;
+  const currentAttempt=String(r.recorded_attempt??'')===String(intent.attempts)||createdMs>=claimedMs;
+  if(!currentAttempt){reasons.push(`#${id} 不是当前 attempt=${intent.attempts} 取得的证据（attempt=${r.recorded_attempt??'空'}，claimed_at=${new Date(claimedMs).toISOString().slice(11,19)}）`);continue;}
+  if(!(createdMs>=sinceMs||(Number.isFinite(confirmedMs)&&confirmedMs>=sinceMs))){
+   reasons.push(`#${id} 取得时间早于引用的执行回执完成时间（事实 ${r.created_hms} < 回执 ${sinceHms}；请先执行并取得回执，再 record_fact，且提交 execution_ids 应早于事实）`);
+   continue;
+  }
  }
+ return reasons;
+}
+async function observed(c:DB,row:Row,intent:Row,evidence:number[],since:string){
+ const reasons=await observeReasons(c,row,intent,evidence,since);
+ if(reasons.length)throw new HypothesisEvidenceError('假设验收需当前分配意图当前attempt在对应执行之后取得或宿主重确认的有效observed事实，不能用原假设、旧证据或其他意图自证；无效事实：'+reasons.join('；')+'。修正顺序：先完成 execution_ids 对应请求，再 record_fact 记录 baseline/proof/control，最后 submit_hypothesis_result。');
 }
 
 export class TaskHypotheses {

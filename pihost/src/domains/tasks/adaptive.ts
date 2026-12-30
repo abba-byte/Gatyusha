@@ -7,6 +7,19 @@ import {deliveryContract,ensureSubmissionIntent} from './delivery.ts';
 export const ADAPTIVE_TOOLS=['orchestration_state','publish_capability','invalidate_capability','record_assertion','resolve_conflict','correct_fact','verification_context','submit_finding_verification','finish_intent'];
 const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const ids=(v:unknown)=>[...new Set((Array.isArray(v)?v:[]).map(Number))].filter(n=>Number.isSafeInteger(n)&&n>0);
+export function normalizeSessionRef(intentId:number,raw:unknown):string{
+ const original=String(raw??'').trim();
+ if(!original)return '';
+ const looksSecret=/[\r\n;]/.test(original)||/^[A-Za-z_][A-Za-z0-9_.-]*\s*=/.test(original)||/(?:cookie|token|bearer|authorization)\s*[:=]/i.test(original);
+ if(looksSecret)throw Error('session_ref 不能传 Cookie/token 正文；请传当前意图内会话文件路径，例如 i'+intentId+'/evidence/sessions/user.cookie.txt');
+ const ref=original.replace(/^\.\//,'');
+ if(ref.includes('..')||ref.includes('\\')||ref.startsWith('/'))throw Error('session_ref只能引用当前意图内的相对产物路径，例如 i'+intentId+'/evidence/sessions/user.cookie.txt，不传Cookie/token正文');
+ const prefix='i'+intentId+'/';
+ if(ref.startsWith(prefix))return ref;
+ if(/^i\d+\//.test(ref))throw Error('session_ref 必须位于当前意图目录 '+prefix+' 下，不能引用其他意图：'+ref);
+ if(!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(ref)||ref.includes('=')||/\s/.test(ref))throw Error('session_ref 格式无效：请传当前意图内相对产物路径（例如 '+prefix+'evidence/sessions/user.cookie.txt），不传Cookie/token正文');
+ return prefix+ref;
+}
 export class AdaptiveOrchestration{
  constructor(readonly pool:Pool,private notify:(taskId:number)=>void=()=>{},private finish:(ctx:ToolContext)=>Promise<void>=async()=>{}){}
  async transact<T>(ctx:ToolContext,write:(c:PoolClient,t:any)=>Promise<T>):Promise<T>{
@@ -38,8 +51,7 @@ export class AdaptiveOrchestration{
    const url=new URL(String(p.scope_url));if(!['http:','https:'].includes(url.protocol)||url.username||url.password||url.search||url.hash)throw Error('scope_url需不含凭据、查询和片段的HTTP(S)应用入口');
    const principal=String(p.principal??'').trim(),kind=String(p.kind),roles=(Array.isArray(p.roles)?p.roles:[]).map(String).sort(),tenants=(Array.isArray(p.tenants)?p.tenants:[]).map(String).sort();
    if(!['identity','role','tenant','decryption','endpoint'].includes(kind)||!String(p.description??'').trim())throw Error('需要能力类型及已验证说明');
-   const scope=url.href,ref=String(p.session_ref??'');
-   if(ref&&(ref.includes('..')||ref.includes('\\')||ref.startsWith('/')||!ref.startsWith('i'+ctx.intentId+'/')))throw Error('session_ref只能引用当前意图的相对产物路径，不传Cookie/token正文');
+   const scope=url.href,ref=normalizeSessionRef(Number(ctx.intentId),p.session_ref);
    const key=digest([scope,principal,roles,tenants]),existing=(await c.query('SELECT * FROM task_capabilities WHERE task_id=$1 AND kind=$2 AND context_key=$3 FOR UPDATE',[t.id,kind,key])).rows[0];
    if(existing&&existing.state==='active')return {capability_id:Number(existing.id),followup_intent_id:Number(existing.followup_intent_id),created:false};
    const row=(await c.query("INSERT INTO task_capabilities(task_id,kind,context_key,scope_url,principal,description,evidence_id,source_intent_id,session_ref) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(task_id,kind,context_key) DO UPDATE SET state='active',revision=task_capabilities.revision+1,description=EXCLUDED.description,evidence_id=EXCLUDED.evidence_id,source_intent_id=EXCLUDED.source_intent_id,session_ref=EXCLUDED.session_ref,updated_at=now() RETURNING *",[t.id,kind,key,scope,principal,String(p.description),p.evidence_id,ctx.intentId,ref])).rows[0];
@@ -171,7 +183,7 @@ export class AdaptiveOrchestration{
   });
  }
  async seed(){
-  const descriptions:Record<string,string>={orchestration_state:'读取当前任务能力、依赖、冲突、修订和独立漏洞复核状态。',publish_capability:'发布已经验证的新身份/角色/租户/解密或接口能力，生成高优先级增量业务检查；不传明文会话凭据。',invalidate_capability:'用新observed事实标记身份/会话等能力失效，阻止依赖方向，保留原证据。',record_assertion:'用observed事实登记结构化断言，同上下文矛盾自动派独立校准。',resolve_conflict:'用独立证据说明上下文差异或证据不足，不强制推翻事实。',correct_fact:'用不同意图取得的新证据修订旧事实，保留原文并标记下游待复核。',verification_context:'读取当前意图唯一关联的独立漏洞复核作业。',submit_finding_verification:'保存独立复核结论；verified必须有当前复核意图当前attempt实际完成并取得的三条执行回执，以及在其后取得的基线/证明/负对照三个新observed事实。',finish_intent:'保存证据后收口当前意图，停止后续工具动作，释放槽位由宿主完成。'};
+  const descriptions:Record<string,string>={orchestration_state:'读取当前任务能力、依赖、冲突、修订和独立漏洞复核状态。',publish_capability:'发布已经验证的新身份/角色/租户/解密或接口能力，生成高优先级增量业务检查；session_ref 传当前意图内会话文件路径（如 evidence/sessions/user.cookie.txt，宿主自动补全 i<当前意图ID>/ 前缀），禁止传 Cookie/token 正文。',invalidate_capability:'用新observed事实标记身份/会话等能力失效，阻止依赖方向，保留原证据。',record_assertion:'用observed事实登记结构化断言，同上下文矛盾自动派独立校准。',resolve_conflict:'用独立证据说明上下文差异或证据不足，不强制推翻事实。',correct_fact:'用不同意图取得的新证据修订旧事实，保留原文并标记下游待复核。',verification_context:'读取当前意图唯一关联的独立漏洞复核作业。',submit_finding_verification:'保存独立复核结论；verified必须有当前复核意图当前attempt实际完成并取得的三条执行回执，以及在其后取得的基线/证明/负对照三个新observed事实。',finish_intent:'保存证据后收口当前意图，停止后续工具动作，释放槽位由宿主完成。'};
   descriptions.finish_intent='提交当前意图的结构化验收结果：complete需acceptance与当前attempt有效证据，且不能有next_step、blockers或本意图未解决问题；partial需next_step；blocked需blockers。仅保存收尾不代表完成。提交后停止工具动作并输出最后摘要。';
   for(const key of ADAPTIVE_TOOLS){
    if((await this.pool.query('SELECT 1 FROM tools WHERE key=$1 AND NOT system',[key])).rowCount)throw Error('编排工具与自定义工具冲突');
@@ -180,7 +192,7 @@ export class AdaptiveOrchestration{
   const str={type:'string'},num={type:'integer',minimum:1},list={type:'array',items:num,maxItems:32};
   const specs:Record<string,{fields:Record<string,unknown>;required:string[];run:(p:any,ctx:ToolContext)=>Promise<unknown>}>={
    orchestration_state:{fields:{},required:[],run:async(_p,ctx)=>{if(!ctx.taskId)throw Error('需要任务上下文');return this.state(ctx.taskId);}},
-   publish_capability:{fields:{kind:{type:'string',enum:['identity','role','tenant','decryption','endpoint']},scope_url:str,principal:str,roles:{type:'array',items:str,maxItems:20},tenants:{type:'array',items:str,maxItems:20},description:str,evidence_id:num,session_ref:str},required:['kind','scope_url','description','evidence_id'],run:(p,c)=>this.publish(c,p)},
+   publish_capability:{fields:{kind:{type:'string',enum:['identity','role','tenant','decryption','endpoint']},scope_url:str,principal:str,roles:{type:'array',items:str,maxItems:20},tenants:{type:'array',items:str,maxItems:20},description:str,evidence_id:num,session_ref:{type:'string',description:'当前意图内会话文件路径，如 evidence/sessions/user.cookie.txt；宿主自动补全 i<当前意图ID>/ 前缀；禁止 Cookie/token 正文'}},required:['kind','scope_url','description','evidence_id'],run:(p,c)=>this.publish(c,p)},
    invalidate_capability:{fields:{capability_id:num,evidence_id:num,reason:str},required:['capability_id','evidence_id','reason'],run:(p,c)=>this.invalidate(c,p)},
    record_assertion:{fields:{context_key:str,subject:str,predicate:str,value:{},fact_id:num},required:['context_key','subject','predicate','value','fact_id'],run:(p,c)=>this.assertion(c,p)},
    resolve_conflict:{fields:{conflict_id:num,evidence_id:num,outcome:{type:'string',enum:['different_context','inconclusive']},reason:str},required:['conflict_id','evidence_id','outcome','reason'],run:(p,c)=>this.resolveConflict(c,p)},
@@ -197,5 +209,5 @@ export class AdaptiveOrchestration{
  }
 }
 
-export const ADAPTIVE_WORKER_GUIDANCE='\n【自适应编排】身份、角色、租户、可用解密链或新业务面已经真实验证时，立即publish_capability交接scope_url、主体、证据和相对会话文件；不能只在摘要写IDENTITY_READY。complete_identity_attempt为established时带实际应用scope_url，宿主原子交接。登录后重新读取菜单/接口目录/业务模型，区分匿名与当前身份上下文。对会影响规划的关键事实，用record_assertion写明确的应用/主体/环境状态上下文和结构化属性；矛盾需独立校准，不反复猜测。意图含verification_id时先verification_context，实际执行并独立取得基线、证明和负对照，再submit_finding_verification；verified必须分别提供baseline_id/proof_id/control_id三个新事实，且每个事实都要在其对应执行回执（本意图当前attempt实际完成、非后台/非失败的execution receipt）之后取得：可用execution_ids按baseline、proof、control顺序引用三条tool_call_id，省略时按事实取得时间自动匹配最近三条有效回执；无法满足则提交needs_evidence。不能用原Worker事实自证或重复report_finding。旧事实标记requires_review/superseded时不能继续作为执行前置，改用有效证据。\n【待跟进问题】当前意图之外仍需解释的线索，使用record_fact.follow_up={question,next_step}明确交接，不只埋在摘要中；pending与dispatched均属未解决问题；派发不代表回答。用resolve_follow_up引用实际证据逐项回答当前意图接手或产生的问题，确需交给后继时提交partial及next_step，Planner实际接续或重派。\n【执行结果契约】结束前必须调用finish_intent提交outcome与summary。complete必须说明acceptance如何满足当前意图的stop_condition/交付要求，并提供当前attempt产生或重新确认的有效observed事实或发现evidence_ids；complete不能带next_step、blockers或未解决问题。允许在当前问题与用户授权内执行合理必要的连续子步骤；局部观察、正常结束会话和成功保存总结都不是验收完成。尚有工作用partial并写next_step，缺少必要条件用blocked并写blockers；先用save_worker_checkpoint保存进度与证据。预算到点只保存已有结果，不把预算中断改称完成。无参数旧调用只能保存为待复审，不能完成意图。提交后输出最后摘要，不再执行工具或空转等待知识更新。';
+export const ADAPTIVE_WORKER_GUIDANCE='\n【自适应编排】身份、角色、租户、可用解密链或新业务面已经真实验证时，立即publish_capability交接scope_url、主体、证据和会话文件（session_ref 传当前意图内相对路径如 evidence/sessions/user.cookie.txt，宿主自动补全 i<当前意图ID>/ 前缀，禁止传 Cookie/token 正文）；不能只在摘要写IDENTITY_READY。complete_identity_attempt为established时带实际应用scope_url，宿主原子交接。登录后重新读取菜单/接口目录/业务模型，区分匿名与当前身份上下文。对会影响规划的关键事实，用record_assertion写明确的应用/主体/环境状态上下文和结构化属性；矛盾需独立校准，不反复猜测。意图含verification_id时先verification_context，实际执行并独立取得基线、证明和负对照，再submit_finding_verification；verified必须分别提供baseline_id/proof_id/control_id三个新事实，且每个事实都要在其对应执行回执（本意图当前attempt实际完成、非后台/非失败的execution receipt）之后取得：可用execution_ids按baseline、proof、control顺序引用三条tool_call_id，省略时按事实取得时间自动匹配最近三条有效回执；无法满足则提交needs_evidence。不能用原Worker事实自证或重复report_finding。旧事实标记requires_review/superseded时不能继续作为执行前置，改用有效证据。\n【待跟进问题】当前意图之外仍需解释的线索，使用record_fact.follow_up={question,next_step}明确交接，不只埋在摘要中；pending与dispatched均属未解决问题；派发不代表回答。用resolve_follow_up引用实际证据逐项回答当前意图接手或产生的问题，确需交给后继时提交partial及next_step，Planner实际接续或重派。\n【执行结果契约】结束前必须调用finish_intent提交outcome与summary。complete必须说明acceptance如何满足当前意图的stop_condition/交付要求，并提供当前attempt产生或重新确认的有效observed事实或发现evidence_ids；complete不能带next_step、blockers或未解决问题。允许在当前问题与用户授权内执行合理必要的连续子步骤；局部观察、正常结束会话和成功保存总结都不是验收完成。尚有工作用partial并写next_step，缺少必要条件用blocked并写blockers；先用save_worker_checkpoint保存进度与证据。预算到点只保存已有结果，不把预算中断改称完成。无参数旧调用只能保存为待复审，不能完成意图。提交后输出最后摘要，不再执行工具或空转等待知识更新。';
 export const ADAPTIVE_PLANNER_GUIDANCE='\n【自适应调度与校准】读取adaptive状态和orchestration_state。关键突破由宿主生成高优先级增量测绘意图，不重复派同一能力的身份获取工作。新意图可用depends_on/requires_capabilities表达已知前置；无需硬性保留固定数量Worker，按可执行独立方向并发。优先解除依赖和新解锁业务面，保留独立公开面；不要把匿名阶段阴性当作登录后覆盖。将增量测绘结果关联业务系统business_system_id，按主体/对象/状态转换派后续方向。对冲突事实先独立最小对照，复核新证据后correct_fact；下游待复核项不能当完成覆盖。独立漏洞复核与报告整理分开，verified需新基线/证明/负对照；未复现不等于已修复。未完成工作用resume_intent接续；已验收方向存在验证缺口、方法变化或上下文变化时，用add_intent.recheck说明具体理由与下一步，同一复核幂等去重。';
