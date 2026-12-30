@@ -42,6 +42,32 @@ interface Capture {
   cacheRead: number;
   cacheWrite: number;
   error?: string;
+  finishCall?: { toolCallId?: string; args: unknown };
+  finishIntent?: { outcome?: string; summary?: string; message?: string };
+}
+function objectValue(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+  if (typeof value !== "string") return undefined;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+/** Recover the accepted finish_intent result when Pi stops immediately after the tool call. */
+export function parseFinishIntent(args: unknown, result: unknown) {
+  const clean = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
+  const a = objectValue(args) ?? {};
+  const r = objectValue(text((result as any)?.content ?? result)) ?? objectValue(result) ?? {};
+  return {
+    outcome: clean(a.outcome) ?? clean(r.outcome),
+    summary: clean(a.summary),
+    message: clean(r.message),
+  };
+}
+export function finishIntentResultText(finish: { outcome?: string; summary?: string; message?: string }) {
+  return `意图已结束${finish.outcome ? `（${finish.outcome}）` : ""}${finish.summary ? `：${finish.summary}` : finish.message ? `：${finish.message}` : ""}`;
 }
 export interface ProjectionOptions {
   runId?: string;
@@ -128,7 +154,7 @@ async function emitEvent(c: PoolClient, row: any, state: Capture) {
   switch (ev.type) {
     case "agent_start":
       await flush();
-      state = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+      state = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, finishCall: undefined, finishIntent: undefined };
       break;
     case "message_end": {
       const m = ev.message;
@@ -162,16 +188,35 @@ async function emitEvent(c: PoolClient, row: any, state: Capture) {
           tool_use_id: ev.toolCallId,
           summary: ev.toolName + " " + firstLine(detail, 200),
         });
+        state.finishCall =
+          ev.toolName === "finish_intent"
+            ? { toolCallId: typeof ev.toolCallId === "string" ? ev.toolCallId : undefined, args: ev.args }
+            : undefined;
       }
       break;
-    case "tool_execution_end":
+    case "tool_execution_end": {
       await flush();
-      await emit("tool_result", text(ev.result?.content ?? ev.result), {
+      const toolDetail = text(ev.result?.content ?? ev.result);
+      await emit("tool_result", toolDetail, {
         tool: ev.toolName,
         tool_use_id: ev.toolCallId,
         is_error: !!ev.isError,
       });
+      if (ev.toolName !== "finish_intent") {
+        state.finishCall = undefined;
+        if (!ev.isError) state.finishIntent = undefined;
+      } else {
+        const call = state.finishCall;
+        if (ev.isError) {
+          state.finishIntent = undefined;
+        } else {
+          const parsed = parseFinishIntent(call?.args, ev.result);
+          state.finishIntent = parsed.outcome || parsed.summary || parsed.message ? parsed : undefined;
+        }
+        state.finishCall = undefined;
+      }
       break;
+    }
     case "agent_end": {
       const last = (ev.messages ?? []).filter((m: any) => m.role === "assistant").at(-1);
       const final = text(last?.content).trim();
@@ -179,9 +224,12 @@ async function emitEvent(c: PoolClient, row: any, state: Capture) {
       await flush();
       const error = last?.errorMessage ?? state.error,
         aborted = last?.stopReason === "aborted";
-      await emit("result", final || (error ? String(error) : aborted ? "执行已中止" : "（无文本输出）"), {
+      const finish = !final && !error && !aborted ? state.finishIntent : undefined;
+      const fallback = finish ? finishIntentResultText(finish) : "（无文本输出）";
+      await emit("result", final || (error ? String(error) : aborted ? "执行已中止" : fallback), {
         ...usage(),
         is_error: !!error && !aborted,
+        ...(finish ? { metadata: { from_finish_intent: true, outcome: finish.outcome } } : {}),
       });
       break;
     }
