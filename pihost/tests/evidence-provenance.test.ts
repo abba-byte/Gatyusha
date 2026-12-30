@@ -69,6 +69,27 @@ test('asset locator failures report cited receipt targets and correction options
  });
 });
 
+test('omitted asset_ids auto-match task assets from receipt URLs and anchor the fact',async()=>{
+ const writes:unknown[][]=[],anchors:unknown[][]=[];
+ const db={query:async(sql:string,args:unknown[])=>{
+  if(sql.includes('FROM tool_calls'))return {rows:[{id:41,tool_key:'http_request',params:{url:'https://sample.test/item',method:'GET'},result:'ok',is_error:false,finished_at:'2026-12-04T00:00:00Z',business_id:'task-1-intent-4'}]};
+  if(sql.includes('JOIN target t'))return {rows:[{id:3,url:'https://sample.test/item',domain:'sample.test'},{id:4,url:'https://sample.test/other',domain:'sample.test'}]};
+  if(sql.startsWith('INSERT INTO asset_test_evidence')){writes.push(args);return {rows:[]};}
+  if(sql.startsWith('INSERT INTO exploration_anchors')){anchors.push(args);return {rows:[]};}
+  throw new Error('Unexpected query: '+sql.slice(0,60));
+ }} as unknown as Pick<PoolClient,'query'>;
+ const fact={confidence:'observed',evidence:'GET /item 200 ok',validation:{tool_call_ids:[41]}};
+ await recordAssetTestEvidence(db,1,10,fact,[]);
+ assert.equal(writes.length,1);assert.deepEqual(writes[0]?.slice(0,4),[1,3,10,41]);
+ assert.equal(anchors.length,1);assert.deepEqual(anchors[0],[10,3]);
+ const noMatch={query:async(sql:string)=>{
+  if(sql.includes('FROM tool_calls'))return {rows:[{id:41,tool_key:'http_request',params:{url:'https://sample.test/unmatched'},result:'ok',is_error:false,finished_at:'2026-12-04T00:00:00Z',business_id:'task-1-intent-4'}]};
+  if(sql.includes('JOIN target t'))return {rows:[{id:3,url:'https://sample.test/item',domain:'sample.test'}]};
+  throw new Error('should not write');
+ }} as unknown as Pick<PoolClient,'query'>;
+ await recordAssetTestEvidence(noMatch,1,10,fact,[]);
+});
+
 test('inventory and inferred facts never produce tested receipts',async()=>{
  let queries=0;
  const db={query:async()=>{queries++;return {rows:[]};}} as unknown as Pick<PoolClient,'query'>;

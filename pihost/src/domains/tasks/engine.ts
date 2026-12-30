@@ -241,7 +241,7 @@ export class TaskEngine {
       const task=(await controlPool(this.pool).query("SELECT status,paused,queued FROM tasks WHERE id=$1 AND deleted_at IS NULL",[id])).rows[0];
       if(!task||task.paused||task.queued||!['created','running'].includes(task.status))return;
       if(this.runs.has(id)){
-        this.notify(id);
+        this.notify(id,{plannable:false});
         const catalog=await this.modeling.catalog(id),revision=JSON.stringify(catalog);
         for(const work of this.work.values())if(work.taskId===id&&!work.abort.signal.aborted&&work.modelingRevision!==revision){
           const update='[业务模型后台更新，补充线索；测试继续执行]\n'+revision;
@@ -362,15 +362,18 @@ export class TaskEngine {
       run.execution = new AbortController();run.paused = false;this.notify(id);
     }).catch(async error=>{console.error('[engine] resume failed',error);await this.pool.query("UPDATE tasks SET paused=true,queued=false WHERE id=$1 AND deleted_at IS NULL AND status IN('created','running','paused')",[id]);await this.emit(id,'android_resume_blocked',{message:String(error)});});
   }
-  notify(id: number): void {
+  notify(id: number, options?: {plannable?: boolean}): void {
     const run = this.runs.get(id);
     if (!run) return;
+    // Ordinary cache/fingerprint/modeling refreshes should not burn a full
+    // Planner round; the next real work change or heartbeat will pick them up.
+    if (options?.plannable === false) return;
     run.pending = true;
     run.lastNotifyAt = Date.now();
   }
   async notifyFingerprints(taskId:number,change?:FingerprintChange):Promise<void>{
     await this.deps.pocs?.refresh(taskId);
-    this.notify(taskId);if(!change||!this.deps.fingerprints)return;
+    this.notify(taskId,{plannable:false});if(!change||!this.deps.fingerprints)return;
     for(const [intentId,work] of this.work){if(work.taskId!==taskId||work.finishing||work.abort.signal.aborted||(work.fingerprintRevision??-1)>=change.revision)continue;
       const summary=await this.deps.fingerprints.summary(taskId,intentId);
       const relevant=change.intentId===intentId||summary.focus?.asset_ids?.includes(change.assetId??0)||summary.focus?.urls?.some(url=>relatedFingerprintURL(url,change.url))||summary.observations.some(o=>relatedFingerprintURL(o.url,change.url));
@@ -381,7 +384,7 @@ export class TaskEngine {
     }
   }
   async notifyPocs(taskId:number):Promise<void>{
-    this.notify(taskId);if(!this.deps.pocs)return;
+    this.notify(taskId,{plannable:false});if(!this.deps.pocs)return;
     for(const [intentId,work] of this.work){if(work.taskId!==taskId||work.finishing||work.abort.signal.aborted)continue;
       const summary=await this.deps.pocs.summary(taskId,intentId);
       if(!summary.enabled||(work.pocRevision??-1)>=summary.revision)continue;
@@ -1029,14 +1032,14 @@ export class TaskEngine {
       const reviewDue=!!review&&(Date.now()>=new Date(review.next_attempt_at).getTime()||review.model_revision!==review.current_model_revision);
       const loginReview=!!(await this.pool.query("SELECT 1 FROM android_login_assistance WHERE task_id=$1 AND state='resumed' AND revision IS DISTINCT FROM planner_delivered_revision",[run.taskId])).rowCount;
       const pocRetry=await this.deps.pocs?.retryDue?.(run.taskId)??false;
-      const debouncing=run.pending&&!reviewDue&&!loginReview&&!pocRetry&&Date.now()<nextHeartbeat&&run.lastNotifyAt>0&&Date.now()-run.lastNotifyAt<4000;
+      const debouncing=run.pending&&!reviewDue&&!loginReview&&!pocRetry&&Date.now()<nextHeartbeat&&run.lastNotifyAt>0&&Date.now()-run.lastNotifyAt<6000;
       if(!run.paused&&!row.paused&&debouncing){await this.wait(run,250);continue;}
       if (!run.paused && !row.paused && (run.pending || reviewDue || loginReview || pocRetry || Date.now() >= nextHeartbeat)) {
         // A single planner consumes all edges; workers never run a planner session.
         await this.wait(run, 3000);
         // Coalesce a burst of worker writes into one quiet-window planning tick (bounded wait).
         for(let i=0;i<32&&!this.settling.has(run.taskId);i++){
-          const quietLeft=run.lastNotifyAt>0?4000-(Date.now()-run.lastNotifyAt):0;
+          const quietLeft=run.lastNotifyAt>0?6000-(Date.now()-run.lastNotifyAt):0;
           if(quietLeft<=0)break;
           await this.wait(run,250);
         }

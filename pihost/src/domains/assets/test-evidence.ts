@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import type {PoolClient} from 'pg';
 import {isExecutionEvidenceTool} from '../../storage/tool-receipt.ts';
 import {hostsEquivalent} from './host-aliases.ts';
+import statements from './asset-context-sql.json' with {type:'json'};
 
 type Row=Record<string,any>;
 export function receiptExecutionComplete(result:unknown,params:Row={}):boolean{
@@ -117,14 +118,25 @@ export function receiptTargetsAsset(params:unknown,asset:Row):boolean{
 export async function recordAssetTestEvidence(db:Pick<PoolClient,'query'>,taskId:number,factId:number,payload:Row,assetIds:number[]):Promise<void>{
  const ids=validationReceiptIds(payload.validation);if(!ids.length)return;
  if(payload.confidence!=='observed'||typeof payload.evidence!=='string'||!payload.evidence.trim())throw new Error('计入实测覆盖需要confidence=observed和非空evidence');
- if(!assetIds.length)throw new Error('计入实测覆盖必须提供 asset_ids。请先用 list_assets 查出本次实际测试的资产 id（取返回项的 id 字段），不要填 url、域名或探索节点 id；若本次只是查阅资料或读写图谱，请不要提供 validation，按观察记录写入。');
  const receipts=(await db.query(`SELECT c.id,c.tool_key,c.params,c.result,c.is_error,c.finished_at,c.business_id,c.business_kind
    FROM tool_calls c WHERE c.id=ANY($2::bigint[]) AND c.finished_at IS NOT NULL AND NOT c.is_error AND c.result IS NOT NULL
    AND (c.business_id='task-'||$1::text OR c.business_id LIKE 'task-'||$1::text||'-%'
     OR EXISTS(SELECT 1 FROM conversations owner WHERE owner.task_id=$1::bigint AND c.business_id='conv-'||owner.id::text))`,[taskId,ids])).rows;
  if(receipts.length!==ids.length||receipts.some(r=>!isExecutionEvidenceTool(r.tool_key)||!receiptExecutionComplete(r.result,r.params)))throw new Error('覆盖证据须引用本任务已完成、成功的执行工具回执，不能引用清单/图谱/记录工具或仍在后台运行的命令');
- const assets=(await db.query('SELECT id,url,domain,ip,root_domain,app_name FROM assets WHERE id=ANY($1::bigint[])',[assetIds])).rows;
- if(assets.length!==assetIds.length)throw new Error('实测asset_ids包含不存在的资产');
+ const explicit=assetIds.length>0;
+ let assets:Row[];
+ if(explicit){
+  assets=(await db.query('SELECT id,url,domain,ip,root_domain,app_name FROM assets WHERE id=ANY($1::bigint[])',[assetIds])).rows;
+  if(assets.length!==assetIds.length)throw new Error('实测asset_ids包含不存在的资产');
+ }else{
+  // Host-side auto matching: when asset_ids is omitted, derive coverage from
+  // the actual URLs requested by the cited receipts among this task's assets.
+  const taskAssets=(await db.query(`WITH ${statements.scopeTargetCTE}
+    SELECT a.id,a.url,a.domain,a.ip,a.root_domain,a.app_name
+    FROM assets a JOIN target t ON t.id=a.id ORDER BY a.id`,[taskId])).rows;
+  assets=taskAssets.filter(asset=>receipts.some(receipt=>receiptTargetsAsset(receipt.params,asset)));
+  if(!assets.length)return;
+ }
  for(const asset of assets){
   const matching=receipts.filter(r=>receiptTargetsAsset(r.params,asset));
   if(!matching.length){
@@ -133,12 +145,13 @@ export async function recordAssetTestEvidence(db:Pick<PoolClient,'query'>,taskId
     const targets=receiptVisibleTargets(receipt.params);
     return `#${receipt.id}(${receipt.tool_key})→${targets.length?targets.slice(0,3).join('、'):'未识别到目标 URL'}`;
    }).join('；');
-   throw new Error(`资产定位符校验失败：资产 ${locator}（id=${asset.id}）在 validation.tool_call_ids 引用的回执参数中没有任何定位符：回执的请求参数里必须出现该资产的 url、域名或 ip（127.0.0.1 与 172.18.0.1 等别名视为同一目标）。本次引用回执实际可见目标：${observed}。请把 asset_ids 收缩为这些回执实际命中的资产，或为 ${locator} 改引用真正请求它的执行回执（Bash 请把完整 URL 或可解析的变量如 H=http://host:port 后 $H/path 写入命令，或改用 http_request）；计分/提交回执、records/清单查询回执、负对照或随机路径回执不能证明目标业务资产；若本事实只是提交或资料记录，请去掉相应 asset_ids 或 validation，作为观察记录保存。`);
+   throw new Error(`资产定位符校验失败：资产 ${locator}（id=${asset.id}）在 validation.tool_call_ids 引用的回执参数中没有任何定位符：回执的请求参数里必须出现该资产的 url、域名或 ip（127.0.0.1 与 172.18.0.1 等别名视为同一目标）。本次引用回执实际可见目标：${observed}。显式传入 asset_ids 时必须与引用回执实际命中的资产一致：请去掉 asset_ids 让宿主按回执自动匹配，或收缩 asset_ids/改引用真正请求它的执行回执；计分/提交回执、records/清单查询回执、负对照或随机路径回执不能证明目标业务资产；若本事实只是提交或资料记录，请去掉 validation 作为观察记录保存。`);
   }
   for(const receipt of matching){
    const snapshot={id:String(receipt.id),tool:receipt.tool_key,business_id:receipt.business_id,finished_at:receipt.finished_at,params_sha256:createHash('sha256').update(JSON.stringify(receipt.params)).digest('hex')};
    await db.query(`INSERT INTO asset_test_evidence(task_id,asset_id,fact_id,tool_call_id,receipt_id,receipt)
     VALUES($1,$2,$3,$4,$4,$5::jsonb) ON CONFLICT(task_id,asset_id,fact_id,receipt_id) DO NOTHING`,[taskId,asset.id,factId,receipt.id,JSON.stringify(snapshot)]);
   }
+  if(!explicit)await db.query('INSERT INTO exploration_anchors(node_id,asset_id) VALUES($1,$2) ON CONFLICT DO NOTHING',[factId,asset.id]);
  }
 }
