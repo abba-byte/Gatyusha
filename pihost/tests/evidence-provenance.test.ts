@@ -74,6 +74,7 @@ test('omitted asset_ids auto-match task assets from receipt URLs and anchor the 
  const db={query:async(sql:string,args:unknown[])=>{
   if(sql.includes('FROM tool_calls'))return {rows:[{id:41,tool_key:'http_request',params:{url:'https://sample.test/item',method:'GET'},result:'ok',is_error:false,finished_at:'2026-12-04T00:00:00Z',business_id:'task-1-intent-4'}]};
   if(sql.includes('JOIN target t'))return {rows:[{id:3,url:'https://sample.test/item',domain:'sample.test'},{id:4,url:'https://sample.test/other',domain:'sample.test'}]};
+  if(sql.includes('FOR KEY SHARE'))return {rows:[{id:3},{id:4}]};
   if(sql.startsWith('INSERT INTO asset_test_evidence')){writes.push(args);return {rows:[]};}
   if(sql.startsWith('INSERT INTO exploration_anchors')){anchors.push(args);return {rows:[]};}
   throw new Error('Unexpected query: '+sql.slice(0,60));
@@ -90,6 +91,21 @@ test('omitted asset_ids auto-match task assets from receipt URLs and anchor the 
  await recordAssetTestEvidence(noMatch,1,10,fact,[]);
 });
 
+test('auto-matched assets removed before anchor write are skipped without failing the fact',async()=>{
+ const writes:unknown[][]=[],anchors:unknown[][]=[];
+ const db={query:async(sql:string,args:unknown[])=>{
+  if(sql.includes('FROM tool_calls'))return {rows:[{id:41,tool_key:'http_request',params:{url:'https://sample.test/item'},result:'ok',is_error:false,finished_at:'2026-12-04T00:00:00Z',business_id:'task-1-intent-4'}]};
+  if(sql.includes('JOIN target t'))return {rows:[{id:3,url:'https://sample.test/item',domain:'sample.test'},{id:4,url:'https://sample.test/item',domain:'sample.test'}]};
+  if(sql.includes('FOR KEY SHARE'))return {rows:[{id:3}]};
+  if(sql.startsWith('INSERT INTO asset_test_evidence')){writes.push(args);return {rows:[]};}
+  if(sql.startsWith('INSERT INTO exploration_anchors')){anchors.push(args);return {rows:[]};}
+  throw new Error('Unexpected query: '+sql.slice(0,60));
+ }} as unknown as Pick<PoolClient,'query'>;
+ await recordAssetTestEvidence(db,1,10,{confidence:'observed',evidence:'GET /item 200 ok',validation:{tool_call_ids:[41]}},[]);
+ assert.equal(writes.length,1);assert.equal(Number(writes[0]?.[1]),3);
+ assert.equal(anchors.length,1);assert.equal(Number(anchors[0]?.[1]),3);
+});
+
 test('inventory and inferred facts never produce tested receipts',async()=>{
  let queries=0;
  const db={query:async()=>{queries++;return {rows:[]};}} as unknown as Pick<PoolClient,'query'>;
@@ -104,8 +120,8 @@ test('an observed non-HTTP execution can support only the asset present in its c
  const writes:unknown[][]=[];let successful=true,tool='Bash',locator='sample.test';
  const db={query:async(sql:string,args:unknown[])=>{
   if(sql.includes('FROM tool_calls'))return {rows:successful?[{id:21,tool_key:tool,params:{command:'inspect '+locator},result:'observed local fixture',is_error:false,finished_at:'2026-12-04T00:00:00Z',business_id:'task-1-intent-4'}]:[]};
-  if(sql.includes('FROM assets'))return {rows:[{id:3,url:'https://sample.test/item'}]};
   if(sql.startsWith('INSERT')){writes.push(args);return {rows:[]};}
+  if(sql.includes('FROM assets'))return {rows:[{id:3,url:'https://sample.test/item'}]};
   throw new Error('Unexpected query');
  }} as unknown as Pick<PoolClient,'query'>;
  const fact={confidence:'observed',evidence:'inspect command and output',validation:{tool_call_ids:[21]}};

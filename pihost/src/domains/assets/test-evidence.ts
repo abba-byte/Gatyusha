@@ -137,6 +137,16 @@ export async function recordAssetTestEvidence(db:Pick<PoolClient,'query'>,taskId
   assets=taskAssets.filter(asset=>receipts.some(receipt=>receiptTargetsAsset(receipt.params,asset)));
   if(!assets.length)return;
  }
+ // Revalidate under a row share lock in this transaction so a concurrent asset
+ // delete cannot slip between matching and writing evidence/anchors.
+ const lockedIds=new Set((await db.query('SELECT id FROM assets WHERE id=ANY($1::bigint[]) ORDER BY id FOR KEY SHARE',[assets.map(asset=>Number(asset.id))])).rows.map(row=>Number(row.id)));
+ if(explicit&&assets.some(asset=>!lockedIds.has(Number(asset.id))))throw new Error('实测asset_ids包含不存在的资产');
+ if(!explicit&&assets.some(asset=>!lockedIds.has(Number(asset.id)))){
+  const vanished=assets.filter(asset=>!lockedIds.has(Number(asset.id))).map(asset=>Number(asset.id));
+  console.warn('[asset-evidence] skipped concurrently removed assets',vanished.join(','));
+ }
+ assets=assets.filter(asset=>lockedIds.has(Number(asset.id)));
+ if(!assets.length)return;
  for(const asset of assets){
   const matching=receipts.filter(r=>receiptTargetsAsset(r.params,asset));
   if(!matching.length){
@@ -150,8 +160,8 @@ export async function recordAssetTestEvidence(db:Pick<PoolClient,'query'>,taskId
   for(const receipt of matching){
    const snapshot={id:String(receipt.id),tool:receipt.tool_key,business_id:receipt.business_id,finished_at:receipt.finished_at,params_sha256:createHash('sha256').update(JSON.stringify(receipt.params)).digest('hex')};
    await db.query(`INSERT INTO asset_test_evidence(task_id,asset_id,fact_id,tool_call_id,receipt_id,receipt)
-    VALUES($1,$2,$3,$4,$4,$5::jsonb) ON CONFLICT(task_id,asset_id,fact_id,receipt_id) DO NOTHING`,[taskId,asset.id,factId,receipt.id,JSON.stringify(snapshot)]);
+    SELECT $1,a.id,$3,$4,$4,$5::jsonb FROM assets a WHERE a.id=$2 ON CONFLICT(task_id,asset_id,fact_id,receipt_id) DO NOTHING`,[taskId,asset.id,factId,receipt.id,JSON.stringify(snapshot)]);
   }
-  if(!explicit)await db.query('INSERT INTO exploration_anchors(node_id,asset_id) VALUES($1,$2) ON CONFLICT DO NOTHING',[factId,asset.id]);
+  if(!explicit)await db.query('INSERT INTO exploration_anchors(node_id,asset_id) SELECT $1,a.id FROM assets a WHERE a.id=$2 ON CONFLICT DO NOTHING',[factId,asset.id]);
  }
 }

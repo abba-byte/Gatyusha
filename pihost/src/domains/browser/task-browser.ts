@@ -15,6 +15,7 @@ import type { AssetsService } from "../assets/service.ts";
 import type { TrafficRuntime } from "../traffic/runtime.ts";
 import type { TrafficProxy } from "../traffic/proxy.ts";
 import type { ToolContext } from "../tools/gate.ts";
+import { ToolError } from "../tools/errors.ts";
 
 const LOGIN_WAIT_KEY="settings.browser_login_wait_seconds",DEFAULT_LOGIN_WAIT_SECONDS=300,MIN_LOGIN_WAIT_SECONDS=30,MAX_LOGIN_WAIT_SECONDS=1800;
 
@@ -114,7 +115,7 @@ export class TaskBrowsers {
   private async open(ctx:ToolContext,url:URL,identityName?:string,name?:string){
     const taskId=ctx.taskId!,key=taskId+':'+randomUUID();
     if(this.shutdownRequested||this.closing.has(taskId))throw new Error("任务浏览器正在关闭");
-    if(this.sessions.size+this.starting.size>=3)throw new Error("浏览器环境并发已满，请关闭空闲环境后重试");
+    if(this.sessions.size+this.starting.size>=3)throw new ToolError("浏览器环境并发已满，请关闭空闲环境后重试",{errorCode:"resource_busy",retryable:true});
     const starting=this.create(ctx,url,identityName);this.starting.set(key,starting);
     try{
       const s=await starting;
@@ -372,18 +373,18 @@ export class TaskBrowsers {
     return undefined;
   }
   private async performTab(s:Session,t:Tab,action:string,params:Record<string,unknown>){
-    if(s.busy)throw new Error('浏览器环境正在执行操作，请稍后重试');
+    if(s.busy)throw new ToolError('浏览器环境正在执行操作，请稍后重试',{errorCode:'resource_busy',retryable:true});
     s.page=t.page;return {...await this.perform(s,action,params),environment_id:s.id,tab_id:t.id};
   }
   async humanAction(taskId:number,id:string,action:string,params:Record<string,unknown>){
     await this.task(taskId,true);const s=this.find(taskId,id);
     if(action==='close_environment'){await this.remove(s);return {closed:true};}
     if(action==='rename'){s.name=String(params.name??'').trim().slice(0,50)||s.name;return {name:s.name};}
-    if(s.busy)throw new Error('浏览器环境正在执行操作，请稍后重试');
+    if(s.busy)throw new ToolError('浏览器环境正在执行操作，请稍后重试',{errorCode:'resource_busy',retryable:true});
     if(action==='new_tab'){
       if(s.tabs.size>=8)throw new Error('每个环境最多打开 8 个标签页');
       const url=webUrl(String(params.url));await this.allowed(taskId,url.origin,true);
-      if(s.busy)throw new Error('浏览器环境正在执行操作，请稍后重试');
+      if(s.busy)throw new ToolError('浏览器环境正在执行操作，请稍后重试',{errorCode:'resource_busy',retryable:true});
       let t:Tab;s.busy=true;
       try{t=this.attach(s,await s.context.newPage(),true);}finally{s.busy=false;}
       const p=t.page;
@@ -470,7 +471,7 @@ export class TaskBrowsers {
     }
     if(!s)throw new Error('请先 list 选择环境，或 open 打开浏览器');
     if(!s.shared||s.authLocked)return {status:'waiting_for_user',retryable:false,environment_id:s.id,message:'环境正在人工操作或登录，请继续其他独立检查，等待交接通知'};
-    if(s.busy)throw new Error('浏览器环境正在执行操作');
+    if(s.busy)throw new ToolError('浏览器环境正在执行操作',{errorCode:'resource_busy',retryable:true});
     if(openInNewTab&&!createdEnvironment)action='new_tab';
     let t=action==='new_tab'?undefined:params.tab_id?this.tab(s,String(params.tab_id)):ref&&ref.environment===s.id?s.tabs.get(ref.tab):undefined;
     if(action==='new_tab'||!t){
@@ -482,7 +483,7 @@ export class TaskBrowsers {
       }
     }
     if(t.human||t.worker&&t.worker!==ctx.businessId)return {status:'waiting_for_user',retryable:false,environment_id:s.id,tab_id:t.id,message:'标签页由用户或其他 Worker 操作，请选择空闲标签页'};
-    if(s.busy)throw new Error('浏览器环境正在执行操作');
+    if(s.busy)throw new ToolError('浏览器环境正在执行操作',{errorCode:'resource_busy',retryable:true});
     t.worker=ctx.businessId;this.workers.set(key,{environment:s.id,tab:t.id});
     if(action==='close'||action==='close_tab'){await t.page.close();this.workers.delete(key);return {closed:true};}
     if(action==='request_login'){

@@ -4,6 +4,7 @@ import {transientDatabaseError} from '../../db/recovery.ts';
 import {postgresText,prepareDatabaseJson} from '../../db/json.ts';
 import {inTaskNetwork} from '../network/context.ts';
 import {taskActions} from '../tasks/action-pause.ts';
+import {classifyToolFailure} from './errors.ts';
 /**
  * B06 工具/审批门 —— 单一注册与最终执行包装器。
  * 顺序铁律：可见性 → 参数校验 → 拦截策略 → 人工审批 → 执行 → 审计。
@@ -78,7 +79,7 @@ export interface ToolContext {
   /** Per-work steering hook, evaluated at the final side-effect boundary. */
   beforeExecute?(toolKey?:string,params?:Record<string,unknown>):Promise<void>;
   /** Per-work outcome hook used for deterministic repeated-call breaking. */
-  onToolOutcome?(toolKey:string,params:Record<string,unknown>,outcome:{status:string;error?:string}):Promise<void>|void;
+  onToolOutcome?(toolKey:string,params:Record<string,unknown>,outcome:import('./errors.ts').ToolOutcome):Promise<void>|void;
 }
 
 export interface InterceptRule {
@@ -190,8 +191,9 @@ export interface GateResult {
   error?: string;
   toolCallId?: number;
   approvalId?: number;
-  /** True when the call was not executed because a target resource slot was busy. */
+  /** True when the failure is transient and must not count as a deterministic repeated failure. */
   retryable?: boolean;
+  errorCode?: string;
 }
 
 export interface GateOptions {
@@ -371,7 +373,7 @@ async function runAdmittedTool(pool:Pool,toolKey:string,params:Record<string,unk
           const message=error.message;
           await pool.query("UPDATE tool_calls SET is_error=TRUE,error_text=$2 WHERE id=$1",[toolCallId,message]);
           await finishReview(pool,toolCallId,'not_executed',message);
-          return {status:'resource-busy',error:message,toolCallId,approvalId,retryable:true};
+          return {status:'resource-busy',error:message,toolCallId,approvalId,retryable:true,errorCode:'resource_busy'};
         }
         if(error instanceof ResourceLockAbortedError||ctx.signal?.aborted){
           await pool.query("UPDATE tool_calls SET is_error=TRUE,error_text='运行已取消' WHERE id=$1",[toolCallId]);
@@ -399,9 +401,10 @@ async function runAdmittedTool(pool:Pool,toolKey:string,params:Record<string,unk
     }
     return { status: "executed", output, toolCallId, approvalId };
   } catch (err) {
+    const failure=classifyToolFailure(err,ctx.signal?.aborted===true);
     await pool.query("UPDATE tool_calls SET is_error=TRUE,error_text=$2,preflight_ms=$3,execution_ms=$4,finished_at=now() WHERE id=$1", [toolCallId,postgresText(String(err)),(executionAt??Date.now())-invokedAt,executionAt===undefined?null:Date.now()-executionAt]);
     await finishReview(pool,toolCallId,'failed',String(err));
-    return { status: "blocked", error: String(err), toolCallId };
+    return { status: "blocked", error: String(err), toolCallId, retryable: failure.retryable, errorCode: failure.errorCode };
   } finally {
     if (lease) await lease.release().catch(error=>console.warn('[resource-locks] release failed',String(error)));
   }

@@ -37,7 +37,7 @@ export async function assembleTools(pool:Pool, keys:string[], ctx:ToolContext, g
           if((params[k]===undefined||params[k]===null||params[k]==='')&&['string','number','integer','boolean'].includes(String(p.type))&&p.default!==undefined)params[k]=p.default;
         const combined=ctx.signal&&signal?AbortSignal.any([ctx.signal,signal]):ctx.signal??signal;
         const result=await runTool(pool,key,params,{...ctx,signal:combined,nativeToolCallId},gate);
-        await ctx.onToolOutcome?.(key,params,{status:result.status,error:result.error});
+        await ctx.onToolOutcome?.(key,params,{status:result.status,error:result.error,errorCode:result.errorCode,retryable:result.retryable});
         if(result.status!=='executed')throw new Error(result.error??result.status);
         if((key.startsWith('android_')||key.startsWith('windows_'))&&(result.output as any)?.ok===false&&!['pending','unknown_outcome'].includes((result.output as any)?.state))throw new Error(JSON.stringify(result.output));
         const rich=result.output as {content?:unknown[];structuredContent?:unknown}|undefined;
