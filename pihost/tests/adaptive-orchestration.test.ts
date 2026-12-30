@@ -1,5 +1,5 @@
 import {IdentityAttempts} from '../src/domains/tasks/identity.ts';
-import {completeAchievedTask} from '../src/domains/tasks/completion.ts';
+import {completeAchievedTask} from '../src/domains/tasks/completion.ts';import {getCompletionReview,confirmCompletionReview} from '../src/domains/tasks/completion-review.ts';
 import {TaskArchives} from '../src/domains/tasks/archives.ts';
 import {mkdtemp,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import path from 'node:path';
 import {test,after} from 'node:test';import assert from 'node:assert/strict';
@@ -121,7 +121,7 @@ test('expired capabilities block old queued work even after renewal; periodic ca
  assert.equal(Number(await adaptive.checkpoint(tid,'snapshot-a')),Number(first));
  assert.equal(Number(await adaptive.checkpoint(tid,'snapshot-b')),Number(first));
 });
-test('goal completion waits for fresh independent verification; inconclusive review preserves source finding',async()=>{
+test('inconclusive review preserves source finding and does not auto-complete the task',async()=>{
  const {tid,source,ctx,fact}=await setup();
  const goal=await graph.addGoal(tid,{text:'fixture goal'});
  const f=await new FindingsService(pool,'/tmp/gatyusha-adaptive-fixture-dlq').record({task_id:tid,intent_id:source,name:'fixture needs review',vulnclass:'authorization',severity:'medium',summary:'unconfirmed source',evidence:'fixture only'});
@@ -130,7 +130,24 @@ test('goal completion waits for fresh independent verification; inconclusive rev
  assert.equal((await pool.query('SELECT status FROM explorations WHERE id=(SELECT exploration_id FROM tasks WHERE id=$1)',[tid])).rows[0].status,'open');
  const reviewer=Number(job.review_intent_id);await pool.query("UPDATE exploration_nodes SET state='running' WHERE id=$1",[reviewer]);
  await adaptive.submitVerification({...ctx,intentId:reviewer},{verdict:'needs_evidence',summary:'fixture prerequisite unavailable; original evidence retained',proof_ids:[]});
- assert.equal((await pool.query('SELECT verification_status FROM findings WHERE id=$1',[f.finding_id])).rows[0].verification_status,'needs_evidence');
+ const finding=(await pool.query('SELECT status,verification_status FROM findings WHERE id=$1',[f.finding_id])).rows[0];
+ assert.equal(finding.verification_status,'needs_evidence');
+ assert.notEqual(finding.status,'confirmed','inconclusive review must preserve the source finding without confirming it');
+ assert.equal(await completeAchievedTask(pool,tid),false,'an unverified finding cannot auto-complete the task');
+});
+test('goal completion requires a confirmed independent completion review',async()=>{
+ const {tid,source,fact}=await setup();
+ const goal=await graph.addGoal(tid,{text:'fixture goal'});
+ const proved=await graph.proveGoal(tid,goal,fact);
+ assert.equal(proved.allMet,true);
+ assert.equal(proved.completed,false,'goal proof alone must not complete the task before review');
+ assert.equal(await completeAchievedTask(pool,tid),false,'completion waits for independent review confirmation');
+ await pool.query("UPDATE exploration_nodes SET state='done' WHERE id=$1",[source]);
+ const review=await getCompletionReview(pool,tid);
+ assert.equal(review.required,true);
+ assert.ok(review.token);
+ const confirmation=await confirmCompletionReview(pool,tid,{token:review.token!,reason:'all fixture goals independently reviewed against observed evidence',evidence_ids:[fact],goal_reviews:[{goal_id:goal,request_quote:'local authorized fixture',acceptance:'fixture goal is proven by an observed fixture fact',evidence_ids:[fact],unresolved_items:[]}]});
+ assert.equal(confirmation.outcome,'achieved');
  assert.equal(await completeAchievedTask(pool,tid),true);
 });
 
