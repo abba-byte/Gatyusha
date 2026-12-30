@@ -30,7 +30,8 @@ import {ReverseRuntime} from '../reverse/runtime.ts';
 import {TrafficFlow,TRAFFIC_GUIDANCE} from '../traffic/flow.ts';
 import {CHECK_TOOLS,registerCheckTools} from '../traffic/check-tools.ts';
 import {taskProgress} from './progress.ts';
-import {runPlannerRound,compactPlannerContext,plannerRecoveryContext,plannerRecoveryPrompt,plannerRevisions,plannerMessages,plannerModelRevisionSQL,type PlannerOutcome,type PlannerPlan} from './planner-recovery.ts';
+import {runPlannerRound,plannerRevisions,plannerMessages,plannerModelRevisionSQL,type PlannerOutcome,type PlannerPlan,type PlannerPhaseReporter} from './planner-recovery.ts';
+import {buildPlannerStepState,executePlannerStep,parsePlannerDecision,plannerStepPrompt,PLANNER_STEP_SYSTEM_PROMPT} from './planner-step.ts';
 import {withPlannerRecovery} from '../llm/profile-wire.ts';
 import {registerFindingReadTools} from '../findings/tools.ts';
 import {checkpointTaskReport,withTaskReport,reportLeadSeconds} from './report.ts';
@@ -40,8 +41,6 @@ import {reopenExploration,completeAchievedTask,autoFinishAchievedTask} from './c
 import {syncDeliveryFindings} from './delivery-findings.ts';
 import {getCompletionReview} from './completion-review.ts';
 import {TaskHypotheses} from './hypotheses.ts';
-import {PlannerContextStore} from './planner-context.ts';
-import {PlannerReadContext} from '../exploration/planner-reads.ts';
 import {taskWorkDir,artifactSpec} from '../workspace/layout.ts';
 import {augmentSession,bindAugmentation} from '../mcp/session.ts';
 import type {McpService} from '../mcp/service.ts';
@@ -54,7 +53,6 @@ import type { Pool } from "pg";
 import type { PihostConfig } from "../../config.ts";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createHostedSession, getPiRuntime, type HostedSession } from "../../pi/session-host.ts";
-import {plannerCatalogueSummary} from '../context/index.ts';
 import { claimNextIntent, retryIntent,releaseModelingIntent,recoverModelingIntents } from "./host.ts";
 import { claimableIntentDemand, desiredWorkers, effectiveSwarmScouts, SHRINK_HOLD_MS } from "./worker-scale.ts";
 import {isTransientModelError} from '../llm/error-classification.ts';
@@ -1160,21 +1158,28 @@ export class TaskEngine {
       this.notify(run.taskId);
     }
   }
-  private async plan(run: RunContext, task: TaskSnapshot, generation: number,plannedSample:ProgressSample): Promise<void> {
-    await runPlannerRound(this.pool,run.taskId,recovery=>this.planAttempt(run,task,generation,plannedSample,recovery),()=>this.admitted(run,generation));
+private async plan(run: RunContext, task: TaskSnapshot, generation: number,plannedSample:ProgressSample): Promise<void> {
+    await runPlannerRound(this.pool,run.taskId,(recovery,report)=>this.planAttempt(run,task,generation,plannedSample,recovery,report),()=>this.admitted(run,generation));
   }
-  private async planAttempt(run: RunContext, task: TaskSnapshot, generation: number,plannedSample:ProgressSample,plan:PlannerPlan): Promise<PlannerOutcome> {
+  private async planAttempt(run: RunContext, task: TaskSnapshot, generation: number,plannedSample:ProgressSample,plan:PlannerPlan,report?:PlannerPhaseReporter): Promise<PlannerOutcome> {
     const recovery=plan.strategy!=='normal';
     let outcome:PlannerOutcome;
     let h: HostedSession | null = null;
+    let stepCtl:AbortController|undefined,timeoutHandle:ReturnType<typeof setTimeout>|undefined,onParentAbort:(()=>void)|undefined;
     try {
       const spec = await this.deps.agents.resolveSessionSpec(task.agent_key || "planner",{Goal:String(task.goal??""),DataDir:this.config.dataDir});
       const profile = await this.profile(task, spec);
       const completionReview=await getCompletionReview(this.pool,run.taskId);
-      const plannerReads=new PlannerReadContext(),plannerFrame={text:'',fullDirectory:()=>''};
-      const ctx={businessKind:'planner',businessId:`task-${run.taskId}`,agentKey:'planner',taskId:run.taskId,plannerReads,completionReviewToken:completionReview.token,signal:run.execution.signal,canExecute:()=>this.admitted(run,generation)};
-      const tools=await this.augmentedTools(['orchestration_state','search_experience','identity_status',...GRAPH_TOOLS.planner,...ASSET_TOOLS.planner,...FINGERPRINT_TOOLS,...POC_TOOLS,'android_capabilities','windows_capabilities',...WORK_CONTROLS,...TRACE_TOOLS.planner,...MODELING_REQUEST_TOOLS,'list_findings','report_finding','reverse_proxies',...(this.deps.trafficFlow?['traffic_candidates']:[])],ctx,await this.gateOptions());
-      h = await createHostedSession(this.pool, this.config, { kind: "planner", businessId: `task-${run.taskId}`, cwd:taskWorkDir(this.config,run.taskId),systemPrompt: spec.systemPrompt+'\n新增方向尽量填写 validation_contract（surface/action/invariant/identity_context）供各规划岗位共同去重。可参考探索价值调整投入，低分仍需留回访；不得将探索分当作严重程度或证据。专项岗位共享当前 Worker，不增加并发。'+WINDOWS_PLANNER_GUIDANCE+ANDROID_PLANNER_GUIDANCE+ADAPTIVE_PLANNER_GUIDANCE+REASONING_PLANNER_GUIDANCE+EXPERIENCE_PLANNER_GUIDANCE+(await extensionAvailable('fingerprints',run.taskId)?FINGERPRINT_GUIDANCE:'')+(await extensionAvailable('pocs',run.taskId)?POC_GUIDANCE:'')+MODELING_GUIDANCE+artifactSpec(taskWorkDir(this.config,run.taskId))+TRAFFIC_GUIDANCE+plannerEfficiencyGuidance+plannerReverseGuidance+explorationAutonomyGuidance+plannerDecisionGuidance+plannerOverlapGuidance+continuousGuidance(task), ...profile, customTools:tools, freshContext:true,plannerReads,plannerFrame,activity:{taskId:run.taskId,worker:"planner"} });
+      const baseCtx:ToolContext={businessKind:'planner',businessId:`task-${run.taskId}`,agentKey:'planner',taskId:run.taskId,completionReviewToken:completionReview.token,signal:run.execution.signal,canExecute:()=>this.admitted(run,generation)};
+      await report?.('snapshot',{});
+      // 有界单步决策：不向模型暴露任何工具，单次 prompt 只输出 JSON 决策，由宿主确定性执行。
+      h = await createHostedSession(this.pool, this.config, {
+        kind: "planner", businessId: `task-${run.taskId}`, cwd:taskWorkDir(this.config,run.taskId),
+        systemPrompt: PLANNER_STEP_SYSTEM_PROMPT, ...profile,
+        customTools: [], customToolsOnly:true, freshContext:true, contextSourcePolicy:'none',
+        runBudget:{maxTurns:1,runSeconds:120},
+        activity:{taskId:run.taskId,worker:"planner"},
+      });
       run.sessions.add(h);
       if (!(await this.admitted(run, generation))) return;
       const beforePlanning=(await plannerRevisions(this.pool,run.taskId)).progress;
@@ -1188,52 +1193,37 @@ export class TaskEngine {
       if(fingerprints)await recordFingerprintDelivery(this.pool,run.taskId,'planner',fingerprints.revision,fingerprints.observations.flatMap(o=>o.observation_ids));
       const flow=await this.deps.trafficFlow?.list(run.taskId);
       const constraints={rows:await executionConstraints(this.pool,run.taskId)};
+      const login=await loginPlannerContext(this.pool,run.taskId);
       await this.pool.query('UPDATE explorations SET round_no=round_no+1 WHERE id=(SELECT exploration_id FROM tasks WHERE id=$1)',[run.taskId]);
       await taskProgress(this.pool,run.taskId,recovery?'planning_recovery':'planning',plannerMessages[plan.strategy]);
-      const contextStore=new PlannerContextStore(this.pool);
-      const prepared=await contextStore.prepare(run.taskId,{overview,completionReview,constraints:constraints.rows,flow:flow??[]});
-      const summary={...(plannerRecoveryContext(prepared.overview,plan) as Record<string,unknown>),
-        goals:completionReview.goals,hints:prepared.overview.hints,
-        frontier_open:prepared.overview.frontier_open,running_intents:prepared.overview.running_intents};
-      const login=await loginPlannerContext(this.pool,run.taskId);
-      plannerFrame.text=[
-        `任务探索图概览：\n${JSON.stringify(summary)}`,
-        `操作约束：${JSON.stringify(prepared.constraints)}`,
-        `【用户原始输入，不以模型改写替代】\n${JSON.stringify(prepared.original_request)}`,
-        `用户补充原文来源：\n${JSON.stringify(prepared.request_sources)}`,
-        `完整事实目录索引（可精确定位和全量分页遍历）：\n${JSON.stringify(plannerCatalogueSummary(prepared))}`,
-        `历史复查：\n${JSON.stringify(prepared.history_review)}`,
-        `【本轮结案复审与未完成工作，不受摘要裁剪】\n${JSON.stringify(prepared.completionReview)}`,
-      ].join('\n');
-      // Projection only: authoritative hypothesis and completion checks stay full.
-      plannerFrame.fullDirectory=()=>'完整事实目录：\n'+JSON.stringify(prepared.catalogue);
-      await withPlannerRecovery(recovery,()=>h!.session.prompt([
-        plannerRecoveryPrompt(plan),
-        plannerFrame.text,
-        '原始用户输入决定交付范围；不得自行增加硬约束或把局部观察改成最终验收。',
-        '任务目标中的地址可能因执行环境不同不可达：overview.target_aliases 给出任务受理时探测到的可达等价地址（declared→reachable），规划 surface/validation_contract 时使用 reachable 地址；overview.delivery 给出交付提交契约，required=true 时结案前必须有成功的 POST 提交回执（GET 返回的通用“操作失败”不代表接口不可用）。',
-        'context_catalogue保留历史、未关联和当前有效性不同的全部事实，按next_after分页可遍历完整目录；read_context_fact读取当前原文和关系。目录索引、摘要和节选不是完整证据；新增事实不替代历史交叉复查。global_recheck=true时按索引分批重新审视全目录及旧结论的前提。轮转位置仅记录材料交付，不代表假设验证、处置或任务完成。',
-        '同一上下文中已读且版本未变的内容可用条件读取；需要原文时用force_full。相关节点可用read_nodes批量读取。新会话或压缩后不能假定旧全文仍在。',
-        'required=true时必须逐项核对未完成工作及最新证据：仍可推进则用resume_intent接续或add_intent提交不同方向；确无可执行后继才用本轮token调用confirm_completion_review并逐项说明处置理由。不得把模型本轮正常结束当作复审通过。required=false时不调用确认。待验证假设无论是否已展开详情，仍须实际派发、执行并通过原验收；材料读取不算验收。',
-        `已观察流量与共享检查：${JSON.stringify(recovery?compactPlannerContext(prepared.flow,plan.failures):prepared.flow)}`,
-        `本轮触发：${triggerText}${login?'\n【用户协助登录完成】'+login.message+'\n设备会话：'+login.session_id:''}`,
-        '使用 add_intent 提交新方向；未完成意图使用resume_intent，工具返回reused不代表已新增工作。用 prove_goal 标记已被事实/发现证实的目标。没有新方向可以结束本轮；后续仍按实际变化与待办继续调度，不能把本轮结束或没有新增事实当成目标达成。',
-      ].join('\n')));
+      const state=await buildPlannerStepState(this.pool,run.taskId,{overview,completionReview,constraints:constraints.rows,flow,triggerText,login});
+      await report?.('model',{snapshot_chars:JSON.stringify(state).length});
+      stepCtl=new AbortController();
+      const stepSignal=stepCtl.signal;
+      timeoutHandle=setTimeout(()=>{stepCtl?.abort(new Error('Planner 单步决策超时'));void h?.session.abort();},120000);
+      onParentAbort=()=>{stepCtl?.abort(run.execution.signal.reason);void h?.session.abort();};
+      if(run.execution.signal.aborted){stepCtl.abort(run.execution.signal.reason);void h.session.abort();}else run.execution.signal.addEventListener('abort',onParentAbort,{once:true});
+      await withPlannerRecovery(recovery,()=>h!.session.prompt(plannerStepPrompt(plan,state)));
       await h.flushEvents();
       if (!(await this.admitted(run, generation))) return;
       if(h.modelFailure)throw new Error(h.modelFailure);
       const messages = h.session.messages as { role: string; content?: {type: string; text?: string}[]; stopReason?: string; errorMessage?: string }[];
       const last = messages.filter((m) => m.role === 'assistant').at(-1);
       if (last?.stopReason === 'error') throw new Error(last.errorMessage || 'planner model error');
+      const text=(last?.content??[]).filter(block=>block.type==='text'&&typeof block.text==='string').map(block=>block.text).join('\n');
+      const decision=parsePlannerDecision(text);
       if(login)await loginPlannerDelivered(this.pool,run.taskId,login.revision);
       if(fingerprints)await acknowledgeFingerprintReview(this.pool,run.taskId,fingerprints.revision);
       if(pocKnowledge?.enabled)await pocReviewed(this.pool,run.taskId,pocKnowledge.revision);
+      await report?.('executing',{actions:decision.actions.length});
+      const actionCtx:ToolContext={...baseCtx,completionReviewToken:completionReview.token,signal:stepSignal};
+      const execution=await executePlannerStep(this.pool,run.taskId,decision,actionCtx,await this.gateOptions());
       if((await this.pool.query('SELECT 1 FROM task_fingerprint_state WHERE task_id=$1 AND completion_requested UNION ALL SELECT 1 FROM task_poc_state WHERE task_id=$1 AND completion_requested UNION ALL SELECT 1 FROM android_task_state WHERE task_id=$1 AND completion_requested',[run.taskId])).rowCount)run.pending=true;
       const intents=await this.graph.nodes(run.taskId,'intent');
       const activeIntents=intents.filter(n=>['open','running'].includes(n.state));
       await taskProgress(this.pool,run.taskId,activeIntents.length?'testing':'monitoring',activeIntents.length?'本轮规划已完成，正在推进已派发的检查':'本轮检查已结束，等待新线索或下一轮规划');
-      if(h.modelStopReason==='stop'&&!h.budgetExit)await contextStore.acknowledge(prepared);
-      await this.emit(run.taskId, 'planner_done', { intents: intents.length });
+      await this.emit(run.taskId,'planner_step',{summary:decision.summary,memory:decision.memory,actions:decision.actions.map(action=>action.tool),results:execution.results,executed:execution.executed,failed:execution.failed});
+      await this.emit(run.taskId, 'planner_done', { intents: intents.length, actions: execution.results.length });
       // A worker can publish new evidence while the model is thinking. Only
       // acknowledge the revision supplied to this planning round, never newer work.
       const roundSample=await this.efficiency.sample(run.taskId);
@@ -1251,6 +1241,8 @@ export class TaskEngine {
       if(task.execution_mode==='continuous')await this.pool.query('UPDATE tasks SET discovery_finish_request=NULL WHERE id=$1',[run.taskId]);
       if (await this.admitted(run, generation)) {await this.emit(run.taskId, 'planner_error', {error: String(err)});await this.efficiency.recordFailure(run.taskId);}
     } finally {
+      if(timeoutHandle)clearTimeout(timeoutHandle);
+      if(onParentAbort&&run.execution.signal)run.execution.signal.removeEventListener('abort',onParentAbort);
       if (h) { await h.dispose(); run.sessions.delete(h);this.releaseIdleSlot(run); }
     }
     return outcome;

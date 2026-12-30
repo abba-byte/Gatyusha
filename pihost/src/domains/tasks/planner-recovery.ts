@@ -3,6 +3,7 @@ import type {Pool} from 'pg';
 export type PlannerOutcome='progress'|'waiting'|'idle'|'length'|'error'|undefined;
 export type PlannerStrategy='normal'|'compact'|'single_gap'|'alternate'|'evidence';
 export interface PlannerPlan {strategy:PlannerStrategy;failures:number;history:{strategy:string;outcome:string;at:string}[]}
+export type PlannerPhaseReporter=(state:string,detail?:Record<string,unknown>)=>Promise<void>;
 export function plannerStrategy(failures:number):PlannerStrategy {
  return failures===0?'normal':failures===1?'compact':(['single_gap','alternate','evidence'] as const)[(failures-2)%3]!;
 }
@@ -25,8 +26,10 @@ export async function plannerRevisions(pool:Pool,taskId:number):Promise<{model:s
 }
 
 /** At most two rounds per tick: initial truncation + changed-strategy recovery.
- * Subsequent attempts remain scheduled with durable capped backoff. */
-export async function runPlannerRound(pool:Pool,taskId:number,attempt:(plan:PlannerPlan)=>Promise<PlannerOutcome>,admitted:()=>Promise<boolean>,clock:()=>number=Date.now):Promise<void>{
+ * Subsequent attempts remain scheduled with durable capped backoff.
+ * A bounded single-step decision is expected to finish in one model call;
+ * heartbeat_at/step_state make an in-flight round observable without changing recovery semantics. */
+export async function runPlannerRound(pool:Pool,taskId:number,attempt:(plan:PlannerPlan,report:PlannerPhaseReporter)=>Promise<PlannerOutcome>,admitted:()=>Promise<boolean>,clock:()=>number=Date.now):Promise<void>{
  if(!await admitted())return;
  let revisions=await plannerRevisions(pool,taskId);
  await pool.query(`INSERT INTO task_planner_recovery(task_id,model_revision,work_revision,next_attempt_at) VALUES($1,$2,$3,$4) ON CONFLICT(task_id) DO NOTHING`,[taskId,revisions.model,revisions.work,new Date(clock())]);
@@ -39,10 +42,20 @@ export async function runPlannerRound(pool:Pool,taskId:number,attempt:(plan:Plan
   const strategy=plannerStrategy(failures),plan={strategy,failures,history};
   // Reserve the eligible time before calling, so crashes retain the delay.
   await pool.query(`UPDATE task_planner_recovery SET model_revision=$2,work_revision=$3,blocked=FALSE,attempts=0,
-   strategy=$4,message=$5,next_attempt_at=$6,last_outcome='planning',updated_at=now() WHERE task_id=$1`,
+   strategy=$4,message=$5,next_attempt_at=$6,last_outcome='planning',updated_at=now(),
+   round_started_at=now(),heartbeat_at=now(),step_state='starting',step_detail='{}'::jsonb WHERE task_id=$1`,
    [taskId,revisions.model,revisions.work,strategy,plannerMessages[strategy],new Date(clock()+plannerRetryDelay(failures))]);
   if(strategy!=='normal')await event(pool,taskId,'planner_recovering',{strategy,failures});
-  const outcome=await attempt(plan);
+  let live=true;const heartbeat=setInterval(()=>{
+   if(!live)return;
+   void pool.query(`UPDATE task_planner_recovery SET heartbeat_at=now(),updated_at=now() WHERE task_id=$1 AND last_outcome='planning'`,[taskId]).catch(()=>{});
+  },10000);heartbeat.unref?.();
+  const report:PlannerPhaseReporter=async(state,detail={})=>{
+   if(!live)return;
+   await pool.query(`UPDATE task_planner_recovery SET heartbeat_at=now(),step_state=$2,step_detail=$3,updated_at=now() WHERE task_id=$1 AND last_outcome='planning'`,[taskId,state,JSON.stringify(detail)]).catch(()=>{});
+  };
+  let outcome:PlannerOutcome;
+  try{outcome=await attempt(plan,report);}finally{live=false;clearInterval(heartbeat);}
   if(!await admitted()||!outcome)return;
   if(outcome==='progress'){await pool.query('DELETE FROM task_planner_recovery WHERE task_id=$1',[taskId]);return;}
   history=[...history,{strategy,outcome,at:new Date(clock()).toISOString()}].slice(-8);
@@ -50,7 +63,8 @@ export async function runPlannerRound(pool:Pool,taskId:number,attempt:(plan:Plan
   const delay=outcome==='waiting'?60000:plannerRetryDelay(failures);
   const message=outcome==='waiting'?'已有检查正在执行，等待结果并定期复盘独立方向':
    `${outcome==='length'?'规划输出被截断':outcome==='error'?'本轮规划调用未完成':'本轮尚未产生新的有效动作'}，约 ${delay/1000} 秒后切换规划策略继续；新证据可提前唤醒`;
-  await pool.query(`UPDATE task_planner_recovery SET failures=$2,history=$3,last_outcome=$4,message=$5,next_attempt_at=$6,updated_at=now() WHERE task_id=$1`,
+  await pool.query(`UPDATE task_planner_recovery SET failures=$2,history=$3,last_outcome=$4,message=$5,next_attempt_at=$6,updated_at=now(),
+   heartbeat_at=now(),step_state=NULL,step_detail='{}'::jsonb WHERE task_id=$1`,
    [taskId,failures,JSON.stringify(history),outcome,message,new Date(clock()+delay)]);
   await event(pool,taskId,outcome==='length'?'planner_truncated':'planner_review_scheduled',{strategy,outcome,failures,next_attempt_at:new Date(clock()+delay).toISOString()});
   if(outcome!=='length'||strategy!=='normal')return;
