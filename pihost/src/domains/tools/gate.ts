@@ -76,7 +76,9 @@ export interface ToolContext {
   persistExecutedResult?(record:Record<string,unknown>):Promise<void>;
   canExecute?(toolKey?:string): Promise<boolean>;
   /** Per-work steering hook, evaluated at the final side-effect boundary. */
-  beforeExecute?():Promise<void>;
+  beforeExecute?(toolKey?:string,params?:Record<string,unknown>):Promise<void>;
+  /** Per-work outcome hook used for deterministic repeated-call breaking. */
+  onToolOutcome?(toolKey:string,params:Record<string,unknown>,outcome:{status:string;error?:string}):Promise<void>|void;
 }
 
 export interface InterceptRule {
@@ -345,7 +347,7 @@ async function runAdmittedTool(pool:Pool,toolKey:string,params:Record<string,unk
   }
   let lease: ResourceLease|undefined;
   try {
-    await ctx.beforeExecute?.();
+    await ctx.beforeExecute?.(toolKey, params);
     // beforeExecute can await steering/leases. Recheck at the actual effect
     // boundary, and execute a detached snapshot of the approved input.
     if (ctx.signal?.aborted || (ctx.canExecute && !(await ctx.canExecute(toolKey)))) {

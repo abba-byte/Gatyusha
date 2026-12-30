@@ -62,12 +62,18 @@ test("recoverOnBoot resets running intents to open", async () => {
   await addIntent(pool, taskId, "recover-target", 0);
   const c = await claimNextIntent(pool, taskId, "wA");
   assert.ok(c.intentId);
+  const claimedAttempts = Number((await pool.query<{ attempts: number }>("SELECT attempts FROM exploration_nodes WHERE id=$1", [c.intentId])).rows[0]!.attempts);
   const before = await pool.query<{ count: string }>("SELECT count(*) AS count FROM exploration_nodes WHERE state='running'");
   assert.ok(Number(before.rows[0]!.count) >= 1);
   const rec = await recoverOnBoot(pool);
   assert.ok(rec.intentsReset >= 1, "running 意图应被重置");
   const after = await pool.query<{ count: string }>("SELECT count(*) AS count FROM exploration_nodes WHERE state='running'");
   assert.equal(Number(after.rows[0]!.count), 0);
+  const recoveredAttempts = Number((await pool.query<{ attempts: number }>("SELECT attempts FROM exploration_nodes WHERE id=$1", [c.intentId])).rows[0]!.attempts);
+  assert.equal(recoveredAttempts, Math.max(claimedAttempts - 1, 0), "process-restart recovery must not consume a logical attempt");
+  const reclaimed = await claimNextIntent(pool, taskId, "wA", c.intentId);
+  assert.equal(reclaimed.claimed, true);
+  assert.equal(Number((await pool.query<{ attempts: number }>("SELECT attempts FROM exploration_nodes WHERE id=$1", [c.intentId])).rows[0]!.attempts), claimedAttempts, "reclaim after restart keeps the same attempt number so prior-attempt evidence stays valid");
 });
 
 test("transient model errors requeue without consuming attempts and honour not_before", async () => {

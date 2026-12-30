@@ -171,7 +171,7 @@ export class TaskEngine {
   readonly slots:TaskSlots;
 
   private admissionTail:Promise<void>=Promise.resolve();
-  private readonly work=new Map<number,{taskId:number;abort:AbortController;session?:HostedSession;steering:string[];skipTools:number;finishing:boolean;knowledge:KnowledgeInbox;fingerprintRevision?:number;pocRevision?:number;modelingRevision?:string;experienceCheckedAt?:number;revokedExperience?:string}>();
+  private readonly work=new Map<number,{taskId:number;abort:AbortController;session?:HostedSession;steering:string[];skipTools:number;finishing:boolean;knowledge:KnowledgeInbox;fingerprintRevision?:number;pocRevision?:number;modelingRevision?:string;experienceCheckedAt?:number;revokedExperience?:string;recentFailures:Map<string,{count:number;error:string}>}>();
   readonly graph: ExplorationService;
   readonly adaptive:AdaptiveOrchestration;
   readonly reasoning:ReasoningOrchestration;
@@ -1335,7 +1335,12 @@ export class TaskEngine {
       }
       return !!(await this.pool.query("SELECT 1 FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND state='running' AND assessment_state='active'",[intentId,taskId])).rowCount;
     };
-    const ctx = { businessKind: "worker", businessId: `task-${taskId}-intent-${intentId}`, agentKey: "worker", runId: `task-${taskId}`, deviceHostGeneration: `task-${taskId}-generation-${generation}`, taskId, intentId, workerName, signal, cwd:path.join(this.config.dataDir,'workspace','tasks',String(taskId)), canExecute,beforeExecute:async()=>{const work=this.work.get(intentId);if(work?.finishing)throw new Error('当前意图已收口，请输出最后摘要，不再执行工具');await this.refreshExperienceContext(taskId,intentId);if(work?.session)await work.knowledge.flush(async text=>{await work.session!.session.steer(text);});if(work?.skipTools){work.skipTools--;throw new Error('规划者已注入纠偏指令，本次动作未执行；请根据新指令重新规划下一步。');}} };
+    const callSignature=(key?:string,params?:Record<string,unknown>)=>{
+      if(!key||!params)return '';
+      const sort=(value:unknown):unknown=>Array.isArray(value)?value.map(sort):value&&typeof value==='object'?Object.fromEntries(Object.entries(value as Record<string,unknown>).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>[k,sort(v)])):value;
+      return key+'\0'+JSON.stringify(sort(params));
+    };
+    const ctx = { businessKind: "worker", businessId: `task-${taskId}-intent-${intentId}`, agentKey: "worker", runId: `task-${taskId}`, deviceHostGeneration: `task-${taskId}-generation-${generation}`, taskId, intentId, workerName, signal, cwd:path.join(this.config.dataDir,'workspace','tasks',String(taskId)), canExecute,beforeExecute:async(toolKey?:string,params?:Record<string,unknown>)=>{const work=this.work.get(intentId);if(work?.finishing){void work.session?.session.abort().catch(()=>{});throw new Error('当前意图已收口，本轮结束');}const signature=callSignature(toolKey,params),failure=signature?work?.recentFailures.get(signature):undefined;if(work&&failure){failure.count++;const message=`相同工具调用刚刚已确定性失败（${failure.error}），不要原样重试；请修改参数或换方法。`;if(failure.count>=3){void work.session?.session.abort().catch(()=>{});throw new Error('重复失败熔断：'+message);}void work.session?.session.steer(message).catch(()=>{});throw new Error('重复调用已拦截：'+message);}await this.refreshExperienceContext(taskId,intentId);if(work?.session)await work.knowledge.flush(async text=>{await work.session!.session.steer(text);});if(work?.skipTools){work.skipTools--;throw new Error('规划者已注入纠偏指令，本次动作未执行；请根据新指令重新规划下一步。');}},onToolOutcome:(toolKey:string,params:Record<string,unknown>,outcome:{status:string;error?:string})=>{const work=this.work.get(intentId);if(!work||work.finishing)return;const signature=callSignature(toolKey,params);if(!signature)return;const error=String(outcome.error??'');if(!error)return;if(error.includes('重复调用已拦截')||error.includes('重复失败熔断'))return;if(['denied','approval-timeout','resource-busy','not-visible','blocked'].includes(outcome.status)&&/aborted|cancel|取消|超时|timeout|resource-busy|resource busy|busy|deadline|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|502|503|504|审批|denied|not-visible|复验失败/i.test(error))return;const prev=work.recentFailures.get(signature);work.recentFailures.set(signature,{count:prev?prev.count:1,error:error.replace(/^Error:\s*/,'').slice(0,180)});} };
     // G06：统一门选项——拦截规则（含超时）+ 审批 + judge 兜底（tools/judge.ts 真实模型裁决）
     const gateOpts = {
       rules: await this.deps.intercept.gateRules(),getRules:()=>this.deps.intercept.gateRules(),
@@ -1357,7 +1362,7 @@ export class TaskEngine {
     let result:WorkerResult|undefined,finishNudged=false;
     let budgetLimited:import('../../pi/budget.ts').BudgetExit|undefined;
     let routedFailure:import('../llm/task-stream.ts').RouterFailure|undefined;
-    const work={taskId:run.taskId,abort:new AbortController(),session:undefined as HostedSession|undefined,steering:[] as string[],skipTools:0,finishing:false,knowledge:new KnowledgeInbox(),fingerprintRevision:-1,pocRevision:-1,modelingRevision:''};this.work.set(intentId,work);
+    const work={taskId:run.taskId,abort:new AbortController(),session:undefined as HostedSession|undefined,steering:[] as string[],skipTools:0,finishing:false,knowledge:new KnowledgeInbox(),fingerprintRevision:-1,pocRevision:-1,modelingRevision:'',recentFailures:new Map<string,{count:number;error:string}>()};this.work.set(intentId,work);
     const signal = AbortSignal.any([run.execution.signal,work.abort.signal]);
     const control=<T>(operation:()=>Promise<T>)=>recoverControl(operation,signal);
     const cancel=()=>{void h?.session.abort().catch(console.error);};signal.addEventListener('abort',cancel,{once:true});
@@ -1409,11 +1414,18 @@ export class TaskEngine {
       await this.pool.query("UPDATE findings f SET verification_status='needs_evidence' FROM finding_verifications v WHERE v.finding_id=f.id AND v.review_intent_id=$1 AND v.state='needs_evidence' AND f.evidence_version=v.evidence_version",[intentId]);
       ok = true;
     } catch (err) {
+      if(work.finishing){
+        // finish_intent already persisted the structured result and the host
+        // aborted the remaining model turn; do not turn that into a failure.
+        result=await control(()=>readWorkerResult(this.pool,run.taskId,intentId)).catch(()=>result);
+        ok=true;
+      } else {
       dbInterrupted=transientDatabaseError(err);
       transientFailure=isTransientModelError(err);
       routedFailure=h?.llmFailure;
       if(!routedFailure&&String(err).includes('LLM profile chain exhausted'))routedFailure={routerHandled:true,chainExhausted:true};
       if (await this.admitted(run,generation)) await recoverControl(()=>this.pool.query("UPDATE exploration_nodes SET last_error=$2 WHERE id=$1 AND state='running'",[intentId,String(err).slice(0,300)]),run.abort.signal);
+      }
     } finally {
       if (h) {
         const last=h.session.messages.filter(message=>message.role==='assistant').at(-1) as {content?:{type:string;text?:string}[]}|undefined;

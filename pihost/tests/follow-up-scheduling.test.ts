@@ -36,6 +36,8 @@ test('pending and dispatched questions remain unresolved until evidenced answers
   assert.equal(packet.task.original_request.kind,'direct');
   assert.match(packet.task.original_request.text,/Account for the fixture results/);
   assert.deepEqual(packet.follow_up_questions.map((q:any)=>Number(q.fact_id)),[question],'the accepting worker receives the actual question, not only its fact summary');
+  assert.equal(packet.follow_up_questions[0]?.kind,'question');
+  assert.equal(packet.follow_up_questions[0]?.required_tool,'resolve_follow_up');
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM exploration_edges WHERE src_id=$1 AND dst_id=$2 AND rel='derived_from'",[question,successor.id])).rows[0].n,1);
   await assert.rejects(graph.submitIntent(task,{summary:'Competing page B owner',test_key:'competing-B',follow_up_ids:[question]}),/活跃意图/,'assignment cannot race an existing active owner');
   await graph.stopQueuedIntent(task,successor.id,'Page B requires an unavailable local fixture dependency');
@@ -49,6 +51,10 @@ test('pending and dispatched questions remain unresolved until evidenced answers
   const pageB=await graph.recordFact(task,{summary:'Page B is accounted for',confidence:'observed',evidence:'The controlled page B fixture contains the expected entry'},'worker',replacement.id);
   await graph.resolveFollowUp(task,question,'The current page B observation directly answers the assigned question',[pageB],replacement.id);
   assert.equal((await pendingFollowUps(pool,task)).length,0);
+  const repeated=await graph.resolveFollowUp(task,question,'Retry after lost response',[pageB],replacement.id);
+  assert.equal(repeated.already_resolved,true,'resolving an already-resolved question is idempotent');
+  const packetAfterAnswer=await new WorkerHandoffs(pool,tmpdir()).packet(task,replacement.id);
+  assert.equal(packetAfterAnswer.follow_up_questions.some((q:any)=>Number(q.fact_id)===question),false);
   await pool.query("UPDATE exploration_nodes SET state='done' WHERE id=$1",[replacement.id]);
   assert.equal(await graph.recordFact(task,{summary:'Fixture A mentions an unaccounted page',confidence:'inferred',follow_up:{question:'Has page B been accounted for?',next_step:'Check the saved page B observation'}}),question,'repeating the same source observation does not reopen an answered question');
   const second=await graph.recordFact(task,{summary:'Fixture C has an unresolved question',follow_up:{question:'Does fixture C need another action?',next_step:'Review the current evidence'}});

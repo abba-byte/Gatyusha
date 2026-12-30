@@ -341,30 +341,33 @@ export class ExplorationService {
       return {id:intentId,state:'stopped' as const};
     });this.notify(taskId);return result;
   }
-  async resolveFollowUp(taskId:number,factId:number,reason:string,evidenceIds:number[],workerIntentId?:number):Promise<{id:number;state:'resolved'}>{
+  async resolveFollowUp(taskId:number,factId:number,reason:string,evidenceIds:number[],workerIntentId?:number):Promise<{id:number;state:'resolved';already_resolved?:boolean}>{
     const evidence=ids(evidenceIds);if(!canonical(reason)||reason.length>2000||!evidence.length)throw new Error('解决待跟进问题需要明确理由和有效证据');
     const result=await this.transaction(taskId,async(c)=>{
       const task=(await c.query('SELECT status,paused FROM tasks WHERE id=$1',[taskId])).rows[0];
       if(task.status!=='running'||task.paused)throw new Error('仅能在执行中的任务里解决待跟进问题');
       const fact=(await c.query("SELECT payload->'follow_up' AS follow_up,payload->'report_gap' AS report_gap,payload->'hypothesis' AS hypothesis,created_at::text AS created_at FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='fact' AND assessment_state='active' FOR UPDATE",[factId,taskId])).rows[0];
       const priorOwner=Number(fact?.follow_up?.intent_id)||0;
-      if(!fact?.follow_up||!['pending','dispatched'].includes(fact.follow_up.state))throw new Error('问题不存在或已解决');
-      if(fact.hypothesis||(await c.query('SELECT 1 FROM task_hypotheses WHERE task_id=$1 AND fact_id=$2',[taskId,factId])).rowCount)throw new Error('待验证假设必须用submit_hypothesis_result提交实际执行与对照证据，不能用resolve_follow_up代替验收');
+      if(!fact?.follow_up)throw new Error('问题不存在或尚未登记');
+      if(fact.follow_up.state==='resolved')return {id:factId,state:'resolved' as const,already_resolved:true};
+      if(!['pending','dispatched'].includes(fact.follow_up.state))throw new Error('问题不存在或已关闭');
+      if(fact.hypothesis||(await c.query('SELECT 1 FROM task_hypotheses WHERE task_id=$1 AND fact_id=$2',[taskId,factId])).rowCount)throw new Error(`待验证假设#${factId}必须用submit_hypothesis_result提交实际执行与对照证据，不能用resolve_follow_up代替验收`);
       if(workerIntentId){
         const own=(await c.query("SELECT 1 FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='intent' AND state='running' AND assessment_state='active'",[workerIntentId,taskId])).rowCount;
         const assigned=fact.follow_up.state==='dispatched'&&Number(fact.follow_up.intent_id)===workerIntentId;
         const produced=fact.follow_up.state==='pending'&&(await c.query("SELECT 1 FROM exploration_edges WHERE src_id=$1 AND dst_id=$2 AND rel='yields'",[workerIntentId,factId])).rowCount;
         const recheck=(await c.query("SELECT 1 FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='intent' AND state='running' AND assessment_state='active' AND payload->'recheck'->'evidence_ids' @> to_jsonb($3::bigint)",[workerIntentId,taskId,factId])).rowCount;
-        if(!own||!assigned&&!produced&&!recheck)throw new Error('Worker只能回答当前运行意图接手或产生的问题');
+        if(!own||!assigned&&!produced&&!recheck){
+          if(!own)throw new Error(`Worker只能回答当前运行意图接手或产生的问题：意图 #${workerIntentId} 当前不在运行或已收口`);
+          throw new Error(`Worker只能回答当前运行意图接手或产生的问题：问题 #${factId} 当前归属意图 #${priorOwner||'未分配'}（state=${fact.follow_up.state}），当前意图 #${workerIntentId} 未接手该问题，不要跨意图回答`);
+        }
       }
       const found=await c.query("SELECT id FROM exploration_nodes WHERE task_id=$1 AND id=ANY($2::bigint[]) AND assessment_state='active' AND (kind='finding' OR (kind='fact' AND state='confirmed' AND payload->>'confidence'='observed' AND (COALESCE(payload->>'evidence','')<>'' OR COALESCE(payload->>'detail','')<>'')))",[taskId,evidence]);
       if(found.rowCount!==evidence.length)throw new Error('解决问题必须引用本任务仍有效的实际观察/发现');
       if(fact.report_gap){
         const findingId=Number(fact.report_gap.finding_id),version=Number(fact.report_gap.evidence_version);
         if(!Number.isSafeInteger(findingId)||findingId<=0||!Number.isSafeInteger(version)||version<0)throw new Error('报告缺口来源无效');
-        // A plain version read preserves the existing task -> fact lock order;
-        // evidence revision invalidation owns the finding -> old-gap writes.
-        const finding=(await c.query('SELECT node_id FROM findings WHERE id=$1 AND task_id=$2 AND evidence_version=$3',[findingId,taskId,version])).rows[0];
+        const finding=(await c.query('SELECT node_id FROM findings WHERE id=$1 AND task_id=$2 AND evidence_version=$3::integer',[findingId,taskId,version])).rows[0];
         if(!finding)throw new Error('报告核心缺口的证据版本已变化，须核对当前问题');
         const independent=await c.query(`SELECT n.id FROM exploration_nodes n
           WHERE n.task_id=$1 AND n.id=ANY($2::bigint[]) AND n.kind='fact' AND n.state='confirmed'
@@ -381,7 +384,7 @@ export class ExplorationService {
       }
       if(workerIntentId){
         const current=await c.query(`SELECT DISTINCT n.id FROM exploration_nodes n JOIN exploration_edges e ON e.dst_id=n.id AND e.rel='yields'
-         JOIN exploration_nodes owner ON owner.id=e.src_id WHERE n.task_id=$1 AND n.id=ANY($2::bigint[]) AND owner.id=$3
+         JOIN exploration_nodes owner ON owner.id=e.src_id WHERE n.task_id=$1 AND n.id=ANY($2::bigint[]) AND owner.id=$3::bigint
          AND (n.payload#>>ARRAY['intent_attempts',owner.id::text]=owner.attempts::text OR n.created_at>=owner.claimed_at
           OR (owner.attempts<=1 AND owner.claimed_at IS NULL AND n.created_at>=owner.created_at))`,[taskId,evidence,workerIntentId]);
         if(current.rowCount!==evidence.length)throw new Error('Worker回答问题必须引用当前意图当前attempt取得或重新确认的观察证据');
@@ -394,7 +397,7 @@ export class ExplorationService {
       for(const r of (await c.query("SELECT id FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND state='blocked' AND payload->'blocked_on'->'follow_up_ids' @> to_jsonb($2::bigint)",[taskId,factId])).rows)candidates.add(Number(r.id));
       for(const candidate of candidates)if(candidate>0)await settleBlockedIntentIfResolved(c,taskId,candidate,`follow_up_resolved:${factId}`);
       return {id:factId,state:'resolved' as const};
-    });this.notify(taskId);return result;
+    });if(!result.already_resolved)this.notify(taskId);return result;
   }
   async recordFact(taskId:number,p:GraphPayload,origin='worker',defaultIntent=0):Promise<number> {
     if(!String(p.summary ?? '').trim())throw new Error('summary 不能为空');

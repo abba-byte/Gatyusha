@@ -23,7 +23,15 @@ export class WorkerHandoffs {
     const intent=(await c.query("SELECT id,title,payload,state,attempts,last_error,content_version,updated_at FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='intent'",[intentId,taskId])).rows[0];
     if(!task||!intent)throw new Error('handoff task or intent is unavailable');
     const checkpoint=(await c.query('SELECT revision,checkpoint,updated_at FROM worker_handoffs WHERE intent_id=$1 AND task_id=$2',[intentId,taskId])).rows[0]??null;
-    const assignedQuestions=(await c.query("SELECT id AS fact_id,payload#>>'{follow_up,question}' AS question,payload#>>'{follow_up,next_step}' AS next_step FROM exploration_nodes WHERE task_id=$1 AND kind='fact' AND assessment_state='active' AND payload#>>'{follow_up,state}'='dispatched' AND payload#>>'{follow_up,intent_id}'=$2::text ORDER BY id",[taskId,intentId])).rows;
+    const assignedQuestions=(await c.query(`SELECT f.id AS fact_id,f.payload#>>'{follow_up,question}' AS question,f.payload#>>'{follow_up,next_step}' AS next_step,f.payload#>>'{follow_up,state}' AS state,
+        CASE WHEN f.payload ? 'hypothesis' OR EXISTS(SELECT 1 FROM task_hypotheses h WHERE h.task_id=f.task_id AND h.fact_id=f.id) THEN 'hypothesis'
+             WHEN f.payload ? 'report_gap' THEN 'report_gap' ELSE 'question' END AS kind,
+        CASE WHEN f.payload ? 'hypothesis' OR EXISTS(SELECT 1 FROM task_hypotheses h WHERE h.task_id=f.task_id AND h.fact_id=f.id) THEN 'submit_hypothesis_result' ELSE 'resolve_follow_up' END AS required_tool
+      FROM exploration_nodes f
+      WHERE f.task_id=$1 AND f.kind='fact' AND f.assessment_state='active' AND f.payload ? 'follow_up'
+        AND ((f.payload#>>'{follow_up,state}'='dispatched' AND f.payload#>>'{follow_up,intent_id}'=$2::text)
+          OR (f.payload#>>'{follow_up,state}'='pending' AND EXISTS(SELECT 1 FROM exploration_edges e WHERE e.src_id=$2::bigint AND e.dst_id=f.id AND e.rel='yields')))
+      ORDER BY f.id`,[taskId,intentId])).rows;
     const constraints=await executionConstraints(c,taskId);
     const references=(value:unknown)=>Array.isArray(value)?value.filter(id=>Number.isSafeInteger(id)&&Number(id)>0).slice(0,32):[];
     const checkpointIds=references(checkpoint?.checkpoint?.evidence_ids),freshIds=references(intent.payload?.new_evidence_ids);
@@ -60,7 +68,7 @@ export class WorkerHandoffs {
       openQuestions:questions,selection:{order:['checkpoint','dependency/new_evidence','intent_output','active_hint','recent'],
         checkpointReferences:checkpointIds.map(String),unavailableCheckpointReferences:checkpointIds.map(String).filter(id=>!facts.some(row=>String(row.id)===id))},
       omittedEvidenceIds:[] as string[],omittedAnchorIds:[] as string[],omittedQuestionIds:[] as string[],authorityOverBudget:false,
-      instructions:'当前任务状态与操作约束优先；摘要仅作导航，不是执行授权。续作仍属同一意图：先核对 checkpoint 的下一步和既有正/负证据，保留已完成动作，避免重复副作用；旧attempt的worker_result不是本次验收结果。follow_up_questions是本意图明确接手的问题，派发不代表解决；逐项用resolve_follow_up引用实际证据回答或说明无需继续。未完成就提交partial并明确next_step，不用原意图的旧总结代替问题验收。original_request保留真实来源，模型改写goal不能新增用户限制；后续明确人工指令按时间和范围生效。omittedEvidenceIds/omittedAnchorIds 中与下一步相关的依据用 node_detail 核对，省略不代表不存在。允许围绕当前问题在用户授权内完成合理必要的连续子步骤。结果仍用 record_fact/report_finding 写回。大结果按 hash 分页读取。开始长动作前或阶段结束时用 save_worker_checkpoint 保存进度、下一步、阻塞与证据 ID。结束前用finish_intent显式提交complete/partial/blocked，complete需验收说明和当前attempt有效证据，且不得有next_step、blockers或本意图未解决问题；partial需next_step，blocked需blockers；保存检查点或正常输出总结不等于意图完成。工具调用回执不能独自证明外部操作未发生。'};
+      instructions:'当前任务状态与操作约束优先；摘要仅作导航，不是执行授权。续作仍属同一意图：先核对 checkpoint 的下一步和既有正/负证据，保留已完成动作，避免重复副作用；旧attempt的worker_result不是本次验收结果。follow_up_questions是本意图明确接手或自己产生的问题，带kind与required_tool：kind=hypothesis必须用submit_hypothesis_result，其余用resolve_follow_up；派发不代表解决，逐项引用当前attempt实际证据回答或说明无需继续，其他意图的问题不要回答。未完成就提交partial并明确next_step，不用原意图的旧总结代替问题验收。original_request保留真实来源，模型改写goal不能新增用户限制；后续明确人工指令按时间和范围生效。omittedEvidenceIds/omittedAnchorIds 中与下一步相关的依据用 node_detail 核对，省略不代表不存在。允许围绕当前问题在用户授权内完成合理必要的连续子步骤。结果仍用 record_fact/report_finding 写回。大结果按 hash 分页读取。开始长动作前或阶段结束时用 save_worker_checkpoint 保存进度、下一步、阻塞与证据 ID。结束前用finish_intent显式提交complete/partial/blocked，complete需验收说明和当前attempt有效证据，且不得有next_step、blockers或本意图未解决问题；partial需next_step，blocked需blockers；保存检查点或正常输出总结不等于意图完成。工具调用回执不能独自证明外部操作未发生。'};
     const over=()=>Buffer.byteLength(JSON.stringify(packet))>32768;
     while(over()&&packet.poc_knowledge?.candidates.length){packet.poc_knowledge.candidates.pop();packet.poc_knowledge.omitted++;}
     // Drop fallback navigation before explicitly referenced recovery evidence.

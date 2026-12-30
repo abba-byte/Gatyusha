@@ -202,10 +202,10 @@ export class AdaptiveOrchestration{
    finish_intent:{fields:{outcome:{type:'string',enum:['complete','partial','blocked']},summary:str,acceptance:str,evidence_ids:list,next_step:str,blockers:str},required:[],run:async(p,c)=>{
     const result=await this.transact(c,(db,t)=>submitWorkerResult(db,Number(t.id),c.intentId!,p));
     await this.finish(c);
-    return {finishing:true,outcome:result.outcome,message:result.outcome==='complete'?'验收结果已提交；宿主仍会校验当前证据与结束原因。输出最后摘要，不再执行工具。':'未完成状态与交接已保存；规划者将决定续作或等待。输出最后摘要，不再执行工具。'};
+    return {finishing:true,outcome:result.outcome,message:result.outcome==='complete'?'验收结果已提交；宿主仍会校验当前证据与结束原因，本轮执行到此结束。':'未完成状态与交接已保存；规划者将决定续作或等待，本轮执行到此结束。'};
    }}
   };
-  for(const key of ADAPTIVE_TOOLS){const spec=specs[key]!;registerTool({key,description:descriptions[key]!,schema:{type:'object',properties:spec.fields,required:spec.required,additionalProperties:false},params:{},required:[],execute:(p,c)=>spec.run(p,c)});}
+  for(const key of ADAPTIVE_TOOLS){const spec=specs[key]!;registerTool({key,description:descriptions[key]!,schema:{type:'object',properties:spec.fields,required:spec.required,additionalProperties:false},params:{},required:[],stopAfterTool:key==='finish_intent',execute:(p,c)=>spec.run(p,c)});}
  }
 }
 

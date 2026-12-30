@@ -141,7 +141,7 @@ export async function retryIntent(pool: Pool, intentId: number, maxAttempts: num
 /** 重启恢复：残留 running 意图回退 open（对照 restoreTaskRuntimes），租约清空 */
 export async function recoverOnBoot(pool: Pool): Promise<{ intentsReset: number; tasksResumed: number }> {
   const intents = await pool.query(
-    "UPDATE exploration_nodes SET state='open', claimed_by=NULL, claimed_at=NULL, updated_at=now() WHERE state='running'",
+    "UPDATE exploration_nodes SET state='open', claimed_by=NULL, claimed_at=NULL, attempts=GREATEST(attempts-1,0), updated_at=now() WHERE state='running'",
   );
   const tasks = await pool.query(
     "UPDATE tasks SET updated_at=now() WHERE status='running' AND paused = FALSE",
