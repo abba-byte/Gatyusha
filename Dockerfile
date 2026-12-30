@@ -75,6 +75,17 @@ RUN mkdir -p /tmp/playwright-install && cd /tmp/playwright-install \
 COPY pihost/requirements-search.txt ./requirements-search.txt
 RUN python3 -m venv /opt/gatyusha/search-venv && /opt/gatyusha/search-venv/bin/pip install --no-cache-dir -r requirements-search.txt
 ENV GATYUSHA_SEARCH_PYTHON=/opt/gatyusha/search-venv/bin/python
+# Shared OCR runtime for all tasks/workers. Keep it outside per-intent workspaces
+# so ddddocr/Pillow stay available across intents and container recreations.
+ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN python3 -m venv /opt/gatyusha/ocr-venv \
+ && /opt/gatyusha/ocr-venv/bin/pip install --no-cache-dir --index-url "$PIP_INDEX_URL" pillow ddddocr
+ENV PATH="/opt/gatyusha/ocr-venv/bin:${PATH}" GATYUSHA_OCR_PYTHON=/opt/gatyusha/ocr-venv/bin/python
+RUN SITE=$(/usr/bin/python3 -c 'import sysconfig;print(sysconfig.get_paths()["purelib"])') \
+ && VENV_SITE=$(/opt/gatyusha/ocr-venv/bin/python -c 'import sysconfig;print(sysconfig.get_paths()["purelib"])') \
+ && mkdir -p "$SITE" \
+ && echo "$VENV_SITE" > "$SITE/gatyusha-ocr.pth" \
+ && printf 'export PATH="/opt/gatyusha/ocr-venv/bin:$PATH"\nexport GATYUSHA_OCR_PYTHON=/opt/gatyusha/ocr-venv/bin/python\n' > /etc/profile.d/ocr-venv.sh
 COPY --from=network-build /opt/gatyusha/network/ /opt/gatyusha/network/
 COPY --from=backend-deps /opt/gatyusha/pihost/node_modules/ ./node_modules/
 COPY pihost/package.json ./
