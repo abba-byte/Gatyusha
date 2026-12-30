@@ -25,8 +25,11 @@ export function taskStream(native:StreamFn,resolver:TaskModelResolver,reportFail
    const abortWith=(message:string)=>{if(!abort.signal.aborted){abortMessage=message;abort.abort(new Error(message));}};
    const clearIdle=()=>{if(idleTimer){clearTimeout(idleTimer);idleTimer=undefined;}};
    const armIdle=()=>{clearIdle();idleTimer=setTimeout(()=>abortWith(`LLM stream idle timeout (${idleMs}ms)`),idleMs);};
-   const totalTimer=setTimeout(()=>abortWith(`LLM request deadline exceeded (${deadlineMs}ms)`),deadlineMs);
-   const cleanup=()=>{clearIdle();clearTimeout(totalTimer);};
+   let totalTimer:NodeJS.Timeout|undefined;
+   const armTotal=()=>{if(totalTimer)clearTimeout(totalTimer);totalTimer=setTimeout(()=>abortWith(`LLM request deadline exceeded (${deadlineMs}ms)`),deadlineMs);};
+   const touch=()=>{armTotal();armIdle();};
+   armTotal();
+   const cleanup=()=>{clearIdle();if(totalTimer){clearTimeout(totalTimer);totalTimer=undefined;}};
    const baseSignal=options?.signal;
    const callOptions={...options,signal:baseSignal?AbortSignal.any([baseSignal,abort.signal]):abort.signal};
    const abortError=()=>new Error(abortMessage||`LLM request deadline exceeded (${deadlineMs}ms)`);
@@ -37,7 +40,7 @@ export function taskStream(native:StreamFn,resolver:TaskModelResolver,reportFail
     const connect=override.connect?.attempts||policy.connect?.attempts||3;
     let committed=false,pending:AssistantMessageEvent[]=[],failure:AssistantMessage|undefined,connectAttempt=0,streamAttempt=0;
     for(;;){
-     committed=false;pending=[];failure=undefined;const start=Date.now();const wire:import('./profile-wire.ts').WireCaptureHolder={};
+     committed=false;pending=[];failure=undefined;const start=Date.now();const wire:import('./profile-wire.ts').WireCaptureHolder={touch};
      armIdle();
      // API key belongs to this immutable selection; parallel profile edits cannot
      // make an already selected request borrow another profile's credentials.
@@ -61,7 +64,7 @@ export function taskStream(native:StreamFn,resolver:TaskModelResolver,reportFail
      failure=result;
      // SDK connect retry is suppressed so explicit quota 429 cannot consume the
      // backup's budget in the first SDK before the router sees its body.
-     if(!committed&&!callOptions.signal.aborted&&retryableStream(failure.errorMessage??'')){
+     if(!committed&&!callOptions.signal.aborted&&!wire.retryExhausted&&retryableStream(failure.errorMessage??'')){
       const connecting=pending.length===0,connectInterval=override.connect?.interval_ms||policy.connect?.interval_ms||0;
       if(connecting&&connectAttempt<Math.max(0,connect)){const wait=connectInterval||Math.min(500*2**connectAttempt,4000);connectAttempt++;clearIdle();await delay(wait,undefined,{signal:callOptions.signal});continue;}
       if(streamAttempt<Math.max(0,streamCount)){const wait=interval||Math.min(500*2**streamAttempt,4000);streamAttempt++;connectAttempt=0;clearIdle();await delay(wait,undefined,{signal:callOptions.signal});continue;}

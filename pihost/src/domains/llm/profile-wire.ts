@@ -7,6 +7,7 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {currentCallContext,effectiveCallControls} from './call-policy.ts';
 import {acquireEndpointSlot,observeEndpointMessage,observeEndpointResponse,observeEndpointSuccess,waitEndpointBudget,waitEndpointCooldown} from './endpoint-budget.ts';
+import {isTransientModelError,isConcurrencyError} from './error-classification.ts';
 import {contextView,providerContext} from '../../pi/transcript.ts';
 const plannerRecoveryScope=new AsyncLocalStorage<boolean>();
 export function withPlannerRecovery<T>(enabled:boolean,call:()=>Promise<T>):Promise<T>{return plannerRecoveryScope.run(enabled,call);}
@@ -68,7 +69,7 @@ export class WireCapture{
 }
 
 const wireStorage=new AsyncLocalStorage<WireCapture>();
-export interface WireCaptureHolder{capture?:WireCapture}
+export interface WireCaptureHolder{capture?:WireCapture;touch?:()=>void;retryExhausted?:boolean}
 /** Mirror only bytes consumed by the provider, including partial/aborted streams. */
 export function captureWireFetch(baseFetch:typeof fetch,capture:WireCapture):typeof fetch{return async(input,init)=>{
  const request=new Request(input,init);
@@ -199,46 +200,83 @@ export function profileCall(native:StreamFn,pool:Pool,p:RuntimeProfile,model:Par
  capture.setEndpoint(pool,p);
  capture.setContext(context,effectiveCallControls(p,options));
  wireStorage.run(capture,()=>{void(async()=>{
+   let transientMax=10,transientBase=250,transientRetries=0;
+   const retryWait=async(attemptNumber:number)=>{
+    captureOut?.touch?.();
+    const retryStarted=performance.now();
+    try{
+     await waitEndpointCooldown(pool,p,options?.signal);
+     const jitter=Math.floor(Math.random()*Math.min(250,Math.max(20,transientBase/2)));
+     await delay(Math.min(4000,transientBase*2**Math.min(Math.max(0,attemptNumber-1),4))+jitter,undefined,{signal:options?.signal});
+    }finally{capture.performance.addRetryWait(performance.now()-retryStarted);}
+    captureOut?.touch?.();
+   };
+   const fail=(failure:unknown)=>{
+    if(captureOut&&transientRetries>0)captureOut.retryExhausted=true;
+    capture.performance.finish();
+    const aborted=!!options?.signal?.aborted,message=(failure as Error)?.message??String(failure);
+    const error:AssistantMessage={role:'assistant',content:[],api:model.api,provider:model.provider,model:model.id,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},stopReason:aborted?'aborted':'error',errorMessage:message,timestamp:Date.now()};
+    out.push({type:'error',reason:aborted?'aborted':'error',error});out.end(error);
+   };
    try{
     const estimate=Math.ceil(JSON.stringify(context).length/2)+(effectiveCallControls(p,options).maxTokens??16384);
     let policy:Record<string,any>=policyOverride??{};if(policyOverride===undefined){const raw=(await pool.query("SELECT value FROM app_settings WHERE key='llm.retry_policy'")).rows[0]?.value;try{policy=JSON.parse(raw??'{}');}catch{}}
-   const retries=Math.max(0,p.retry?.empty?.attempts||policy.empty?.attempts||2),interval=p.retry?.empty?.interval_ms||policy.empty?.interval_ms||0;
-   for(let attempt=0,capacityRetries=0;;attempt++){
-    const gateStarted=performance.now();
-    let settleBudget:(actual?:number)=>void;
-    try{
-      await waitProfileRate(pool,p,options?.signal);
-      settleBudget=await waitEndpointBudget(pool,p,estimate,options?.signal);
-    }finally{capture.performance.addRateWait(performance.now()-gateStarted);}
-    const release=await acquireEndpointSlot(pool,p,options?.signal);
-    let released=false;const done=()=>{if(!released){released=true;release();}};
-    try{
-     const stream=await native(model,providerContext(context),profileWireOptions(p,options));let committed=p.format!=='openai',pending:AssistantMessageEvent[]=[],emitted=false;
-     for await(const e of stream){
-      capture.performance.observe(e);
-      const real=e.type==='toolcall_start'||(e.type==='text_delta'||e.type==='thinking_delta'||e.type==='toolcall_delta')&&!!e.delta;
-      if(!committed&&!real){pending.push(e);continue;}
-      if(!committed){for(const prior of pending){out.push(prior);if(prior.type!=='error')emitted=true;}pending=[];committed=true;}
-      out.push(e);if(e.type!=='error')emitted=true;
+    const retries=Math.max(0,p.retry?.empty?.attempts||policy.empty?.attempts||2),interval=p.retry?.empty?.interval_ms||policy.empty?.interval_ms||0;
+    const transientRaw=p.retry?.transient?.attempts??policy.transient?.attempts??process.env.GATYUSHA_LLM_TRANSIENT_RETRIES??10;
+    transientMax=Number.isFinite(Number(transientRaw))?Math.max(0,Math.floor(Number(transientRaw))):10;
+    const transientBaseRaw=p.retry?.transient?.interval_ms??policy.transient?.interval_ms??250;
+    transientBase=Number.isFinite(Number(transientBaseRaw))?Math.max(0,Number(transientBaseRaw)):250;
+    for(let attempt=0,capacityRetries=0;;attempt++){
+     try{
+      const gateStarted=performance.now();
+      let settleBudget:(actual?:number)=>void;
+      try{
+       await waitProfileRate(pool,p,options?.signal);
+       settleBudget=await waitEndpointBudget(pool,p,estimate,options?.signal);
+      }finally{capture.performance.addRateWait(performance.now()-gateStarted);}
+      const release=await acquireEndpointSlot(pool,p,options?.signal);
+      let released=false;const done=()=>{if(!released){released=true;release();}};
+      try{
+       captureOut?.touch?.();
+       const stream=await native(model,providerContext(context),profileWireOptions(p,options));let committed=p.format!=='openai',pending:AssistantMessageEvent[]=[],emitted=false;
+       for await(const e of stream){
+        capture.performance.observe(e);
+        // Transient provider errors stay inside the model scheduler until retries are exhausted.
+        if(e.type==='error')continue;
+        const real=e.type==='toolcall_start'||(e.type==='text_delta'||e.type==='thinking_delta'||e.type==='toolcall_delta')&&!!e.delta;
+        if(!committed&&!real){pending.push(e);continue;}
+        if(!committed){for(const prior of pending){out.push(prior);emitted=true;}pending=[];committed=true;}
+        out.push(e);emitted=true;
+       }
+       const result=await stream.result();
+       const actual=(Number(result.usage?.input)||0)+(Number(result.usage?.output)||0)+(Number(result.usage?.cacheRead)||0)+(Number(result.usage?.cacheWrite)||0);
+       settleBudget(actual||undefined);
+       if(result.stopReason==='error'){
+        const message=result.errorMessage??'';
+        const capacity=observeEndpointMessage(pool,p,message);
+        if(capacity&&!emitted&&capacityRetries<1&&!options?.signal?.aborted){
+         capacityRetries+=1;done();await retryWait(capacityRetries);continue;
+        }
+        if(!emitted&&!options?.signal?.aborted&&isTransientModelError(message)&&!isConcurrencyError(message)&&transientRetries<transientMax){
+         transientRetries+=1;done();await retryWait(transientRetries);continue;
+        }
+       }
+       if(result.stopReason!=='error'&&result.stopReason!=='aborted')observeEndpointSuccess(pool,p);
+       if(p.format==='openai'&&!committed&&result.stopReason==='stop'&&!result.content.length&&attempt<retries&&!options?.signal?.aborted){const retryStarted=performance.now();try{await delay(interval||Math.min(500*2**attempt,8000),undefined,{signal:options?.signal});}finally{capture.performance.addRetryWait(performance.now()-retryStarted);}continue;}
+       if(result.stopReason!=='error'&&result.stopReason!=='aborted')for(const e of pending)out.push(e);
+       if(result.stopReason==='error'||result.stopReason==='aborted')out.push({type:'error',reason:result.stopReason==='aborted'?'aborted':'error',error:result});
+       if(captureOut&&transientRetries>0&&(result.stopReason==='error'||result.stopReason==='aborted'))captureOut.retryExhausted=true;
+       capture.performance.finish();out.end(result);return;
+      } finally { done(); }
+     }catch(e){
+      let failure:unknown=e;const initialMessage=(e as Error)?.message??String(e);observeEndpointMessage(pool,p,initialMessage);
+      if(!options?.signal?.aborted&&isTransientModelError(initialMessage)&&!isConcurrencyError(initialMessage)&&transientRetries<transientMax){
+       transientRetries+=1;
+       try{await retryWait(transientRetries);continue;}catch(retryError){failure=retryError;}
+      }
+      fail(failure);return;
      }
-     const result=await stream.result();
-     const actual=(Number(result.usage?.input)||0)+(Number(result.usage?.output)||0)+(Number(result.usage?.cacheRead)||0)+(Number(result.usage?.cacheWrite)||0);
-     settleBudget(actual||undefined);
-     // Gateway concurrency rejection may surface as a stream error instead of HTTP 429.
-     // Retry inside the same rate-limited call while nothing has been emitted yet.
-     if(result.stopReason==='error'&&observeEndpointMessage(pool,p,result.errorMessage??'')&&!emitted&&capacityRetries<1&&!options?.signal?.aborted){
-      capacityRetries+=1;done();
-      const retryStarted=performance.now();
-      try{await waitEndpointCooldown(pool,p,options?.signal);}finally{capture.performance.addRetryWait(performance.now()-retryStarted);}
-      continue;
-     }
-     if(result.stopReason!=='error'&&result.stopReason!=='aborted')observeEndpointSuccess(pool,p);
-     if(p.format==='openai'&&!committed&&result.stopReason==='stop'&&!result.content.length&&attempt<retries&&!options?.signal?.aborted){const retryStarted=performance.now();try{await delay(interval||Math.min(500*2**attempt,8000),undefined,{signal:options?.signal});}finally{capture.performance.addRetryWait(performance.now()-retryStarted);}continue;}
-     // A synthetic start is not an emitted supplier event on an OpenAI error.
-     for(const e of pending)if(result.stopReason!=='error'&&result.stopReason!=='aborted'||e.type==='error')out.push(e);
-     capture.performance.finish();out.end(result);return;
-    } finally { done(); }
-   }
-  }catch(e){observeEndpointMessage(pool,p,(e as Error).message??String(e));capture.performance.finish();const error:AssistantMessage={role:'assistant',content:[],api:model.api,provider:model.provider,model:model.id,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},stopReason:options?.signal?.aborted?'aborted':'error',errorMessage:(e as Error).message??String(e),timestamp:Date.now()};out.push({type:'error',reason:error.stopReason==='aborted'?'aborted':'error',error});out.end(error);}
+    }
+   }catch(e){fail(e);}
  })();});return out;
 }
