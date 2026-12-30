@@ -24,6 +24,7 @@ export function TaskProgressStatus({ task, compact = false }: { task: Task; comp
     queued = task.queued,
     progress = task.progress,
     waiting = progress?.phase === "planning_retry_wait",
+    waitingCondition = progress?.phase === "waiting_condition",
     planning = progress?.phase === "planning" || progress?.phase === "planning_recovery";
   const updated = progress?.updated_at ? new Date(progress.updated_at).getTime() : NaN;
   const elapsed = Number.isFinite(updated) ? Math.max(0, Math.floor((now - updated) / 1000)) : 0;
@@ -43,20 +44,22 @@ export function TaskProgressStatus({ task, compact = false }: { task: Task; comp
     ? "任务已暂停"
     : queued
       ? "任务已受理，正在等待执行条件"
-      : stalled
-        ? tr("规划疑似停滞（心跳中断 {{v0}}s）", { v0: heartbeatAge })
-        : stepLabel || progress?.message || "任务已启动，正在准备执行";
+      : waitingCondition
+        ? progress?.message || tr("等待条件")
+        : stalled
+          ? tr("规划疑似停滞（心跳中断 {{v0}}s）", { v0: heartbeatAge })
+          : stepLabel || progress?.message || "任务已启动，正在准备执行";
   const nextAttempt = progress?.next_attempt_at ? new Date(progress.next_attempt_at).getTime() : NaN;
   const remaining = Number.isFinite(nextAttempt) ? Math.max(0, Math.ceil((nextAttempt - now) / 1000)) : null;
-  const showTiming = waiting || stalled || !!stepLabel || elapsed >= 5;
+  const showTiming = waiting || stalled || !!stepLabel || (elapsed >= 5 && !waitingCondition);
   return (
     <div
       className={compact ? "task-progress-status task-progress-compact" : "task-progress-status"}
       role="status"
-      data-phase={paused ? "paused" : queued ? "queued" : stalled ? "planning_stalled" : (progress?.phase ?? "starting")}
+      data-phase={paused ? "paused" : queued ? "queued" : stalled ? "planning_stalled" : waitingCondition ? "waiting_condition" : (progress?.phase ?? "starting")}
       data-step={planning ? progress?.step_state ?? undefined : undefined}
     >
-      <span className={`stream-status-track ${paused || queued || waiting || stalled ? "stream-status-track-idle" : ""}`} aria-hidden="true">
+      <span className={`stream-status-track ${paused || queued || waiting || waitingCondition || stalled ? "stream-status-track-idle" : ""}`} aria-hidden="true">
         <span />
       </span>
       <span className={compact ? "min-w-0 truncate" : "min-w-0 break-words"} title={message}>{message}</span>

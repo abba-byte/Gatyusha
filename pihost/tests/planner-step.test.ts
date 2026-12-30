@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {parsePlannerDecision,boundPlannerValue,plannerClip,PlannerStepValidationError} from '../src/domains/tasks/planner-step.ts';
 import {preflightPlannerDecision,parsePlannerRef,typedPlannerRef} from '../src/domains/tasks/planner-refs.ts';
-import {plannerWaitDelay,plannerRetryDelay,plannerInvalidActionDelay} from '../src/domains/tasks/planner-recovery.ts';
+import {plannerWaitDelay,plannerRetryDelay,plannerInvalidActionDelay,plannerGate} from '../src/domains/tasks/planner-recovery.ts';
 
 test('single-step planner parses fenced JSON decision and keeps bounded actions',()=>{
   const decision=parsePlannerDecision('```json\n{"summary":"resolve gap","memory":"next inspect /admin","actions":[{"tool":"resolve_follow_up","params":{"fact_id":12,"reason":"verified by 34","evidence_ids":[34]}},{"tool":"add_intent","params":{"intents":[{"summary":"probe A","test_key":"probe-a"},{"summary":"probe B","test_key":"probe-b"}]}}]}\n```');
@@ -47,4 +47,16 @@ test('planner typed refs normalize evidence ids and reject cross-kind references
 test('invalid action retries short and then falls back to normal error backoff',()=>{
   assert.deepEqual([1,2,3].map(streak=>plannerInvalidActionDelay(streak,1)),[15000,30000,60000]);
   assert.equal(plannerInvalidActionDelay(4,3),plannerRetryDelay(3));
+});
+
+
+test('planner gate parks all-blocked work as waiting_condition until the trigger changes', async()=>{
+  const fakePool={query:async()=>({rows:[{running:0,open:0,blocked:3,pending_reviews:0,last_step:'2026-12-30T08:00:00Z'}]})} as any;
+  const parked=await plannerGate(fakePool,26);
+  assert.equal(parked.needed,false);
+  assert.equal(parked.reason,'waiting_condition');
+  assert.equal(parked.blocked,3);
+  const triggered=await plannerGate(fakePool,26,{triggerChanged:true});
+  assert.equal(triggered.needed,true);
+  assert.equal(triggered.reason,'condition_trigger_changed');
 });

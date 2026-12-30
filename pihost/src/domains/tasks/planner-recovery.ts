@@ -1,10 +1,10 @@
 import type {Pool} from 'pg';
 
-export type PlannerOutcome='progress'|'waiting'|'idle'|'length'|'error'|'invalid_action'|undefined;
+export type PlannerOutcome='progress'|'waiting'|'waiting_condition'|'idle'|'length'|'error'|'invalid_action'|undefined;
 export type PlannerStrategy='normal'|'compact'|'single_gap'|'alternate'|'evidence';
 export interface PlannerPlan {strategy:PlannerStrategy;failures:number;history:{strategy:string;outcome:string;at:string}[]}
 export type PlannerPhaseReporter=(state:string,detail?:Record<string,unknown>)=>Promise<void>;
-export interface PlannerGateResult{needed:boolean;reason:string;running:number;open:number;pending_reviews:number}
+export interface PlannerGateResult{needed:boolean;reason:string;running:number;open:number;blocked?:number;pending_reviews:number}
 export function plannerStrategy(failures:number):PlannerStrategy {
  return failures===0?'normal':failures===1?'compact':(['single_gap','alternate','evidence'] as const)[(failures-2)%3]!;
 }
@@ -48,17 +48,21 @@ export async function plannerRevisions(pool:Pool,taskId:number):Promise<{model:s
 }
 
 /** Cheap deterministic gate evaluated before any model call. */
-export async function plannerGate(pool:Pool,taskId:number,options:{force?:boolean}={}):Promise<PlannerGateResult>{
- if(options.force)return {needed:true,reason:'forced',running:0,open:0,pending_reviews:0};
+export async function plannerGate(pool:Pool,taskId:number,options:{force?:boolean;triggerChanged?:boolean}={}):Promise<PlannerGateResult>{
+ if(options.force)return {needed:true,reason:'forced',running:0,open:0,blocked:0,pending_reviews:0};
  const r=(await pool.query(`SELECT
    (SELECT count(*)::int FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND COALESCE(assessment_state,'active')='active' AND state='running') AS running,
    (SELECT count(*)::int FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND COALESCE(assessment_state,'active')='active' AND state='open') AS open,
+   (SELECT count(*)::int FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND COALESCE(assessment_state,'active')='active' AND state='blocked') AS blocked,
    (SELECT count(*)::int FROM task_completion_reviews WHERE task_id=$1 AND status='pending') AS pending_reviews,
    (SELECT max(ts) FROM business_events WHERE business_kind='task' AND business_id=$2 AND event_type='planner_step') AS last_step
  `,[taskId,String(taskId)])).rows[0];
- const running=Number(r.running),open=Number(r.open),pendingReviews=Number(r.pending_reviews);
- if(running+open===0)return {needed:true,reason:'no_runnable_intent',running,open,pending_reviews:pendingReviews};
- if(pendingReviews>0)return {needed:true,reason:'completion_review',running,open,pending_reviews:pendingReviews};
+ const running=Number(r.running),open=Number(r.open),blocked=Number(r.blocked),pendingReviews=Number(r.pending_reviews);
+ if(pendingReviews>0)return {needed:true,reason:'completion_review',running,open,blocked,pending_reviews:pendingReviews};
+ if(running+open===0){
+  if(blocked>0)return options.triggerChanged?{needed:true,reason:'condition_trigger_changed',running,open,blocked,pending_reviews:pendingReviews}:{needed:false,reason:'waiting_condition',running,open,blocked,pending_reviews:pendingReviews};
+  return {needed:true,reason:'no_runnable_intent',running,open,blocked,pending_reviews:pendingReviews};
+ }
  const lastStep=r.last_step;
  if(!lastStep)return {needed:true,reason:'no_prior_decision',running,open,pending_reviews:pendingReviews};
  const changes=(await pool.query(`SELECT
@@ -89,8 +93,16 @@ export async function runPlannerRound(pool:Pool,taskId:number,attempt:(plan:Plan
  const modelChanged=state.model_revision!==revisions.model,workChanged=state.work_revision!==revisions.work;
  if(!modelChanged&&!workChanged&&clock()<new Date(state.next_attempt_at).getTime())return;
  let failures=modelChanged?0:Number(state.failures),idleRounds=Number(state.idle_rounds??0),history:PlannerPlan['history']=state.history??[];
- const gate=await plannerGate(pool,taskId,{force:forced||modelChanged||['error','length','idle','invalid_action'].includes(String(state.last_outcome))});
+ const gate=await plannerGate(pool,taskId,{force:forced||modelChanged||['error','length','invalid_action'].includes(String(state.last_outcome)),triggerChanged:workChanged});
  if(!gate.needed){
+  if(gate.reason==='waiting_condition'){
+   const message='当前所有活跃意图均在等待条件，等待新证据或条件恢复后重新规划',next=new Date(clock()+3600000);
+   await pool.query(`UPDATE task_planner_recovery SET model_revision=$2,work_revision=$3,last_outcome='waiting_condition',idle_rounds=0,message=$4,next_attempt_at=$5,updated_at=now(),
+    heartbeat_at=now(),step_state=NULL,step_detail='{}'::jsonb WHERE task_id=$1`,
+    [taskId,revisions.model,revisions.work,message,next]);
+   await event(pool,taskId,'planner_waiting_condition',{reason:gate.reason,blocked:gate.blocked??0,running:gate.running,open:gate.open,pending_reviews:gate.pending_reviews,next_attempt_at:next.toISOString()});
+   return;
+  }
   // Deterministic wait: active work exists and no actionable event arrived since the last decision.
   const delay=plannerWaitDelay(idleRounds),next=new Date(clock()+delay),nextIdle=Math.min(20,idleRounds+1);
   await pool.query(`UPDATE task_planner_recovery SET model_revision=$2,work_revision=$3,last_outcome='waiting',idle_rounds=$6,message=$4,next_attempt_at=$5,updated_at=now(),
@@ -121,6 +133,14 @@ export async function runPlannerRound(pool:Pool,taskId:number,attempt:(plan:Plan
   if(!await admitted()||!outcome)return;
   if(outcome==='progress'){await pool.query('DELETE FROM task_planner_recovery WHERE task_id=$1',[taskId]);return;}
   history=[...history,{strategy,outcome,at:new Date(clock()).toISOString()}].slice(-8);
+  if(outcome==='waiting_condition'){
+   const message='当前所有活跃意图均在等待条件，等待新证据或条件恢复后重新规划',next=new Date(clock()+3600000);
+   await pool.query(`UPDATE task_planner_recovery SET failures=$2,idle_rounds=0,history=$3,last_outcome='waiting_condition',message=$4,next_attempt_at=$5,updated_at=now(),
+    heartbeat_at=now(),step_state=NULL,step_detail='{}'::jsonb WHERE task_id=$1`,
+    [taskId,failures,JSON.stringify(history),message,next]);
+   await event(pool,taskId,'planner_waiting_condition',{reason:'active_intents_blocked',blocked:0,running:0,open:0,pending_reviews:0,next_attempt_at:next.toISOString()});
+   return;
+  }
   const invalidStreak=outcome==='invalid_action'?(()=>{let count=0;for(let i=history.length-1;i>=0&&history[i]!.outcome==='invalid_action';i--)count++;return count;})():0;
   if(outcome==='waiting'||outcome==='idle')idleRounds=Math.min(20,idleRounds+1);
   if(outcome!=='waiting')failures=Math.min(1000000,failures+1);

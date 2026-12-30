@@ -1232,7 +1232,10 @@ export class TaskEngine {
       if((await this.pool.query('SELECT 1 FROM task_fingerprint_state WHERE task_id=$1 AND completion_requested UNION ALL SELECT 1 FROM task_poc_state WHERE task_id=$1 AND completion_requested UNION ALL SELECT 1 FROM android_task_state WHERE task_id=$1 AND completion_requested',[run.taskId])).rowCount)run.pending=true;
       const intents=await this.graph.nodes(run.taskId,'intent');
       const activeIntents=intents.filter(n=>['open','running'].includes(n.state));
-      await taskProgress(this.pool,run.taskId,activeIntents.length?'testing':'monitoring',activeIntents.length?'本轮规划已完成，正在推进已派发的检查':'本轮检查已结束，等待新线索或下一轮规划');
+      const activeBlocked=intents.filter(n=>(n.assessment_state??'active')==='active'&&n.state==='blocked').length;
+      const progressPhase=activeIntents.length?'testing':activeBlocked?'waiting_condition':'monitoring';
+      const progressMessage=activeIntents.length?'本轮规划已完成，正在推进已派发的检查':activeBlocked?'当前所有活跃意图均在等待条件，等待新证据或条件恢复后重新规划':'本轮检查已结束，等待新线索或下一轮规划';
+      await taskProgress(this.pool,run.taskId,progressPhase,progressMessage);
       await this.emit(run.taskId,'planner_step',{summary:decision.summary,memory:decision.memory,actions:decision.actions.map(action=>action.tool),results:execution.results,executed:execution.executed,failed:execution.failed});
       await this.emit(run.taskId, 'planner_done', { intents: intents.length, actions: execution.results.length });
       // A worker can publish new evidence while the model is thinking. Only
@@ -1247,7 +1250,7 @@ export class TaskEngine {
       if(task.execution_mode!=='continuous'&&!(await this.pool.query("SELECT 1 FROM exploration_nodes WHERE task_id=$1 AND kind='goal' AND state<>'met' AND NOT payload ? 'resolution' LIMIT 1",[run.taskId])).rowCount)run.pending=true;
       if(task.execution_mode==='continuous'&&await finishDiscoveryIfReady(this.pool,run.taskId))this.abort(run.taskId);
       const changed=afterAction.work!==beforeAction.work||afterAction.progress!==beforeAction.progress;
-      outcome=changed?'progress':(execution.failed>0&&execution.executed===0)?'invalid_action':activeIntents.length?'waiting':'idle';
+      outcome=changed?'progress':(execution.failed>0&&execution.executed===0)?'invalid_action':activeIntents.length?'waiting':activeBlocked?'waiting_condition':'idle';
     } catch (err) {
       if (err instanceof PlannerStepValidationError) {
         outcome='invalid_action';
