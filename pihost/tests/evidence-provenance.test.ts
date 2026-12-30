@@ -45,6 +45,30 @@ test('agent-authored tasks cannot launder their goal into a user constraint',asy
  for(const reference of ['task.original_request','task.goal'])await assert.rejects(constraintSource(db,1,'Do not inspect files.','goals',{kind:'user',reference,quote:'Do not inspect files.'}),/不是用户原话/);
 });
 
+test('Bash base-url variables expand to actual request URLs for evidence matching',()=>{
+ const asset='http://172.21.0.1:8081/api/user/balance-records';
+ assert.equal(receiptTargetsAsset({command:'H=http://172.21.0.1:8081\ncurl -s "$H/api/user/balance-records"'},{url:asset}),true);
+ assert.equal(receiptTargetsAsset({command:"BASE=http://127.0.0.1:8081; curl -s ${BASE}/actuator/env"},{url:'http://127.0.0.1:8081/actuator/env'}),true);
+ assert.equal(receiptTargetsAsset({command:'H=http://172.21.0.1:8081\ncurl -s $H/api/user/orders'},{url:asset}),false);
+ assert.equal(receiptTargetsAsset({command:'H=http://172.21.0.1:8081\ncurl -s $H/api/user/balance-records'},{url:asset,domain:'172.21.0.0'}),true);
+});
+
+test('asset locator failures report cited receipt targets and correction options',async()=>{
+ const db={query:async(sql:string)=>{
+  if(sql.includes('FROM tool_calls'))return {rows:[{id:31,tool_key:'http_request',params:{url:'https://sample.test/other',method:'GET'},result:'ok',is_error:false,finished_at:'2026-12-04T00:00:00Z',business_id:'task-1-intent-4'}]};
+  if(sql.includes('FROM assets'))return {rows:[{id:3,url:'https://sample.test/item'}]};
+  throw new Error('Unexpected query');
+ }} as unknown as Pick<PoolClient,'query'>;
+ await assert.rejects(recordAssetTestEvidence(db,1,10,{confidence:'observed',evidence:'200 ok',validation:{tool_call_ids:[31]}},[3]),error=>{
+  const message=String((error as Error).message);
+  assert.match(message,/资产定位符/);
+  assert.match(message,/实际可见目标/);
+  assert.match(message,/sample\.test\/other/);
+  assert.match(message,/计分\/提交回执/);
+  return true;
+ });
+});
+
 test('inventory and inferred facts never produce tested receipts',async()=>{
  let queries=0;
  const db={query:async()=>{queries++;return {rows:[]};}} as unknown as Pick<PoolClient,'query'>;

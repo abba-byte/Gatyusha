@@ -18,8 +18,61 @@ export function validationReceiptIds(raw:unknown):number[]{
  if(!Array.isArray(ids)||!ids.length||ids.length>16||ids.some(id=>!Number.isSafeInteger(id)||id<=0))throw new Error('validation.tool_call_ids必须包含1至16个真实工具回执ID');
  return [...new Set(ids)];
 }
+function receiptCommandText(params:unknown):string{
+ if(params&&typeof params==='object'&&!Array.isArray(params)){
+  const command=(params as Row).command;
+  if(typeof command==='string'&&command.trim())return command;
+ }
+ return '';
+}
+/** Expand simple command-local shell variables (H=http://host; curl $H/path)
+ * so a receipt using a base-URL variable still exposes its actual request URLs. */
+export function shellExpandedCommands(command:string):string[]{
+ const vars=new Map<string,string[]>();
+ const assign=/(?:^|[\s;&|()])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"]*)"|'([^']*)'|([^\s;&|()]+))/g;
+ let match:RegExpExecArray|null;
+ while((match=assign.exec(command))){
+  const name=match[1]!,value=(match[2]??match[3]??match[4]??'').trim();
+  if(!name||!value||value.includes('$(')||value.includes('`'))continue;
+  const list=vars.get(name)??[];
+  if(!list.includes(value)&&list.length<4){list.push(value);vars.set(name,list);}
+ }
+ let variants=[command];
+ for(const [name,values] of vars){
+  const pattern=`\\$\\{${name}\\}|\\$${name}(?![A-Za-z0-9_])`;
+  const next:string[]=[];
+  for(const variant of variants){
+   if(!new RegExp(pattern).test(variant)){next.push(variant);continue;}
+   for(const value of values){
+    if(next.length>=48)break;
+    next.push(variant.replace(new RegExp(pattern,'g'),()=>value));
+   }
+  }
+  variants=[...new Set(next)];
+ }
+ return variants;
+}
+function receiptTexts(params:unknown):string[]{
+ const serialized=JSON.stringify(params??{});
+ const texts=[serialized];
+ const command=receiptCommandText(params);
+ if(command)for(const variant of shellExpandedCommands(command))if(!texts.includes(variant))texts.push(variant);
+ return texts;
+}
+function urlsInTexts(texts:string[]):URL[]{
+ const urls:URL[]=[],seen=new Set<string>();
+ for(const text of texts)for(const match of text.matchAll(/https?:\/\/[^\s"'`<>\\]+/g)){
+  const raw=match[0].replace(/[),.;]+$/,'');
+  try{const url=new URL(raw);if(!seen.has(url.href)){seen.add(url.href);urls.push(url);}}catch{/* ignore malformed */}
+ }
+ return urls;
+}
+export function receiptVisibleTargets(params:unknown):string[]{
+ return urlsInTexts(receiptTexts(params)).map(url=>url.href);
+}
 export function receiptTargetsAsset(params:unknown,asset:Row):boolean{
  const serialized=JSON.stringify(params??{});
+ const texts=receiptTexts(params);
  // A templated url (/api/orders/{order_no}) is not a literal locator: its text
  // never appears in a real request, so fall through to the prefix comparison.
  const templatedUrl=typeof asset.url==='string'&&/\{[^}]+\}/.test(asset.url);
@@ -27,13 +80,13 @@ export function receiptTargetsAsset(params:unknown,asset:Row):boolean{
  // A locator must be an actual argument/command token, not a coincidental id.
  const exact=candidates.some(locator=>{
   const escaped=locator.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-  return new RegExp('(?<![A-Za-z0-9_.-])'+escaped+'(?![A-Za-z0-9_./:%-])').test(serialized);
+  const pattern=new RegExp('(?<![A-Za-z0-9_.-])'+escaped+'(?![A-Za-z0-9_./:%-])');
+  return pattern.test(serialized)||texts.some(text=>text!==serialized&&pattern.test(text));
  });
  if(exact)return true;
  // Alias-aware: the same target host may be reached through a loopback or
  // gateway alias, so a receipt for 172.18.0.1 still counts for 127.0.0.1.
- const urls:URL[]=[];
- for(const match of serialized.matchAll(/https?:\/\/[^\s"'`<>\\]+/g)){try{urls.push(new URL(match[0]));}catch{/* ignore malformed */}}
+ const urls=urlsInTexts(texts);
  if(!urls.length)return false;
  if(typeof asset.url==='string'&&asset.url){
   // A template asset such as /api/orders/{order_no} is never reachable at its
@@ -76,7 +129,11 @@ export async function recordAssetTestEvidence(db:Pick<PoolClient,'query'>,taskId
   const matching=receipts.filter(r=>receiptTargetsAsset(r.params,asset));
   if(!matching.length){
    const locator=asset.url||asset.domain||asset.ip||`#${asset.id}`;
-   throw new Error(`资产 ${locator}（id=${asset.id}）在 validation.tool_call_ids 引用的回执参数中没有任何定位符：回执的请求参数里必须出现该资产的 url、域名或 ip（127.0.0.1 与 172.18.0.1 等别名视为同一目标）。请改引用实际请求过该资产的那条执行回执；若回执是 Bash 脚本执行，请把目标 URL 直接写入命令参数（如 python script.py https://... 或 curl https://...），或改用 http_request 发起请求，仅含脚本路径的 Bash 回执无法证明请求目标。`);
+   const observed=receipts.map(receipt=>{
+    const targets=receiptVisibleTargets(receipt.params);
+    return `#${receipt.id}(${receipt.tool_key})→${targets.length?targets.slice(0,3).join('、'):'未识别到目标 URL'}`;
+   }).join('；');
+   throw new Error(`资产定位符校验失败：资产 ${locator}（id=${asset.id}）在 validation.tool_call_ids 引用的回执参数中没有任何定位符：回执的请求参数里必须出现该资产的 url、域名或 ip（127.0.0.1 与 172.18.0.1 等别名视为同一目标）。本次引用回执实际可见目标：${observed}。请把 asset_ids 收缩为这些回执实际命中的资产，或为 ${locator} 改引用真正请求它的执行回执（Bash 请把完整 URL 或可解析的变量如 H=http://host:port 后 $H/path 写入命令，或改用 http_request）；计分/提交回执、records/清单查询回执、负对照或随机路径回执不能证明目标业务资产；若本事实只是提交或资料记录，请去掉相应 asset_ids 或 validation，作为观察记录保存。`);
   }
   for(const receipt of matching){
    const snapshot={id:String(receipt.id),tool:receipt.tool_key,business_id:receipt.business_id,finished_at:receipt.finished_at,params_sha256:createHash('sha256').update(JSON.stringify(receipt.params)).digest('hex')};
