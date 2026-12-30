@@ -951,7 +951,7 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
         // 快照（回滚用）→ 批量重开 blocked → 复活任务；失败回滚每条
         const before = await ctx.pool.query("SELECT id, state, blocked_reason FROM exploration_nodes WHERE task_id=$1 AND kind='intent' AND state='blocked'", [id]);
         const reopened = await ctx.pool.query(
-          "UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, updated_at=now() WHERE task_id=$1 AND kind='intent' AND state='blocked' AND (COALESCE(payload->>'verification_id','') !~ '^[0-9]+$' OR EXISTS(SELECT 1 FROM finding_verifications v JOIN findings f ON f.id=v.finding_id WHERE v.id=(payload->>'verification_id')::bigint AND v.review_intent_id=exploration_nodes.id AND v.state IN('pending','running','needs_evidence') AND v.evidence_version=f.evidence_version)) RETURNING id",
+          "UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, updated_at=now() WHERE task_id=$1 AND kind='intent' AND state='blocked' AND COALESCE(assessment_state,'active')='active' AND (COALESCE(payload->>'verification_id','') !~ '^[0-9]+$' OR EXISTS(SELECT 1 FROM finding_verifications v JOIN findings f ON f.id=v.finding_id WHERE v.id=(payload->>'verification_id')::bigint AND v.review_intent_id=exploration_nodes.id AND v.state IN('pending','running','needs_evidence') AND v.evidence_version=f.evidence_version)) RETURNING id",
           [id],
         );
         const n = reopened.rowCount ?? 0;
@@ -979,6 +979,11 @@ export async function routeRequest(req: IncomingMessage, res: ServerResponse, ct
           [iid, id],
         );
         if (staleReview.rowCount) return json(res, 409, { error: "该意图对应的独立复核已完成或已被新证据版本替代，无需重跑" });
+        const invalidated = await ctx.pool.query(
+          "SELECT 1 FROM exploration_nodes WHERE id=$1 AND task_id=$2 AND kind='intent' AND COALESCE(assessment_state,'active')<>'active'",
+          [iid, id],
+        );
+        if (invalidated.rowCount) return json(res, 409, { error: "该意图的依据已失效或待复核，不能直接重跑" });
         const reopened = await ctx.pool.query(
           "UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, updated_at=now() WHERE id=$1 AND task_id=$2 AND kind='intent' AND state IN ('blocked','exhausted','stopped') RETURNING id",
           [iid, id],

@@ -36,8 +36,22 @@ export async function routeExploration(req:IncomingMessage,res:ServerResponse,ur
       const limit=Math.min(500,Math.max(1,Number(url.searchParams.get('limit'))||300)),before=Number(url.searchParams.get('before'))||0;
       const paged=url.searchParams.has('before')||url.searchParams.has('page');
       const ns=(await ctx.pool.query(`WITH ${directExplorationScope} SELECT n.*,s.inherited,CASE WHEN s.inherited THEN s.task_id END AS source_task_id
-        FROM exploration_nodes n JOIN scopes s USING(exploration_id) WHERE kind='intent' AND (NOT s.inherited ${paged?"OR state IN('done','blocked','exhausted','stopped')":''})
-        AND ($2::bigint=0 OR id<$2) ORDER BY id DESC LIMIT $3`,[taskId,before,limit+1])).rows;
+        FROM exploration_nodes n JOIN scopes s USING(exploration_id) WHERE n.kind='intent'
+        AND (n.state<>'blocked' OR (
+          COALESCE(n.assessment_state,'active')='active'
+          AND (
+            COALESCE(n.payload->>'verification_id','') !~ '^[0-9]+$'
+            OR EXISTS(
+              SELECT 1 FROM finding_verifications v JOIN findings f ON f.id=v.finding_id
+              WHERE v.id=(n.payload->>'verification_id')::bigint
+                AND v.review_intent_id=n.id
+                AND v.state IN('pending','running','needs_evidence')
+                AND v.evidence_version=f.evidence_version
+            )
+          )
+        ))
+        AND (NOT s.inherited ${paged?"OR n.state IN('done','blocked','exhausted','stopped')":''})
+        AND ($2::bigint=0 OR n.id<$2) ORDER BY n.id DESC LIMIT $3`,[taskId,before,limit+1])).rows;
       json(res,200,paged?{items:ns.slice(0,limit).map(nodeDTO),has_more:ns.length>limit}:ns.slice(0,limit).map(nodeDTO));
     }return true;
   }

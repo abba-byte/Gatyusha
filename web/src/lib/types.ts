@@ -472,6 +472,7 @@ export interface TaskNode {
   inherited?: boolean;
   delete_reason?: string; // 意图假删除(state='deleted')时的删除原因
   finding_path?: boolean;
+  assessment_state?: string; // active | requires_review | superseded
 }
 
 // 播报板一页:按创建顺序分页的节点 + 这一页涉及的边 + 边另一端的节点(refs,按 id 索引),

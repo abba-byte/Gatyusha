@@ -393,12 +393,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
-  // 批量重跑本任务全部 blocked。
+  // 批量重跑本任务全部可执行的 blocked（已失效/被取代的复核意图由服务端排除）。
   const rerunAll = async () => {
     markRerun("__all__", true);
     try {
       await api.rerunBlocked(taskId);
-      setIntents((prev) => prev.map((i) => (i.state === "blocked" ? { ...i, state: "open" } : i)));
+      const refreshed = await api.intents(taskId);
+      setIntents(refreshed);
     } catch {
       // ignore
     } finally {
@@ -482,7 +483,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     [tokensOpen, setTokensOpen] = React.useState(false),
     [briefOpen, setBriefOpen] = React.useState(false);
   const running = intents.filter((i) => i.state === "running");
-  const blocked = intents.filter((i) => i.state === "blocked");
+  const blocked = intents.filter(
+    (i) => i.state === "blocked" && (i.assessment_state ?? "active") === "active",
+  );
   const taskFindings = findings.filter((f) => f.task_id === taskId);
   // token 合计（跨全部模型），用于卡片头部总览。
   const tokenTotals = modelTokens.reduce(

@@ -34,9 +34,14 @@ async function mkTask(status: string): Promise<number> {
   const t = (await pool.query("INSERT INTO tasks (name,goal,status) VALUES ($1,'g',$2) RETURNING id", [`r-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, status])).rows[0] as { id: number };
   return Number(t.id);
 }
-async function mkIntent(taskId: number, state: string, blockedReason?: string): Promise<number> {
-  const n = (await pool.query("INSERT INTO exploration_nodes (task_id,kind,title,state,blocked_reason) VALUES ($1,'intent','t',$2,$3) RETURNING id", [taskId, state, blockedReason ?? null])).rows[0] as { id: number };
+async function mkIntent(taskId: number, state: string, blockedReason?: string, assessmentState = "active"): Promise<number> {
+  const n = (await pool.query("INSERT INTO exploration_nodes (task_id,exploration_id,kind,title,state,blocked_reason,assessment_state) SELECT $1,t.exploration_id,'intent','t',$2,$3,$4 FROM tasks t WHERE t.id=$1 RETURNING id", [taskId, state, blockedReason ?? null, assessmentState])).rows[0] as { id: number };
   return Number(n.id);
+}
+async function bindExploration(taskId: number): Promise<number> {
+  const ex = (await pool.query("INSERT INTO explorations (goal) VALUES ('g') RETURNING id")).rows[0] as { id: number };
+  await pool.query("UPDATE tasks SET exploration_id=$2 WHERE id=$1", [taskId, ex.id]);
+  return Number(ex.id);
 }
 
 test("F03 rerun 单条：状态门 + 复活终态任务 + 事件", async () => {
@@ -92,6 +97,54 @@ test("F03 rerun 批量：全部 blocked 重开 + 计数 + 非 blocked 不动", a
   assert.equal((await api(`/api/tasks/${task2}/intents/rerun-blocked`, "POST")).json.reopened, 0);
   const t2 = (await pool.query("SELECT status FROM tasks WHERE id=$1", [task2])).rows[0];
   assert.equal(t2.status, "done", "无重开不复活");
+});
+
+test("F03 rerun 过滤失效评估状态：不出现在意图列表，也不能单条/批量重跑", async () => {
+  const task = await mkTask("running");
+  await bindExploration(task);
+  const valid = await mkIntent(task, "blocked", "net down");
+  const invalid = await mkIntent(task, "blocked", "evidence_superseded", "requires_review");
+  const list = await api(`/api/exploration/intents?task=${task}`);
+  assert.equal(list.status, 200);
+  const ids = list.json.map((n: any) => String(n.id));
+  assert.ok(ids.includes(String(valid)), "正常 blocked 意图仍应展示");
+  assert.ok(!ids.includes(String(invalid)), "失效意图不应出现在待处理意图列表");
+  const single = await api(`/api/tasks/${task}/intents/${invalid}/rerun`, "POST");
+  assert.equal(single.status, 409);
+  assert.match(single.json.error, /依据已失效|待复核/);
+  const batch = await api(`/api/tasks/${task}/intents/rerun-blocked`, "POST");
+  assert.equal(batch.status, 200);
+  assert.equal(batch.json.reopened, 1, "批量只重开正常 blocked 意图");
+  const nodes = await pool.query("SELECT id,state FROM exploration_nodes WHERE id = ANY($1::bigint[]) ORDER BY id", [[valid, invalid]]);
+  assert.equal(nodes.rows.find((r: any) => Number(r.id) === valid).state, "open");
+  assert.equal(nodes.rows.find((r: any) => Number(r.id) === invalid).state, "blocked");
+});
+
+test("F03 rerun 过滤被新证据版本取代的复核意图：列表隐藏、单条 409、批量不重开", async () => {
+  const task = await mkTask("running");
+  await bindExploration(task);
+  await pool.query("UPDATE tasks SET paused=true WHERE id=$1", [task]);
+  const finding = (await pool.query("INSERT INTO findings (task_id,name,evidence_version) VALUES ($1,'stale finding',1) RETURNING id", [task])).rows[0] as { id: number };
+  const intent = (await pool.query(
+    "INSERT INTO exploration_nodes (task_id,exploration_id,kind,title,state,blocked_reason,payload) SELECT $1,t.exploration_id,'intent','独立复核','blocked','finding_evidence_changed',jsonb_build_object('verification_id',$2::bigint) FROM tasks t WHERE t.id=$1 RETURNING id",
+    [task, 0],
+  )).rows[0] as { id: number };
+  const v = (await pool.query(
+    "INSERT INTO finding_verifications (finding_id,task_id,evidence_version,review_intent_id,state) VALUES ($1,$2,0,$3,'superseded') RETURNING id",
+    [finding.id, task, intent.id],
+  )).rows[0] as { id: number };
+  await pool.query("UPDATE exploration_nodes SET payload=jsonb_set(payload,'{verification_id}',to_jsonb($2::bigint)) WHERE id=$1", [intent.id, v.id]);
+  const list = await api(`/api/exploration/intents?task=${task}`);
+  assert.equal(list.status, 200);
+  assert.ok(!list.json.some((n: any) => String(n.id) === String(intent.id)), "过期复核意图不应展示");
+  const single = await api(`/api/tasks/${task}/intents/${intent.id}/rerun`, "POST");
+  assert.equal(single.status, 409);
+  assert.match(single.json.error, /独立复核已完成或已被新证据版本替代/);
+  const batch = await api(`/api/tasks/${task}/intents/rerun-blocked`, "POST");
+  assert.equal(batch.status, 200);
+  assert.equal(batch.json.reopened, 0);
+  const node = (await pool.query("SELECT state FROM exploration_nodes WHERE id=$1", [intent.id])).rows[0];
+  assert.equal(node.state, "blocked", "过期复核保持 blocked");
 });
 
 after(async () => {
